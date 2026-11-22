@@ -9,6 +9,7 @@ Select **7.1.4 surround sound**. Moonlight automatically selects the required
 Windows Spatial renderer for this mode; the static mask is `0x1FFE`, with
 FL FR FC LFE BL BR SL SR TFL TFR TBL TBR in that order. Dynamic object count is
 zero. There is no upmix, scene estimator, synthetic height or Dolby codec.
+Selecting 7.1.4 preserves the saved 5.1/7.1 Spatial Audio preference.
 The host and Common must explicitly negotiate twelve channels. The wire layout
 identifier `0xF63F` is not the Windows speaker mask (`0x2D63F`).
 For capture on a compatible Vibeshine host, select the Vibe Speakers option in

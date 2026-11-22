@@ -109,11 +109,14 @@ The settings executable uses the project's regular warning flags. The stricter
 `/W4 /WX /analyze` flags above apply to the renderer and queue targets.
 
 The suite links the real `StreamingPreferences` and checks default-off,
-true/false persistence across all three channel layouts, and preservation of
+true/false persistence across the existing channel layouts, and preservation of
 the other audio preferences. It executes the Audio Settings group and the
 close/save handler directly from `SettingsView.qml`, using keyboard events to
 toggle the actual checkbox in 5.1 and 7.1 and disable it in stereo, then saves
-and reopens the controls. Unrelated system/gamepad services are inert test substitutes.
+and reopens the controls. Switching to 7.1.4 displays the required checkbox
+state and preserves both values of the optional 5.1/7.1 preference across
+save, reload and return to 7.1. Unrelated system/gamepad services are inert test
+substitutes.
 This tests the audio controls, not navigation through the complete settings
 page or runtime renderer selection. The original QML source must be present.
 

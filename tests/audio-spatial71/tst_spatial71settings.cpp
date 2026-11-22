@@ -255,28 +255,63 @@ private slots:
         QVERIFY(prefs->muteOnFocusLoss);
     }
 
-    void native714RequiresSpatialAndPersists()
+    void native714PreservesLegacySpatialPreference_data()
+    {
+        QTest::addColumn<bool>("enabled");
+        QTest::newRow("legacy-spatial-off") << false;
+        QTest::newRow("legacy-spatial-on") << true;
+    }
+
+    void native714PreservesLegacySpatialPreference()
     {
 #ifndef Q_OS_WIN
         QSKIP("Native 7.1.4 output requires the Windows renderer");
 #else
+        QFETCH(bool, enabled);
         auto* prefs = StreamingPreferences::get();
-        prefs->audioConfig = StreamingPreferences::AC_714_SURROUND;
-        prefs->spatialAudio = false;
-        prefs->save();
-        prefs->reload();
-        QCOMPARE(prefs->audioConfig, StreamingPreferences::AC_714_SURROUND);
-        QVERIFY(prefs->spatialAudio);
+        prefs->audioConfig = StreamingPreferences::AC_71_SURROUND;
+        prefs->spatialAudio = enabled;
         QQuickWindow window;
+        window.resize(760, 340);
         auto page = createPage(window);
         QVERIFY(page);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
         auto* checkbox = control(page.get(), "spatialControl");
         auto* selector = control(page.get(), "selector");
         QVERIFY(checkbox && selector);
         QCOMPARE(selector->property("count").toInt(), 4);
+        QCOMPARE(selector->property("currentIndex").toInt(), 2);
+        selector->forceActiveFocus();
+        QTest::keyClick(&window, Qt::Key_Right);
+        QTRY_COMPARE(prefs->audioConfig, StreamingPreferences::AC_714_SURROUND);
         QCOMPARE(selector->property("currentIndex").toInt(), 3);
         QVERIFY(checkbox->property("checked").toBool());
         QVERIFY(!checkbox->isEnabled());
+        QCOMPARE(prefs->spatialAudio, enabled);
+
+        page.reset();
+        QCOMPARE(QSettings().value("spatialaudio").toBool(), enabled);
+        prefs->spatialAudio = !enabled;
+        prefs->audioConfig = StreamingPreferences::AC_STEREO;
+        prefs->reload();
+        QCOMPARE(prefs->audioConfig, StreamingPreferences::AC_714_SURROUND);
+        QCOMPARE(prefs->spatialAudio, enabled);
+
+        page = createPage(window);
+        QVERIFY(page);
+        checkbox = control(page.get(), "spatialControl");
+        selector = control(page.get(), "selector");
+        QVERIFY(checkbox && selector);
+        QCOMPARE(selector->property("currentIndex").toInt(), 3);
+        QVERIFY(checkbox->property("checked").toBool());
+        QVERIFY(!checkbox->isEnabled());
+        selector->forceActiveFocus();
+        QTest::keyClick(&window, Qt::Key_Left);
+        QTRY_COMPARE(prefs->audioConfig, StreamingPreferences::AC_71_SURROUND);
+        QVERIFY(checkbox->isEnabled());
+        QCOMPARE(checkbox->property("checked").toBool(), enabled);
+        QCOMPARE(prefs->spatialAudio, enabled);
 #endif
     }
 

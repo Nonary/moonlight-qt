@@ -2246,8 +2246,6 @@ FocusScope {
                     // ::onActivated must be used, as it only listens for when the index is changed by a human
                     onActivated : {
                         StreamingPreferences.audioConfig = audioListModel.get(currentIndex).val
-                        if (StreamingPreferences.audioConfig === StreamingPreferences.AC_714_SURROUND)
-                            StreamingPreferences.spatialAudio = true
                     }
                 }
                 }
@@ -2260,7 +2258,7 @@ FocusScope {
                     visible: Qt.platform.os === "windows"
                     enabled: StreamingPreferences.audioConfig === StreamingPreferences.AC_51_SURROUND ||
                              StreamingPreferences.audioConfig === StreamingPreferences.AC_71_SURROUND
-                    // Retain the preference when another channel layout is selected.
+                    // 7.1.4 requires Spatial Audio without changing the 5.1/7.1 preference.
                     checked: StreamingPreferences.audioConfig === StreamingPreferences.AC_714_SURROUND || StreamingPreferences.spatialAudio
                     onToggled: StreamingPreferences.spatialAudio = checked
                     hoverEnabled: true

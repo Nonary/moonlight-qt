@@ -271,9 +271,6 @@ void StreamingPreferences::reload()
     audioConfig = savedAudio >= AC_STEREO && savedAudio <= lastAudioLayout
             ? static_cast<AudioConfig>(savedAudio) : AC_STEREO;
     spatialAudio = settings.value(SER_SPATIALAUDIO, false).toBool();
-#if defined(Q_OS_WIN) && !defined(Q_OS_WINRT)
-    if (audioConfig == AC_714_SURROUND) spatialAudio = true;
-#endif
     videoCodecConfig = static_cast<VideoCodecConfig>(settings.value(SER_VIDEOCFG,
                                                   static_cast<int>(VideoCodecConfig::VCC_AUTO)).toInt());
     // Retired optional transports must not be restored by old settings.
