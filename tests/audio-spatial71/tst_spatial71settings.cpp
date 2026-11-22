@@ -262,6 +262,31 @@ private slots:
         QTest::newRow("legacy-spatial-on") << true;
     }
 
+    void spatialCheckboxSupportsSettingsNavigation()
+    {
+#ifdef Q_OS_WIN
+        auto* prefs = StreamingPreferences::get();
+        prefs->audioConfig = StreamingPreferences::AC_71_SURROUND;
+        QQuickWindow window;
+        auto page = createPage(window);
+        QVERIFY(page);
+        auto* checkbox = control(page.get(), "spatialControl");
+        QVERIFY(checkbox);
+        // SettingsView collects only marked rows and confirms a checkbox
+        // through activateSetting(). Directly focusing it bypasses both.
+        QVERIFY(checkbox->property("settingsEntry").toBool());
+        QVERIFY(!checkbox->property("settingsHelp").toString().isEmpty());
+        QSignalSpy toggles(checkbox, SIGNAL(toggled()));
+        QVERIFY(QMetaObject::invokeMethod(checkbox, "activateSetting"));
+        QCOMPARE(toggles.size(), 1);
+        QVERIFY(prefs->spatialAudio);
+        page.reset();
+        QCOMPARE(QSettings().value("spatialaudio").toBool(), true);
+#else
+        QSKIP("The Spatial Audio row is available on Windows.");
+#endif
+    }
+
     void native714PreservesLegacySpatialPreference()
     {
 #ifndef Q_OS_WIN

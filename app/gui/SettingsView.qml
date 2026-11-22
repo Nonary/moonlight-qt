@@ -2250,11 +2250,10 @@ FocusScope {
                 }
                 }
 
-                CheckBox {
+                ConsoleCheckBox {
                     id: spatialAudioCheck
                     width: parent.width
                     text: qsTr("Use Windows Spatial Audio")
-                    font.pointSize: 12
                     visible: Qt.platform.os === "windows"
                     enabled: StreamingPreferences.audioConfig === StreamingPreferences.AC_51_SURROUND ||
                              StreamingPreferences.audioConfig === StreamingPreferences.AC_71_SURROUND
