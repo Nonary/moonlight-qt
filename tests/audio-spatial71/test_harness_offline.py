@@ -79,16 +79,17 @@ def main():
                         help="Report optional inventory as SKIP for known unavailable audio-service HRESULTs")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    execute(binary, "help", ["--help"], 0)
-    execute(binary, "no-arguments", [], 0)
-    execute(binary, "rejected-configurations", ["--invalid-endpoint-test"], 0, "invalid_endpoint_test")
-    execute(binary, "6-and-8-channel-generated-pcm", ["--pcm-test"], 0, "producer_pcm_test")
+    passed = execute(binary, "help", ["--help"], 0)
+    passed += execute(binary, "no-arguments", [], 0)
+    passed += execute(binary, "rejected-configurations", ["--invalid-endpoint-test"], 0, "invalid_endpoint_test")
+    passed += execute(binary, "6-8-12-channel-generated-pcm", ["--pcm-test"], 0, "producer_pcm_test")
     for channels in (6, 8, 12):
-        execute(binary, f"valid-{channels}-channel-args-invalid-device",
-                ["--endpoint-id", "Spatial71-test-invalid-endpoint-not-a-device", "--silence",
-                 "--channels", str(channels)], 1, "renderer_start")
+        passed += execute(binary, f"valid-{channels}-channel-args-invalid-device",
+                          ["--endpoint-id", "Spatial71-test-invalid-endpoint-not-a-device", "--silence",
+                           "--channels", str(channels)], 1, "renderer_start")
     discovered = execute(binary, "read-only-enumeration", ["--list-endpoints"], 0, "endpoint_inventory",
                          allow_unavailable_discovery=args.allow_unavailable_discovery)
+    passed += discovered
     prefix = ["--endpoint-id", "invalid", "--silence"]
     rejected = [
         ("mode-only", ["--tones"]),
@@ -122,8 +123,7 @@ def main():
         ("pcm-test-extra", ["--pcm-test", "--channels", "6"]),
     ]
     for label, arguments in rejected:
-        execute(binary, label, arguments, 2)
-    passed = len(rejected) + 6 + int(discovered)
+        passed += execute(binary, label, arguments, 2)
     skipped = " SKIP 1 optional discovery check;" if not discovered else ""
     print(f"PASS {passed} native harness checks;{skipped} no audio stream activated")
 
