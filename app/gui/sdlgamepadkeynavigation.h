@@ -43,6 +43,7 @@ public:
 signals:
     void navigationStateChanged();
     void controllerConnected();
+    void triggerPressed(int direction);
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -58,6 +59,7 @@ private:
                  QWindow* target = nullptr, bool autoRepeat = false);
 
     void releaseControllerKeys();
+    void suppressHeldTriggers();
 
     void updateTimerState();
 
@@ -86,4 +88,5 @@ private:
     };
     QHash<quint64, ControllerKey> m_PressedControllerKeys;
     QSet<SDL_JoystickID> m_SuppressedAxes;
+    QSet<QPair<SDL_JoystickID, int>> m_HeldTriggers;
 };

@@ -13,6 +13,9 @@
 
 #define AXIS_NAVIGATION_REPEAT_DELAY 150
 
+static constexpr int TriggerPressThreshold = SDL_JOYSTICK_AXIS_MAX * 60 / 100;
+static constexpr int TriggerReleaseThreshold = SDL_JOYSTICK_AXIS_MAX * 40 / 100;
+
 SdlGamepadKeyNavigation::SdlGamepadKeyNavigation(StreamingPreferences* prefs)
     : m_Prefs(prefs),
       m_Enabled(false),
@@ -92,6 +95,7 @@ void SdlGamepadKeyNavigation::disable()
     }
 
     m_Enabled = false;
+    m_HeldTriggers.clear();
     releaseControllerKeys();
     updateTimerState();
     Q_ASSERT(!m_PollingTimer->isActive());
@@ -149,6 +153,7 @@ void SdlGamepadKeyNavigation::onPollingTimerFired()
     // Discard any pending button events on the first poll to avoid picking up
     // stale input data from the stream session (like the quit combo).
     if (m_HasFocus && m_FirstPoll) {
+        suppressHeldTriggers();
         releaseControllerKeys();
         SDL_FlushEvent(SDL_CONTROLLERBUTTONDOWN);
         SDL_FlushEvent(SDL_CONTROLLERBUTTONUP);
@@ -277,6 +282,8 @@ void SdlGamepadKeyNavigation::onPollingTimerFired()
             break;
         }
         case SDL_CONTROLLERDEVICEREMOVED:
+            m_HeldTriggers.remove({event.cdevice.which, SDL_CONTROLLER_AXIS_TRIGGERLEFT});
+            m_HeldTriggers.remove({event.cdevice.which, SDL_CONTROLLER_AXIS_TRIGGERRIGHT});
             // A disconnected pad must not leave a pressed key or stale hints.
             releaseControllerKeys();
             for (int i = m_Gamepads.size() - 1; i >= 0; --i) {
@@ -329,6 +336,25 @@ void SdlGamepadKeyNavigation::onPollingTimerFired()
         }
     }
 
+    // Dispatch at most one trigger per poll; handlers can change controller ownership.
+    for (auto* gc : std::as_const(m_Gamepads)) {
+        const auto id = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(gc));
+        for (auto axis : {SDL_CONTROLLER_AXIS_TRIGGERLEFT, SDL_CONTROLLER_AXIS_TRIGGERRIGHT}) {
+            const QPair<SDL_JoystickID, int> trigger(id, int(axis));
+            const int value = SDL_GameControllerGetAxis(gc, axis);
+            if (value <= TriggerReleaseThreshold) {
+                m_HeldTriggers.remove(trigger);
+            }
+            if (value < TriggerPressThreshold || m_HeldTriggers.contains(trigger)) {
+                continue;
+            }
+            m_HeldTriggers.insert(trigger);
+            noteController(gc);
+            emit triggerPressed(axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? -1 : 1);
+            return;
+        }
+    }
+
     // Handle analog sticks by polling
     for (auto gc : std::as_const(m_Gamepads)) {
         short leftX = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX);
@@ -375,6 +401,18 @@ void SdlGamepadKeyNavigation::onPollingTimerFired()
             sendKey(QEvent::Type::KeyPress, Qt::Key_Right);
             sendKey(QEvent::Type::KeyRelease, Qt::Key_Right);
             m_LastAxisNavigationEventTime = SDL_GetTicks();
+        }
+    }
+}
+
+void SdlGamepadKeyNavigation::suppressHeldTriggers()
+{
+    for (auto* gc : std::as_const(m_Gamepads)) {
+        const auto id = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(gc));
+        for (auto axis : {SDL_CONTROLLER_AXIS_TRIGGERLEFT, SDL_CONTROLLER_AXIS_TRIGGERRIGHT}) {
+            if (SDL_GameControllerGetAxis(gc, axis) > TriggerReleaseThreshold) {
+                m_HeldTriggers.insert({id, int(axis)});
+            }
         }
     }
 }
@@ -431,6 +469,7 @@ void SdlGamepadKeyNavigation::setUiNavMode(bool uiNavMode)
             qAbs(int(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY))) > 30000)
             m_SuppressedAxes.insert(SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(gc)));
     }
+    suppressHeldTriggers();
     m_UiNavMode = uiNavMode;
 }
 

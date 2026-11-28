@@ -534,6 +534,100 @@ private slots:
         emit session->readyForDeletion();
     }
 
+    void bitrateEditorInput_data() {
+        QTest::addColumn<bool>("pyroWave");
+        QTest::addColumn<bool>("unlocked");
+        QTest::addColumn<int>("fine");
+        QTest::addColumn<int>("maximum");
+        QTest::newRow("standard") << false << false << 500 << 150000;
+        QTest::newRow("unlocked") << false << true << 500 << 500000;
+        QTest::newRow("pyrowave") << true << false << 5000 << 3000000;
+    }
+
+    void bitrateEditorInput() {
+        QFETCH(bool, pyroWave);
+        QFETCH(bool, unlocked);
+        QFETCH(int, fine);
+        QFETCH(int, maximum);
+        QScopedValueRollback<StreamingPreferences::VideoCodecConfig> codec(prefs->videoCodecConfig,
+            pyroWave ? StreamingPreferences::VCC_FORCE_PYROWAVE : StreamingPreferences::VCC_AUTO);
+        QScopedValueRollback<bool> unlock(prefs->unlockBitrate, unlocked);
+        QScopedValueRollback<bool> automatic(prefs->autoAdjustBitrate, true);
+        QScopedValueRollback<int> bitrate(prefs->bitrateKbps, 20000);
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/SettingsView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        QVERIFY(root);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        auto* row = root->findChild<QQuickItem*>("bitrateRow");
+        auto* editor = root->findChild<QObject*>("settingsValueEditor");
+        QVERIFY(row && editor);
+        row->forceActiveFocus();
+        QTest::keyClick(root, Qt::Key_Return);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        auto* slider = editor->findChild<QQuickItem*>("bitrateRangeSlider");
+        QVERIFY(slider);
+        QCOMPARE(slider->property("stepSize").toInt(), fine);
+        QCOMPARE(slider->property("from").toInt(), fine);
+        QCOMPARE(slider->property("to").toInt(), maximum);
+        const auto value = [&] { return editor->property("pendingValue").toInt(); };
+        QCOMPARE(value(), 20000);
+        QTest::keyClick(root, Qt::Key_Left);
+        QCOMPARE(value(), 20000 - fine);
+        QTest::keyClick(root, Qt::Key_PageDown);
+        QCOMPARE(value(), 30000 - fine);
+        QTest::keyClick(root, Qt::Key_PageDown, Qt::ControlModifier);
+        QCOMPARE(value(), 130000 - fine);
+        for (int i = 0; i <= maximum / 100000; ++i)
+            QTest::keyClick(root, Qt::Key_PageDown, Qt::ControlModifier);
+        QCOMPARE(value(), maximum);
+        for (int i = 0; i <= maximum / 100000; ++i)
+            QTest::keyClick(root, Qt::Key_PageUp, Qt::ControlModifier);
+        QCOMPARE(value(), fine);
+
+        // Move the real slider with the mouse, then fine-tune it from the keyboard.
+        const QPoint center = slider->mapToScene(slider->boundingRect().center()).toPoint();
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, center);
+        const int picked = value();
+        QVERIFY(picked > fine && picked < maximum);
+        QCOMPARE((picked - fine) % fine, 0);
+        QCOMPARE(prefs->bitrateKbps, 20000);
+        QVERIFY(prefs->autoAdjustBitrate);
+        QTest::keyClick(root, Qt::Key_Right);
+        QCOMPARE(value(), picked + fine);
+        QTest::keyClick(root, Qt::Key_Return);
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        QCOMPARE(prefs->bitrateKbps, picked + fine);
+        QVERIFY(!prefs->autoAdjustBitrate);
+        prefs->save();
+        prefs->reload();
+        QCOMPARE(prefs->bitrateKbps, picked + fine);
+        QVERIFY(!prefs->autoAdjustBitrate);
+
+        // The windowed settings page also exposes a directly draggable slider.
+        auto* inlineSlider = row->property("editor").value<QQuickItem*>();
+        QVERIFY(inlineSlider && inlineSlider->property("desktop").toBool());
+        row->forceActiveFocus();
+        settleLayout(engine, root);
+        const QPoint track = inlineSlider->mapToScene(QPointF(inlineSlider->width() * 0.75,
+                                                              inlineSlider->height() * 0.75)).toPoint();
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, track);
+        const int inlineRate = prefs->bitrateKbps;
+        QVERIFY(inlineRate > picked + fine);
+        QCOMPARE(inlineRate, inlineSlider->property("value").toInt());
+        QCOMPARE((inlineRate - fine) % fine, 0);
+        prefs->save();
+        prefs->reload();
+        QCOMPARE(prefs->bitrateKbps, inlineRate);
+        QVERIFY(!prefs->autoAdjustBitrate);
+    }
+
+
     void controllerFamiliesAndPrompts() {
 #if SDL_VERSION_ATLEAST(2, 0, 14)
         QQmlApplicationEngine engine;

@@ -153,9 +153,11 @@ ApplicationWindow {
         else showPcs()
     }
     function controllerLabel(action) {
+        if (!controllerInput && action === "triggers") return "Ctrl+PgUp / PgDn"
         if (!controllerInput) return action === "confirm" ? "Enter" : action === "back" ? "Esc" : action === "options" ? "Menu" : action === "done" ? "Enter" : "PgUp / PgDn"
         var family = SdlGamepadKeyNavigation.controllerFamily
         var swapped = StreamingPreferences.swapFaceButtons
+        if (action === "triggers") return family === "playstation" ? "L2 / R2" : family === "nintendo" ? "ZL / ZR" : "LT / RT"
         if (action === "sections") return family === "playstation" ? "L1 / R1" : family === "nintendo" ? "L / R" : "LB / RB"
         var labels = family === "playstation" ? ["×", "○", "□", "△"] : family === "nintendo" ? ["B", "A", "Y", "X"] : ["A", "B", "X", "Y"]
         return action === "done" ? labels[swapped ? 2 : 3] : action === "confirm" ? labels[swapped ? 1 : 0] : action === "back" ? labels[swapped ? 0 : 1] : labels[swapped ? 3 : 2]
