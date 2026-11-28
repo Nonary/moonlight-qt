@@ -65,6 +65,10 @@ T.Button {
             height: control.rail ? parent.height - 2 * y : Style.px(2, control.Window.window)
         }
     }
-    Keys.onReturnPressed: { if (settingsNavigation) settingsNavigation.activateRow(control); else clicked() }
-    Keys.onEnterPressed: { if (settingsNavigation) settingsNavigation.activateRow(control); else clicked() }
+    function confirmKey(event) {
+        if (settingsNavigation) settingsNavigation.activateRow(control)
+        else if (!event.isAutoRepeat) clicked()
+    }
+    Keys.onReturnPressed: function(event) { confirmKey(event) }
+    Keys.onEnterPressed: function(event) { confirmKey(event) }
 }

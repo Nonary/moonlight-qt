@@ -1,7 +1,5 @@
 import QtQuick 2.0
-import "ConsoleStyle.js" as Style
 import QtQuick.Controls 2.2
-import QtQuick.Window 2.2
 
 import SdlGamepadKeyNavigation 1.0
 import Session 1.0
@@ -15,7 +13,8 @@ Item {
     property string stageText: ""
     property bool isResume : false
     property bool quitAfter : false
-    readonly property bool fullscreenLaunch: window.visibility === Window.FullScreen
+    property bool quitting: false
+    Keys.onPressed: function(event) { event.accepted = quitting }
     property bool launchUiVisible: true
     property bool spinnerReady: false
     property string disconnectHint: ""
@@ -57,11 +56,10 @@ Item {
 
     function quitStarting()
     {
-        // Avoid the push transition animation
-        var component = Qt.createComponent("QuitSegue.qml")
-        stackView.replace(stackView.currentItem, component.createObject(stackView, {"appName": appName}), StackView.Immediate)
-
-        // Show the Qt window again to show quit segue
+        // The session owns this quit and will emit sessionFinished once.
+        quitting = true
+        stageText = qsTr("Quitting %1...").arg(appName)
+        launchUiVisible = true
         window.visible = true
     }
 
@@ -241,60 +239,15 @@ Item {
         sourceComponent: Item {}
     }
 
-    Loader {
+    GameActionView {
         anchors.fill: parent
-        active: segue.fullscreenLaunch && segue.launchUiVisible
-        sourceComponent: FullscreenLaunchView {
-            title: segue.appName
-            artwork: segue.artwork
-            status: segue.stageText || (segue.isResume ? qsTr("Resuming…") : qsTr("Starting…"))
-            disconnectHint: segue.disconnectHint
-            showSpinner: segue.spinnerReady
-        }
-    }
-
-    Item {
-        objectName: "compactLaunchView"
-        anchors.fill: parent
-        visible: !segue.fullscreenLaunch && segue.launchUiVisible
-
-        Column {
-            anchors.centerIn: parent; width: parent.width * 0.75
-            Image { anchors.horizontalCenter: parent.horizontalCenter; source: segue.artwork; width: Style.px(130, Window.window); height: Style.px(175, Window.window); fillMode: Image.PreserveAspectFit }
-            Label { text: segue.appName; width: parent.width; horizontalAlignment: Text.AlignHCenter; font.pixelSize: Style.typeSize("title", Window.window); wrapMode: Text.Wrap }
-        }
-        Row {
-            anchors.horizontalCenter: parent.horizontalCenter; y: parent.height * 0.70
-            spacing: 5
-
-            BusyIndicator {
-                id: stageSpinner
-                running: visible
-                visible: segue.spinnerReady
-            }
-
-            Label {
-                height: stageSpinner.height
-                text: segue.stageText || (segue.isResume ? qsTr("Resuming %1...").arg(segue.appName) :
-                                                          qsTr("Starting %1...").arg(segue.appName))
-                font.pixelSize: Style.typeSize("body", Window.window)
-                verticalAlignment: Text.AlignVCenter
-
-                wrapMode: Text.Wrap
-            }
-        }
-
-        Label {
-            anchors.bottom: parent.bottom
-            anchors.bottomMargin: Style.px(48, Window.window)
-            anchors.horizontalCenter: parent.horizontalCenter
-            width: parent.width * 0.85
-            horizontalAlignment: Text.AlignHCenter
-            font.pixelSize: Style.typeSize("body", Window.window)
-            verticalAlignment: Text.AlignVCenter
-            text: segue.disconnectHint
-
-            wrapMode: Text.Wrap
-        }
+        visible: segue.launchUiVisible
+        appName: segue.appName
+        artwork: segue.artwork
+        status: segue.stageText || (segue.isResume ? qsTr("Resuming…") : qsTr("Starting…"))
+        compactStatus: segue.stageText || (segue.isResume ? qsTr("Resuming %1...").arg(segue.appName) :
+                                                           qsTr("Starting %1...").arg(segue.appName))
+        disconnectHint: segue.quitting ? "" : segue.disconnectHint
+        showSpinner: segue.spinnerReady
     }
 }

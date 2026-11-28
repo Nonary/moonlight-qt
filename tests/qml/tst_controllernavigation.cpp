@@ -364,12 +364,174 @@ private slots:
             QTRY_VERIFY(!root->isVisible());
             QVERIFY(!visualItem(root->contentItem(), "fullscreenLaunchView"));
             QVERIFY(!compact->isVisible());
+            if (runningAppId == appId || !fullscreen) {
+                emit session->quitStarting();
+                QTRY_VERIFY(root->isVisible());
+                auto* action = visualItem(root->contentItem(), "gameActionView");
+                QVERIFY(action);
+                QCOMPARE(action->property("compactStatus").toString(),
+                         QString("Quitting %1...").arg(model->get(model->indexOfApp(appId)).value("name").toString()));
+                QCOMPARE(action->property("disconnectHint").toString(), QString());
+                QTest::keyClick(root, Qt::Key_Escape);
+                QVERIFY(action->isVisible());
+            }
             emit session->sessionFinished(0);
             emit session->readyForDeletion();
             QTRY_VERIFY(root->isVisible());
         }
         QTRY_VERIFY(shelf->hasActiveFocus());
         prefs->uiDisplayMode = StreamingPreferences::UI_WINDOWED;
+    }
+
+    void quitGameNavigation_data() {
+        QTest::addColumn<bool>("fullscreen");
+        QTest::addColumn<bool>("mouse");
+        QTest::newRow("fullscreen-controller") << true << false;
+        QTest::newRow("desktop-mouse-keyboard") << false << true;
+    }
+
+    void quitGameNavigation() {
+        QFETCH(bool, fullscreen);
+        QFETCH(bool, mouse);
+        QScopedValueRollback<bool> motion(prefs->uiReducedMotion, !fullscreen);
+        prefs->uiDisplayMode = fullscreen ? StreamingPreferences::UI_FULLSCREEN : StreamingPreferences::UI_WINDOWED;
+        prefs->uiLastHostUuid.clear();
+        prefs->rememberUiSelection("host-one", 2);
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        QVERIFY(root);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        navigation->notifyWindowFocus(true);
+        QVERIFY(QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired"));
+        const auto press = [&](Uint8 code) {
+            button(SDL_CONTROLLERBUTTONDOWN, code);
+            button(SDL_CONTROLLERBUTTONUP, code);
+        };
+        const auto click = [&](QQuickItem* item) {
+            settleLayout(engine, root);
+            QTest::mouseClick(item->window(), Qt::LeftButton, Qt::NoModifier,
+                              item->mapToScene(item->boundingRect().center()).toPoint());
+        };
+        auto* add = root->findChild<QQuickItem*>("addPcTile");
+        QVERIFY(add);
+        add->forceActiveFocus();
+        press(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+        press(SDL_CONTROLLER_BUTTON_A);
+        auto* shelf = root->findChild<QQuickItem*>("gameShelf");
+        QTRY_VERIFY(shelf && shelf->hasActiveFocus());
+        auto* page = shelf->parentItem();
+        while (page && !page->property("appModel").isValid()) page = page->parentItem();
+        QTRY_VERIFY(page && page->property("activated").toBool());
+        auto* model = root->findChild<ConsoleAppModel*>();
+        QVERIFY(model);
+        model->runningAppId = 2;
+        emit model->dataChanged(model->index(1), model->index(1), {Qt::UserRole+3});
+        shelf->setProperty("currentIndex", model->indexOfApp(2));
+        if (mouse) QTest::keyClick(root, Qt::Key_Menu);
+        else press(SDL_CONTROLLER_BUTTON_X);
+        auto* play = root->findChild<QQuickItem*>("gamePlayButton");
+        QTRY_VERIFY(play && play->hasActiveFocus());
+        settleLayout(engine, root);
+        QTest::keyClick(root, Qt::Key_Down);
+        auto* quit = root->activeFocusItem();
+        QVERIFY(quit && quit->property("text").toString() == "Quit game");
+        auto* modal = root->findChild<QObject*>("quitRunningGameDialog");
+        QVERIFY(modal);
+        if (mouse) click(quit);
+        else press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(modal->property("opened").toBool());
+        QTRY_COMPARE(root->activeFocusItem()->property("text").toString(), QString("Keep playing"));
+        if (mouse) QTest::keyClick(root, Qt::Key_Escape);
+        else press(SDL_CONTROLLER_BUTTON_B);
+        QTRY_VERIFY(!modal->property("visible").toBool());
+        QTRY_VERIFY(quit->hasActiveFocus());
+        QCOMPARE(model->quitRequests, 0);
+
+        if (mouse) click(quit);
+        else press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(modal->property("opened").toBool());
+        auto* box = modal->property("footer").value<QObject*>();
+        QVERIFY(box);
+        QQuickItem* yes = nullptr;
+        for (auto* item : box->findChildren<QQuickItem*>()) {
+            if (item->property("text").toString() == "Quit game" && item->property("down").isValid()) yes = item;
+        }
+        QVERIFY(yes);
+        if (mouse) click(yes);
+        else {
+            press(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+            QTRY_VERIFY(yes->hasActiveFocus());
+            button(SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_A);
+        }
+        QTRY_VERIFY(visualItem(root->contentItem(), "gameActionView"));
+        auto* action = visualItem(root->contentItem(), "gameActionView");
+        if (fullscreen) {
+            QVERIFY(action->scale() < 1);
+            QTRY_COMPARE(action->scale(), 1.0);
+            auto* title = visualItem(action, "launchTitle");
+            auto* status = visualItem(action, "launchStatus");
+            QVERIFY(title && status);
+            QCOMPARE(title->property("text").toString(), QString("Hollow Knight"));
+            QCOMPARE(status->property("text").toString(), QString("Quitting…"));
+        } else {
+            QCOMPARE(action->scale(), 1.0);
+            auto* compact = visualItem(action, "compactLaunchView");
+            QVERIFY(compact && compact->isVisible());
+            QCOMPARE(action->property("compactStatus").toString(), QString("Quitting Hollow Knight..."));
+        }
+        QCOMPARE(action->property("artwork").toUrl(), model->get(1).value("boxart").toUrl());
+        QTRY_COMPARE(model->quitRequests, 1);
+        QQmlComponent managerLookup(&engine);
+        managerLookup.setData("import QtQml 2.2; import ComputerManager 1.0; QtObject { property QtObject manager: ComputerManager }", QUrl());
+        std::unique_ptr<QObject> lookup(managerLookup.create());
+        QVERIFY2(lookup, qPrintable(managerLookup.errorString()));
+        auto* manager = lookup->property("manager").value<QObject*>();
+        QVERIFY(manager);
+        // Back or Options while waiting cannot detach this request from its result.
+        QTest::keyClick(root, Qt::Key_Escape);
+        press(SDL_CONTROLLER_BUTTON_X);
+        QVERIFY(action->isVisible());
+        if (mouse) {
+            QTest::ignoreMessage(QtCriticalMsg, "Host refused");
+            QVERIFY(QMetaObject::invokeMethod(manager, "quitAppCompleted", Q_ARG(QVariant, QVariant("Host refused"))));
+            auto* error = root->findChild<QObject*>("quitError");
+            QTRY_VERIFY(error && error->property("opened").toBool());
+            QTest::keyClick(root, Qt::Key_Escape);
+            QTRY_VERIFY(play->hasActiveFocus());
+            click(quit);
+            QTRY_VERIFY(modal->property("opened").toBool());
+            click(yes);
+            QTRY_COMPARE(model->quitRequests, 2);
+        }
+        model->runningAppId = 0;
+        emit model->dataChanged(model->index(1), model->index(1), {Qt::UserRole+3});
+        QVERIFY(QMetaObject::invokeMethod(manager, "quitAppCompleted", Q_ARG(QVariant, QVariant())));
+        if (!mouse) button(SDL_CONTROLLERBUTTONUP, SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(play->hasActiveFocus());
+        QCOMPARE(shelf->property("currentIndex").toInt(), 1);
+        auto* session = new ConsoleSession(model);
+        model->launchSession = session;
+        QKeyEvent heldConfirm(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier, QString(), true);
+        QGuiApplication::sendEvent(root, &heldConfirm);
+        QVERIFY(play->hasActiveFocus());
+        if (mouse) QTest::keyClick(root, Qt::Key_Menu);
+        else press(SDL_CONTROLLER_BUTTON_X);
+        QTRY_VERIFY(shelf->hasActiveFocus());
+        QVERIFY(!modal->property("visible").toBool());
+        // Xbox X is Options. PlayStation cross is the SDL confirm button.
+        press(SDL_CONTROLLER_BUTTON_X);
+        QTRY_VERIFY(play->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(session->started);
+        QCOMPARE(model->quitRequests, mouse ? 2 : 1);
+        emit session->sessionFinished(0);
+        emit session->readyForDeletion();
     }
 
     void controllerFamiliesAndPrompts() {

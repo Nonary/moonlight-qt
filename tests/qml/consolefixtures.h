@@ -95,7 +95,7 @@ public:
         const QStringList names={"Forza Horizon 5","Hollow Knight","No Man’s Sky","Control","Desktop"};
         const QStringList art={"fixture-racing.svg","fixture-hollow.svg","fixture-space.svg","fixture-control.svg","no_app_image.png"};
         return {{"name",names[game]},{"appid",ids[row]},{"boxart",QUrl("qrc:/res/"+art[game])},
-            {"running",false},{"hidden",hiddenIds.contains(ids[row])},{"directLaunch",false}};
+            {"running",ids[row] == runningAppId},{"hidden",hiddenIds.contains(ids[row])},{"directLaunch",false}};
     }
     Q_INVOKABLE void initialize(QObject*,int,bool) {}
     Q_INVOKABLE int indexOfApp(int id) const { return ids.indexOf(id); }
@@ -122,7 +122,8 @@ public:
         emit dataChanged(index(row), index(row), {Qt::UserRole+2});
     }
     Q_INVOKABLE void setAppDirectLaunch(int,bool) {}
-    Q_INVOKABLE void quitRunningApp() {}
+    int quitRequests = 0;
+    Q_INVOKABLE void quitRunningApp() { ++quitRequests; }
 signals:
     void appListStateChanged();
     void computerLost();
