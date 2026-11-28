@@ -21,33 +21,33 @@ class CalibrationHostsTest : public QObject
 private slots:
     void confirmedStatusOnly()
     {
-        NvComputer online, offline, unknown;
-        online.state = NvComputer::CS_ONLINE;
-        online.pairState = NvComputer::PS_NOT_PAIRED;
-        online.name = "Online without apps";
-        online.uuid = "online";
-        offline.state = NvComputer::CS_OFFLINE;
-        offline.pairState = NvComputer::PS_PAIRED;
-        offline.name = "Offline with cached apps";
-        offline.uuid = "offline";
-        offline.appList.append(NvApp{});
-        unknown.state = NvComputer::CS_UNKNOWN;
-        unknown.pairState = NvComputer::PS_PAIRED;
-        unknown.uuid = "unknown";
-        QVector<NvComputer*> computers{&offline, &unknown, &online};
-
-        QCOMPARE(onlineComputerEntries(computers), entries({{"online", "Online without apps"}}));
-        QVERIFY(online.appList.isEmpty());
-        QCOMPARE(offline.appList.size(), 1);
-        QCOMPARE(offline.pairState, NvComputer::PS_PAIRED);
-
-        online.state = NvComputer::CS_OFFLINE;
-        QVERIFY(onlineComputerEntries(computers).isEmpty());
-        unknown.state = NvComputer::CS_ONLINE;
-        unknown.name = "Now confirmed";
-        QCOMPARE(onlineComputerEntries(computers), entries({{"unknown", "Now confirmed"}}));
-        offline.state = NvComputer::CS_ONLINE;
-        QCOMPARE(onlineComputerEntries(computers).size(), 2);
+        NvComputer computer{};
+        computer.uuid = "pc";
+        computer.name = "Gaming PC";
+        computer.state = NvComputer::CS_ONLINE;
+        computer.pairState = NvComputer::PS_PAIRED;
+        computer.serverCodecModeSupport = SCM_PYROWAVE;
+        computer.pyrowaveCalibrationSupported = true;
+        computer.currentGameId = 0;
+        const QVector<NvComputer*> computers{&computer};
+        QCOMPARE(calibrationHostEntries(computers), entries({{"pc", "Gaming PC"}}));
+        computer.appList.append(NvApp{});
+        computer.state = NvComputer::CS_UNKNOWN;
+        QVERIFY(calibrationHostEntries(computers).isEmpty());
+        computer.state = NvComputer::CS_OFFLINE;
+        QVERIFY(calibrationHostEntries(computers).isEmpty());
+        computer.state = NvComputer::CS_ONLINE;
+        computer.pairState = NvComputer::PS_NOT_PAIRED;
+        QVERIFY(calibrationHostEntries(computers).isEmpty());
+        computer.pairState = NvComputer::PS_PAIRED;
+        computer.currentGameId = 42;
+        QVERIFY(calibrationHostEntries(computers).isEmpty());
+        computer.currentGameId = 0;
+        computer.serverCodecModeSupport = SCM_H264;
+        QVERIFY(calibrationHostEntries(computers).isEmpty());
+        computer.serverCodecModeSupport = SCM_PYROWAVE;
+        computer.pyrowaveCalibrationSupported = false;
+        QVERIFY(calibrationHostEntries(computers).isEmpty());
     }
 
     void refreshAndStaleSelection()

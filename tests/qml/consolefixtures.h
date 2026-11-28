@@ -27,7 +27,8 @@ signals:
 
 class ConsoleHostModel : public QAbstractListModel {
     Q_OBJECT
-    Q_PROPERTY(QVariantList onlineHosts READ onlineHosts CONSTANT)
+    Q_PROPERTY(QStringList hostsMissingCalibrationProtocol MEMBER hostsMissingCalibrationProtocol NOTIFY calibrationHostsChanged)
+    Q_PROPERTY(QVariantList calibrationHosts MEMBER calibrationHosts NOTIFY calibrationHostsChanged)
 public:
     using QAbstractListModel::QAbstractListModel;
     inline static int hostCount=2;
@@ -49,7 +50,9 @@ public:
     Q_INVOKABLE void initialize(QObject*) {}
     Q_INVOKABLE QString uuidAt(int row) const { return get(row).value("uuid").toString(); }
     Q_INVOKABLE int indexOfUuid(const QString& uuid) const { return uuid=="host-one" ? 0 : uuid=="host-two" ? 1 : -1; }
-    QVariantList onlineHosts() const { return {QVariantMap{{"name","Gaming PC"},{"uuid","host-one"}}}; }
+    QStringList hostsMissingCalibrationProtocol;
+    QVariantList calibrationHosts = {QVariantMap{{"name","Gaming PC"},{"uuid","host-one"}},
+                                     QVariantMap{{"name","Studio PC"},{"uuid","host-two"}}};
     Q_INVOKABLE void wakeComputer(int) {}
     Q_INVOKABLE void renameComputer(int,const QString&) {}
     Q_INVOKABLE void deleteComputer(int) {}
@@ -57,6 +60,7 @@ public:
     Q_INVOKABLE QString generatePinString() const { return "1234"; }
     Q_INVOKABLE void pairComputer(int,const QString&) {}
 signals:
+    void calibrationHostsChanged();
     void pairingCompleted(QVariant error);
     void connectionTestCompleted(int result, QString blockedPorts);
 };

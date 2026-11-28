@@ -1429,14 +1429,14 @@ Calibration (2026-10-02, reviewed against client `92119295` and host
 `6d8fc5ac` plus these changes) requires an online paired PyroWave host advertising
 UDP probe v1 and wire budget v1. Calibrate PyroWave opens a two-step modal card.
 Step one selects the host and bitrate target and runs only the bandwidth test.
-The calibration host dropdown uses `ComputerModel.onlineHosts`, a snapshot of
-hosts whose current discovery state is `CS_ONLINE`; unknown/offline hosts are
-hidden without modifying saved computers, pairings, or cached app lists. Online
-hosts remain listed even with no apps. `CalibrationHostSelection.qml` preserves
-selection by UUID across discovery refreshes and renames; a disappeared selection
-falls back to the first online host, or clears when none remain. Loss of the tested
-host invalidates its results and requests cancellation of an active calibration;
-returning online requires a fresh test before continuing or applying results.
+The calibration host dropdown uses `ComputerModel.calibrationHosts`. Discovery must
+confirm that the host is online, paired and idle and advertises PyroWave and the
+calibration protocol. Selection follows the host UUID across refreshes and
+renames. Loss of eligibility cancels the test and invalidates its results.
+The decoder uses the bandwidth measured for the selected host and target.
+Selecting a result shows its measurements. Apply format saves the tested video
+settings and packet speed and switches bitrate to manual. Use Default restores
+automatic bitrate adjustment.
 The UDP handshake receives the sender port from progressive HTTPS headers and
 sends its token from the receiving socket. Some handshake-v1 hosts send the
 complete probe XML with `Connection: close` but retain the HTTP socket. For this
