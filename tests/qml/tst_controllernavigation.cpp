@@ -552,6 +552,8 @@ private slots:
         QScopedValueRollback<StreamingPreferences::VideoCodecConfig> codec(prefs->videoCodecConfig,
             pyroWave ? StreamingPreferences::VCC_FORCE_PYROWAVE : StreamingPreferences::VCC_AUTO);
         QScopedValueRollback<bool> unlock(prefs->unlockBitrate, unlocked);
+        QScopedValueRollback<bool> controllerFullscreen(prefs->uiControllerFullscreen, false);
+        QScopedValueRollback<QString> inputMethod(navigation->m_InputMethod, QStringLiteral("keyboard"));
         QScopedValueRollback<bool> automatic(prefs->autoAdjustBitrate, true);
         QScopedValueRollback<int> bitrate(prefs->bitrateKbps, 20000);
         QQmlApplicationEngine engine;
@@ -1068,7 +1070,7 @@ private slots:
         const int step = bitrate->property("stepSize").toInt();
         press(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
         press(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
-        const int edited = std::min(start + step * 11, bitrate->property("to").toInt());
+        const int edited = std::min(start + step + 10000, bitrate->property("to").toInt());
         QCOMPARE(editor->property("pendingValue").toInt(), edited);
         press(SDL_CONTROLLER_BUTTON_A);
         QTRY_VERIFY(!editor->property("visible").toBool() && row->hasActiveFocus());
