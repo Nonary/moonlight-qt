@@ -46,7 +46,7 @@ Pacer::Pacer(IFFmpegRenderer* renderer) :
     m_VsyncRenderer(renderer),
     m_MaxVideoFps(0),
     m_DisplayFps(0),
-    m_Telemetry(LiGetCaptureClockOffset)
+    m_Telemetry(LiGetCaptureClockEstimate)
 {
 
 }

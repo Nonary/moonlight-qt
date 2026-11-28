@@ -137,7 +137,8 @@ public:
 private:
     static constexpr uint64_t WindowUs = 5000000;
     static constexpr uint64_t DisplayFreshnessUs = 2000000;
-    static constexpr size_t Capacity = 2048;
+    // Keep the full five seconds at the CLI's 480 FPS limit.
+    static constexpr size_t Capacity = 2560;
 
     static bool inWindow(uint64_t nowUs, uint64_t sampleUs, uint64_t windowUs)
     {

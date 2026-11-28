@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Limelight.h"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -122,7 +124,7 @@ struct VrrTelemetrySample {
 // Their callbacks hold a weak reference and carry the output epoch.
 class CapturePresentationHistory {
 public:
-    using ClockReader = bool (*)(int64_t*, uint64_t*);
+    using ClockReader = bool (*)(uint64_t, LI_CAPTURE_CLOCK_ESTIMATE*);
     explicit CapturePresentationHistory(ClockReader clock) : m_ReadClock(clock) {}
 
     uint64_t epoch() const
@@ -147,11 +149,13 @@ public:
     CaptureLatencyStats stats(uint64_t nowUs)
     {
         QMutexLocker lock(&m_Lock);
-        int64_t offsetUs;
-        uint64_t uncertaintyUs;
-        if (m_Closed || !m_ReadClock(&offsetUs, &uncertaintyUs)) {
+        LI_CAPTURE_CLOCK_ESTIMATE clock;
+        if (m_Closed || !m_ReadClock(0, &clock)) {
             clearClockHistory();
             return {};
+        }
+        if (m_ClockAtUs && clock.generation != m_ClockGeneration) {
+            clearClockHistory();
         }
         return m_Latency.stats(nowUs);
     }
@@ -166,28 +170,31 @@ public:
         if (m_Closed || (epoch && epoch != m_Epoch)) return;
         if (discontinuity) clearClockHistory();
 
-        int64_t offsetUs = 0;
-        uint64_t uncertaintyUs = 0;
+        LI_CAPTURE_CLOCK_ESTIMATE clock{};
         if (event.submitted && captureStartHostUs) {
-            if (!m_ReadClock(&offsetUs, &uncertaintyUs)) {
+            if (!m_ReadClock(captureStartHostUs, &clock)) {
                 clearClockHistory();
                 captureStartHostUs = 0;
             }
             else {
                 // Clear old samples when offsets disagree beyond both
                 // uncertainty bounds and common-c's 500 ppm drift allowance.
-                if (m_ClockAtUs && (event.submissionUs < m_ClockAtUs ||
-                        std::abs(static_cast<long double>(offsetUs) - m_ClockOffsetUs) >
-                            uncertaintyUs + m_ClockUncertaintyUs +
-                            (event.submissionUs - m_ClockAtUs) / 2000.0L)) {
+                const uint64_t captureDistance = captureStartHostUs < m_LastClockCaptureUs ?
+                    m_LastClockCaptureUs - captureStartHostUs : captureStartHostUs - m_LastClockCaptureUs;
+                if (m_ClockAtUs && (clock.generation != m_ClockGeneration ||
+                        event.submissionUs < m_ClockAtUs ||
+                        std::abs(static_cast<long double>(clock.offsetUs) - m_ClockOffsetUs) >
+                            clock.uncertaintyUs + m_ClockUncertaintyUs + captureDistance / 2000.0L)) {
                     clearClockHistory();
                 }
                 m_ClockAtUs = event.submissionUs;
-                m_ClockOffsetUs = offsetUs;
-                m_ClockUncertaintyUs = uncertaintyUs;
+                m_ClockOffsetUs = clock.offsetUs;
+                m_ClockUncertaintyUs = clock.uncertaintyUs;
+                m_ClockGeneration = clock.generation;
+                m_LastClockCaptureUs = captureStartHostUs;
             }
         }
-        m_Latency.record(event, captureStartHostUs, offsetUs, uncertaintyUs,
+        m_Latency.record(event, captureStartHostUs, clock.offsetUs, clock.uncertaintyUs,
                          displayUncertaintyUs, displayKind);
     }
 
@@ -203,6 +210,7 @@ private:
     uint64_t m_Epoch = 1;
     bool m_Closed = false;
     uint64_t m_ClockAtUs = 0, m_ClockUncertaintyUs = 0;
+    uint64_t m_ClockGeneration = 0, m_LastClockCaptureUs = 0;
     int64_t m_ClockOffsetUs = 0;
     CaptureLatency m_Latency;
 };

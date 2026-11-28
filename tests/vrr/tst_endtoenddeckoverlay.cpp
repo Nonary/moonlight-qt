@@ -1,5 +1,6 @@
 #include "streaming/video/ffmpeg.h"
 #include "streaming/video/framecapturetimestamp.h"
+#include "CaptureClock.h"
 #include "streaming/video/ffmpeg-renderers/pacer/pacer.h"
 
 #include "assertions.h"
@@ -11,10 +12,9 @@
 
 static bool clockReady = true;
 static int64_t clockOffsetUs = 0;
-static bool readCaptureClock(int64_t* offsetUs, uint64_t* uncertaintyUs)
+static bool readCaptureClock(uint64_t, LI_CAPTURE_CLOCK_ESTIMATE* clock)
 {
-    *offsetUs = clockOffsetUs;
-    *uncertaintyUs = 250;
+    *clock = {clockOffsetUs, 250, 0};
     return clockReady;
 }
 
@@ -114,8 +114,78 @@ static void checkOverlay(FFmpegVideoDecoder& decoder, VIDEO_STATS& stats, bool d
     }
 }
 
+static CAPTURE_CLOCK_TRACKER clockTracker;
+static uint64_t clockTestNow;
+
+static bool readTestTracker(uint64_t capture, LI_CAPTURE_CLOCK_ESTIMATE* estimate)
+{
+    return captureClockSelect(&clockTracker, clockTestNow, capture, estimate);
+}
+
+static void deliverProbe(uint64_t sent, uint64_t outbound, uint64_t inbound, int64_t offset)
+{
+    const uint64_t received = uint64_t(int64_t(sent + outbound) - offset);
+    assert(captureClockBeginProbe(&clockTracker, sent));
+    assert(captureClockAccept(&clockTracker, sent, received, received + 10, sent + outbound + inbound + 10));
+}
+
+static void checkClockStepOverlayReadiness()
+{
+    using Vrr13::PresentationTimeKind;
+    const uint64_t start = 100000000;
+    CapturePresentationHistory history(readTestTracker);
+    Overlay::TimingGraphInput submit;
+    submit.submitted = submit.idValid = true;
+    const auto record = [&](uint64_t now, uint64_t hostCapture) {
+        clockTestNow = now;
+        submit.submissionUs = now;
+        ++submit.submissionId;
+        history.record(submit, hostCapture, 0, PresentationTimeKind::Unavailable);
+        return history.stats(now);
+    };
+
+    deliverProbe(start, 300, 400, 0);
+    assert(record(start + 5000, start + 1000).valid);
+    deliverProbe(start + 200000, 300, 400, -16000000);
+    assert(!record(start + 202000, start + 16199000).valid);
+    deliverProbe(start + 400000, 300, 400, -16000000);
+    const auto recovered = record(start + 402000, start + 16399000);
+    assert(recovered.valid && recovered.eligible == 1);
+    assert(recovered.uncertaintyUs >= 350 && recovered.uncertaintyUs < 400);
+
+    clockTracker = {};
+    history.reset();
+    deliverProbe(start, 100, 5000, 0);
+    deliverProbe(start + 200000, 2000, 200, 6000);
+    const auto asymmetric = record(start + 205000, start + 196000);
+    assert(asymmetric.valid && asymmetric.eligible == 1);
+    assert(asymmetric.uncertaintyUs >= 1100 && asymmetric.uncertaintyUs < 1200);
+    const uint64_t trueLatencyUs = 3000;
+    assert(asymmetric.medianUs >= trueLatencyUs - asymmetric.uncertaintyUs &&
+           asymmetric.medianUs <= trueLatencyUs + asymmetric.uncertaintyUs);
+    clockTestNow += CAPTURE_CLOCK_WINDOW_US;
+    assert(!history.stats(clockTestNow).valid);
+    std::cout << "Production overlay history: clock-step recovery, asymmetric bound and stale readiness passed\n";
+}
+
+static void checkHighRefreshWindow()
+{
+    CaptureLatency latency;
+    Overlay::TimingGraphInput submit;
+    submit.submitted = submit.idValid = true;
+    for (uint64_t i = 0; i < 2400; ++i) {
+        submit.submissionId = i + 1;
+        submit.submissionUs = 10000000 + i * 1000000 / 480;
+        latency.record(submit, submit.submissionUs - 1000, 0, i == 0 ? 5000u : 100u, 0);
+    }
+    const auto stats = latency.stats(14999999);
+    assert(stats.eligible == 2400 && stats.uncertaintyUs == 5000);
+}
+
 int main()
 {
+    checkClockStepOverlayReadiness();
+    checkHighRefreshWindow();
 #ifdef AV_CODEC_FLAG_COPY_OPAQUE
     checkReorderedDecode();
 #endif
@@ -149,7 +219,7 @@ int main()
     telemetry.recordCapturePresentation(submit, now - 24000, 0);
     for (const bool detailed : {false, true}) {
         checkOverlay(decoder, stats, detailed,
-                     "unavailable | Capture-to-submit (estimate) 6.0 / 6.0 ms");
+                     "unavailable | Capture-to-submit (estimate) 6.0 / 6.0 ms (median / p95, timing ±0.3 ms)");
     }
 
     Overlay::TimingGraphInput display;

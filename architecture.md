@@ -118,6 +118,21 @@ unavailable and labels the separate **Capture-to-submit (estimate)** value.
 The numbers are median and p95. Coverage counts the submissions with a usable
 event for that endpoint, and timing uncertainty includes cross-clock alignment.
 
+Common-c requests up to four initial probes at intervals of at least 200 ms
+and probes at intervals of at least 500 ms afterward. Only one encrypted
+request is outstanding, with a one-second timeout. A two-second window limits
+how long the client can use a reply. For the frame's capture timestamp, the
+client uses the narrowest full interval from a single probe, allowing both
+asymmetric transport and up to 500 ppm of relative drift. The interval assumes
+continuous clocks and a capture timestamp from the same monotonic epoch.
+The request and reply format is unchanged. Disjoint intervals at the same
+client time invalidate history and leave timing unavailable until another
+compatible reply arrives. Overlap does not rule out clock steps within the
+bounds of the probes. No uncertainty reduction comes from intersecting probes.
+
+The overlay adds the platform allowance and rounds the largest bound in its
+five-second sample window upward to the next tenth of a millisecond.
+
 FFmpeg associates capture metadata with the compressed packet's reference and
 recovers it from the decoded frame with `AV_CODEC_FLAG_COPY_OPAQUE`. Without
 that API, FFmpeg capture timing is unavailable. PyroWave pairs its synchronous

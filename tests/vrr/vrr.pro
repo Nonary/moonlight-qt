@@ -13,6 +13,8 @@ SUBDIRS += dxgipresent
 
 presentationclock.file = $$PWD/presentationclock.pro
 SUBDIRS += presentationclock
+captureclock.file = $$PWD/captureclock.pro
+SUBDIRS += captureclock
 tracemetrics.file = $$PWD/tracemetrics.pro
 SUBDIRS += tracemetrics
 compositionpresentpolicy.file = $$PWD/compositionpresentpolicy.pro
