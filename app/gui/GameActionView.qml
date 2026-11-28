@@ -13,7 +13,7 @@ Item {
     property string compactStatus
     property string disconnectHint
     property bool showSpinner
-    readonly property bool fullscreen: window.visibility === Window.FullScreen
+    readonly property bool largeLayout: window.largeGameActionLayout
 
     // The same entrance follows the game through start, resume and quit.
     NumberAnimation {
@@ -26,7 +26,7 @@ Item {
 
     Loader {
         anchors.fill: parent
-        active: view.fullscreen && view.visible
+        active: view.largeLayout && view.visible
         sourceComponent: FullscreenLaunchView {
             title: view.appName
             artwork: view.artwork
@@ -39,7 +39,7 @@ Item {
     Item {
         objectName: "compactLaunchView"
         anchors.fill: parent
-        visible: !view.fullscreen
+        visible: !view.largeLayout
 
         Column {
             anchors.centerIn: parent; width: parent.width * 0.75

@@ -35,6 +35,8 @@ ApplicationWindow {
     Material.foreground: Style.text
     readonly property bool toolbarFocused: homeButton.activeFocus || pcsButton.activeFocus || settingsButton.activeFocus
     readonly property bool controllerInput: SdlGamepadKeyNavigation.inputMethod === "controller"
+    // Gamescope can fill the display without reporting Window.FullScreen to Qt.
+    readonly property bool largeGameActionLayout: SystemProperties.isGamescopeSession || visibility === Window.FullScreen
     property bool uiDisplayReady: false
     property bool controllerFullscreenRequested: false
     // -1 follows the startup policy; explicit choices last for this app session.

@@ -106,9 +106,12 @@ FocusScope {
         if (!session) return false
         var app = appModel.get(row)
         var component = Qt.createComponent("StreamSegue.qml")
+        var showArtwork = !replaceQuit || window.largeGameActionLayout
         var stream = component.createObject(stackView, {
             "appName": app.name,
-            "artwork": !replaceQuit || window.visibility === Window.FullScreen ? app.boxart : "",
+            "artwork": showArtwork ? app.boxart : "",
+            "artworkModel": showArtwork ? appModel : null,
+            "appId": app.appid,
             "session": session, "isResume": resume
         })
         if (replaceQuit) stackView.replace(stream)

@@ -1,6 +1,7 @@
 import QtQuick 2.0
 import QtQuick.Controls 2.2
 
+import AppModel 1.0
 import SdlGamepadKeyNavigation 1.0
 import Session 1.0
 import SystemProperties 1.0
@@ -8,6 +9,8 @@ import SystemProperties 1.0
 Item {
     id: segue
     property url artwork: ""
+    property AppModel artworkModel
+    property int appId
     property Session session
     property string appName
     property string stageText: ""
@@ -20,6 +23,14 @@ Item {
     property string disconnectHint: ""
 
     ConsoleBackdrop { anchors.fill: parent; artwork: segue.artwork }
+
+    // The initial URL can be a placeholder while the library fetches the image.
+    Connections {
+        target: segue.artworkModel
+        function onArtworkAvailable(appId, image) {
+            if (appId === segue.appId) segue.artwork = image
+        }
+    }
 
     function stageStarting(stage)
     {

@@ -78,6 +78,11 @@ SystemProperties::SystemProperties()
     hasDesktopEnvironment = WMUtils::isRunningDesktopEnvironment();
     isRunningWayland = WMUtils::isRunningWayland();
     isRunningXWayland = isRunningWayland && QGuiApplication::platformName() == "xcb";
+#ifdef Q_OS_LINUX
+    isGamescopeSession = !qEnvironmentVariableIsEmpty("GAMESCOPE_WAYLAND_DISPLAY") ||
+                         !qEnvironmentVariableIsEmpty("GAMESCOPE_XWAYLAND_DISPLAY") ||
+                         qgetenv("XDG_CURRENT_DESKTOP").toLower().split(':').contains("gamescope");
+#endif
     usesMaterial3Theme = QLibraryInfo::version() >= QVersionNumber(6, 5, 0);
 
 #ifdef Q_OS_DARWIN

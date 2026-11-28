@@ -15,7 +15,7 @@ Item {
     readonly property real uiScale: Style.scale(width, height)
     readonly property real sideInset: width * 0.08
     readonly property real verticalInset: Math.round(36 * uiScale)
-    readonly property bool hasArtwork: !Style.placeholder(artwork) && poster.status !== Image.Error
+    readonly property bool hasArtwork: poster.status === Image.Ready
 
     LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
     LayoutMirroring.childrenInherit: true
@@ -72,7 +72,8 @@ Item {
                 readonly property real indicatorSize: Math.round(36 * launchView.uiScale)
                 width: Math.min(details.width, indicatorSize + gap + statusLabel.implicitWidth)
                 height: Math.max(indicatorSize, statusLabel.implicitHeight)
-                anchors.horizontalCenter: launchView.hasArtwork ? undefined : parent.horizontalCenter
+                anchors.left: parent.left
+                anchors.leftMargin: launchView.hasArtwork ? 0 : (parent.width - width) / 2
 
                 BusyIndicator {
                     id: spinner

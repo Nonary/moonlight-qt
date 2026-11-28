@@ -218,12 +218,31 @@ private slots:
         QTest::addColumn<bool>("controllerFullscreen");
         QTest::addColumn<int>("appId");
         QTest::addColumn<int>("runningAppId");
-        QTest::newRow("deck") << QSize(1280, 800) << int(StreamingPreferences::UI_WINDOWED) << true << 1 << 0;
-        QTest::newRow("docked-resume") << QSize(1920, 1080) << int(StreamingPreferences::UI_FULLSCREEN) << false << 2 << 2;
-        QTest::newRow("no-artwork") << QSize(1280, 800) << int(StreamingPreferences::UI_FULLSCREEN) << false << 5 << 0;
-        QTest::newRow("switch-game") << QSize(1280, 800) << int(StreamingPreferences::UI_FULLSCREEN) << false << 3 << 1;
-        QTest::newRow("windowed") << QSize(960, 600) << int(StreamingPreferences::UI_WINDOWED) << false << 1 << 0;
-        QTest::newRow("maximized") << QSize(1280, 800) << int(StreamingPreferences::UI_MAXIMIZED) << false << 1 << 0;
+        QTest::addColumn<bool>("gamescope");
+        QTest::addColumn<bool>("frameless");
+        QTest::addColumn<bool>("lateArtwork");
+        QTest::newRow("deck")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_WINDOWED) << true << 1 << 0 << false << false << false;
+        QTest::newRow("docked-resume")
+            << QSize(1920, 1080) << int(StreamingPreferences::UI_FULLSCREEN) << false << 2 << 2 << false << false << false;
+        QTest::newRow("no-artwork")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_FULLSCREEN) << false << 5 << 0 << false << false << false;
+        QTest::newRow("switch-game")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_FULLSCREEN) << false << 3 << 1 << false << false << false;
+        QTest::newRow("windowed")
+            << QSize(960, 600) << int(StreamingPreferences::UI_WINDOWED) << false << 1 << 0 << false << false << false;
+        QTest::newRow("maximized")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_MAXIMIZED) << false << 1 << 0 << false << false << false;
+        QTest::newRow("gamescope-managed-start")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_WINDOWED) << false << 1 << 0 << true << false << false;
+        QTest::newRow("gamescope-managed-resume")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_WINDOWED) << false << 2 << 2 << true << false << false;
+        QTest::newRow("gamescope-maximized-resume")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_MAXIMIZED) << false << 2 << 2 << true << false << false;
+        QTest::newRow("gamescope-borderless-resume")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_WINDOWED) << false << 2 << 2 << true << true << false;
+        QTest::newRow("gamescope-fullscreen-resume-late-artwork")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_FULLSCREEN) << false << 2 << 2 << true << false << true;
     }
 
     void launchPresentation() {
@@ -232,6 +251,9 @@ private slots:
         QFETCH(bool, controllerFullscreen);
         QFETCH(int, appId);
         QFETCH(int, runningAppId);
+        QFETCH(bool, gamescope);
+        QFETCH(bool, frameless);
+        QFETCH(bool, lateArtwork);
         prefs->uiDisplayMode = static_cast<StreamingPreferences::UIDisplayMode>(displayMode);
         prefs->uiControllerFullscreen = controllerFullscreen;
         prefs->uiLastHostUuid.clear();
@@ -241,12 +263,28 @@ private slots:
         engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
         engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
         engine.rootContext()->setContextProperty("runConfigChecks", false);
+        if (gamescope) {
+            QQmlComponent environment(&engine);
+            environment.setData(R"(
+                import QtQml
+                import SystemProperties 1.0
+                QtObject { Component.onCompleted: SystemProperties.isGamescopeSession = true }
+            )", QUrl());
+            std::unique_ptr<QObject> environmentSetup(environment.create());
+            QVERIFY2(environmentSetup, qPrintable(environment.errorString()));
+        }
         engine.load(QUrl("qrc:/gui/main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
         QVERIFY(root);
-        const bool fullscreen = controllerFullscreen || displayMode == StreamingPreferences::UI_FULLSCREEN;
-        const auto visibility = fullscreen ? QWindow::FullScreen :
+        const bool nativeFullscreen = controllerFullscreen || displayMode == StreamingPreferences::UI_FULLSCREEN;
+        const bool expectLargeLayout = nativeFullscreen || gamescope;
+        if (frameless) {
+            root->setFlags(root->flags() | Qt::FramelessWindowHint);
+            root->show();
+            QVERIFY(root->flags().testFlag(Qt::FramelessWindowHint));
+        }
+        const auto visibility = nativeFullscreen ? QWindow::FullScreen :
             displayMode == StreamingPreferences::UI_MAXIMIZED ? QWindow::Maximized : QWindow::Windowed;
         QTRY_COMPARE(root->visibility(), visibility);
         root->resize(size);
@@ -274,9 +312,18 @@ private slots:
         auto* session = new ConsoleSession(model);
         model->launchSession = session;
         model->runningAppId = runningAppId;
+        if (lateArtwork) model->artworkOverrides.insert(appId, QUrl("qrc:/res/no_app_image.png"));
+        model->refreshArtwork(appId);
         shelf->forceActiveFocus();
         shelf->setProperty("currentIndex", model->indexOfApp(appId));
         QTRY_COMPARE(page->property("selectedApp").toMap().value("appid").toInt(), appId);
+        if (gamescope) {
+            press(SDL_CONTROLLER_BUTTON_X);
+            auto* play = root->findChild<QQuickItem*>("gamePlayButton");
+            QTRY_VERIFY(play && play->hasActiveFocus());
+            const QString actionLabel = runningAppId == appId ? QStringLiteral("Resume") : QStringLiteral("Play");
+            QCOMPARE(play->property("text").toString(), actionLabel);
+        }
         press(SDL_CONTROLLER_BUTTON_A);
 
         if (runningAppId && runningAppId != appId) {
@@ -300,11 +347,42 @@ private slots:
         QCOMPARE(root->visibility(), visibility);
         auto* compact = visualItem(root->contentItem(), "compactLaunchView");
         QVERIFY(compact);
-        QCOMPARE(compact->isVisible(), !fullscreen);
         auto* view = visualItem(root->contentItem(), "fullscreenLaunchView");
-        QCOMPARE(view != nullptr, fullscreen);
+        if (lateArtwork) {
+            QVERIFY(view);
+            auto* poster = visualItem(view, "launchArtwork");
+            QVERIFY(poster && !poster->isVisible());
+            model->refreshArtwork(1); // A different game's cover must not replace the placeholder.
+            QVERIFY(poster->property("source").toUrl().isEmpty());
+            model->artworkOverrides.remove(appId);
+            model->refreshArtwork(appId);
+        }
 
-        if (fullscreen) {
+        const QString capture = qEnvironmentVariable("MOONLIGHT_LAUNCH_CAPTURE_DIR");
+        if (!capture.isEmpty()) {
+            QCOMPARE(root->size(), size);
+            QTest::qWait(300);
+            auto* poster = view ? visualItem(view, "launchArtwork") : nullptr;
+            if (!view) {
+                for (auto* child : compact->findChildren<QQuickItem*>()) {
+                    if (child->property("paintedHeight").isValid()) {
+                        poster = child;
+                        break;
+                    }
+                }
+            }
+            QSizeF paintedSize(0, 0);
+            if (poster && poster->isVisible()) {
+                paintedSize = QSizeF(poster->property("paintedWidth").toReal(),
+                                     poster->property("paintedHeight").toReal());
+            }
+            qInfo() << root->visibility() << root->size() << "poster painted size" << paintedSize;
+            QVERIFY(root->grabWindow().save(capture + "/moonlight-launch-" + QTest::currentDataTag() + ".png"));
+        }
+        QCOMPARE(compact->isVisible(), !expectLargeLayout);
+        QCOMPARE(view != nullptr, expectLargeLayout);
+
+        if (expectLargeLayout) {
             auto* artwork = visualItem(view, "launchArtwork");
             auto* title = visualItem(view, "launchTitle");
             auto* status = visualItem(view, "launchStatus");
@@ -319,6 +397,7 @@ private slots:
                          qPrintable(QString("Rendered artwork height %1 in launch view %2x%3")
                              .arg(artHeight).arg(view->width()).arg(view->height())));
                 QVERIFY(artwork->mapToScene(QPointF(artwork->width(), 0)).x() < title->mapToScene({}).x());
+                QTRY_COMPARE(progress->mapToScene({}).x(), title->mapToScene({}).x());
             } else {
                 QCOMPARE(title->mapToScene(QPointF(title->width() / 2, 0)).x(), view->width() / 2);
             }
@@ -328,12 +407,6 @@ private slots:
             auto* accessibleTitle = QAccessible::queryAccessibleInterface(title);
             QVERIFY(accessibleTitle);
             QCOMPARE(accessibleTitle->role(), QAccessible::Heading);
-            const QString capture = qEnvironmentVariable("MOONLIGHT_LAUNCH_CAPTURE_DIR");
-            if (!capture.isEmpty()) {
-                QCOMPARE(root->size(), size);
-                QTest::qWait(250);
-                QVERIFY(root->grabWindow().save(capture + "/moonlight-launch-" + QTest::currentDataTag() + ".png"));
-            }
             emit session->stageStarting("RTSP handshake");
             QCOMPARE(status->property("text").toString(), QString("Starting RTSP handshake..."));
             auto* accessibleStatus = QAccessible::queryAccessibleInterface(status);
@@ -346,7 +419,7 @@ private slots:
             QVERIFY(status->mapToScene(QPointF(0, status->height())).y() < hint->mapToScene({}).y());
         }
 
-        if (appId == 1 && fullscreen) {
+        if (appId == 1 && expectLargeLayout) {
             emit session->stageFailed("RTSP handshake", 7, "TCP 48010");
             emit session->sessionFinished(0);
             emit session->readyForDeletion();
@@ -364,7 +437,7 @@ private slots:
             QTRY_VERIFY(!root->isVisible());
             QVERIFY(!visualItem(root->contentItem(), "fullscreenLaunchView"));
             QVERIFY(!compact->isVisible());
-            if (runningAppId == appId || !fullscreen) {
+            if (!gamescope && (runningAppId == appId || !expectLargeLayout)) {
                 emit session->quitStarting();
                 QTRY_VERIFY(root->isVisible());
                 auto* action = visualItem(root->contentItem(), "gameActionView");
@@ -379,7 +452,13 @@ private slots:
             emit session->readyForDeletion();
             QTRY_VERIFY(root->isVisible());
         }
-        QTRY_VERIFY(shelf->hasActiveFocus());
+        if (gamescope) {
+            QTRY_VERIFY(page->property("activated").toBool());
+            QVERIFY(page->property("detailsExpanded").toBool());
+            QCOMPARE(page->property("selectedAppId").toInt(), appId);
+        } else {
+            QTRY_VERIFY(shelf->hasActiveFocus());
+        }
         prefs->uiDisplayMode = StreamingPreferences::UI_WINDOWED;
     }
 
