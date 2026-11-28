@@ -1,5 +1,7 @@
 DEFAULT_TIMING_TEST_DIRECTORY ?= .
+ENDTOEND_OVERLAY_OUTPUT ?= $@
+.PHONY: endtoend-overlay-test
 endtoend-overlay-test: $(DEFAULT_TIMING_TEST_DIRECTORY)/tst_endtoenddeckoverlay.cpp $(OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCPATH) -fno-access-control -c $< -o endtoend-overlay-test.o
-	objcopy --redefine-sym main=original_moonlight_main release/main.o endtoend-overlay-app-main.o
-	$(LINK) $(LFLAGS) -Wl,--wrap=LiGetCaptureClockOffset -o $@ endtoend-overlay-test.o endtoend-overlay-app-main.o $(filter-out release/main.o,$(OBJECTS)) $(LIBS)
+	$(CXX) $(CXXFLAGS) $(INCPATH) -Dmain=original_moonlight_main -c $(firstword $(filter %/main.cpp,$(SOURCES))) -o endtoend-overlay-app-main.o
+	$(LINK) $(LFLAGS) -o $(ENDTOEND_OVERLAY_OUTPUT) endtoend-overlay-test.o endtoend-overlay-app-main.o $(filter-out release/main.o,$(OBJECTS)) $(LIBS)

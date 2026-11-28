@@ -104,17 +104,34 @@ Keep these separate: intended source slot, scheduled CPU submission, GPU
 readiness, actual native call, OS presentation feedback, and physical scanout.
 They are related observations, not interchangeable timestamps.
 
-The VRR stats can also report the age of the same frame from host capture to
-an OS display event. The host negotiates separate capture-start metadata and
+The performance overlay can report the age of the same frame from host capture
+to a platform presentation event in fixed-refresh and VRR sessions. The host
+negotiates separate capture-start metadata and
 the client maps the host monotonic clock into the presentation clock using
 periodic four-timestamp probes. Capture timing is requested by default
 when the host advertises v1 and uses encrypted ENet control.
 `MOONLIGHT_CAPTURE_TIMING=0` opts a launch out. The final **End-to-End Latency
-(estimate)** row identifies its endpoint. It prioritizes measured scanout,
-followed by frame-matched and clock-correlated Gamescope predicted scanout,
-and then submission. The clock
-uncertainty field measures alignment. Pacing uses its own readiness and
-submission observations.
+(estimate)** row prioritizes same-frame platform-reported presentation,
+followed by a frame-matched and clock-correlated Gamescope scanout prediction.
+With only a successful native submission, the row shows end-to-end as
+unavailable and labels the separate **Capture-to-submit (estimate)** value.
+The numbers are median and p95. Coverage counts the submissions with a usable
+event for that endpoint, and timing uncertainty includes cross-clock alignment.
+
+FFmpeg associates capture metadata with the compressed packet's reference and
+recovers it from the decoded frame with `AV_CODEC_FLAG_COPY_OPAQUE`. Without
+that API, FFmpeg capture timing is unavailable. PyroWave pairs its synchronous
+decode result with the metadata only when it queues an output. The presentation
+history tracks successful native submissions by ID and drops duplicate host
+captures, unmatched events, and retired clock or display epochs.
+
+Windows Composition uses qualified independent-flip present IDs. DXGI's refresh
+anchor does not provide the same-frame presentation timestamp. On macOS, Metal
+uses its drawable's presented handler for VRR, fixed refresh, and the display
+link. Desktop Wayland uses `wp_presentation` for the committed Vulkan surface.
+Gamescope's nested Wayland output is not treated as the display. It can report
+a prediction through a qualified Vulkan WSI timing interface. These events do
+not measure photons. Pacing uses its own readiness and submission observations.
 
 ## 2. Source map and reading order
 

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <unordered_set>
 
 #include "../../timinggraph.h"
 #include "vrr/presentationtiming.h"
@@ -28,6 +29,7 @@ public:
         m_Next = m_Size = 0;
         m_LastId = 0;
         m_HaveId = false;
+        m_Captures.clear();
     }
 
     void record(const Overlay::TimingGraphInput& event, uint64_t hostStartUs,
@@ -40,20 +42,27 @@ public:
             m_Backend = event.backend;
         }
 
-        if (event.submitted && event.idValid) {
+        bool newSubmission = event.submitted && event.submissionUs;
+        if (newSubmission && event.idValid) {
             if (m_HaveId && event.submissionId < m_LastId) {
                 clear();
             }
+            newSubmission = !m_HaveId || event.submissionId != m_LastId;
             m_LastId = event.submissionId;
             m_HaveId = true;
         }
 
-        if (event.submitted && hostStartUs) {
+        if (newSubmission && hostStartUs && m_Captures.count(hostStartUs) == 0) {
             uint64_t captureUs;
             if (mapCaptureTime(hostStartUs, offsetUs, captureUs) &&
-                    captureUs <= event.submissionUs) {
+                    captureUs <= event.submissionUs &&
+                    event.submissionUs - captureUs < WindowUs) {
+                if (m_Size == m_Samples.size()) {
+                    m_Captures.erase(m_Samples[m_Next].hostStartUs);
+                }
+                m_Captures.insert(hostStartUs);
                 m_Samples[m_Next] = {event.submissionUs, event.submissionId,
-                                     captureUs, uncertaintyUs, 0, 0, event.idValid,
+                                     hostStartUs, captureUs, uncertaintyUs, 0, 0, event.idValid,
                                      PresentationTimeKind::Unavailable};
                 m_Next = (m_Next + 1) % m_Samples.size();
                 m_Size = (std::min)(m_Size + 1, m_Samples.size());
@@ -155,13 +164,14 @@ private:
     }
 
     struct Sample {
-        uint64_t submissionUs, id, captureUs, clockUncertaintyUs;
+        uint64_t submissionUs, id, hostStartUs, captureUs, clockUncertaintyUs;
         uint64_t displayUs, displayUncertaintyUs;
         bool idValid;
         Vrr13::PresentationTimeKind displayKind;
     };
 
     std::array<Sample, Capacity> m_Samples;
+    std::unordered_set<uint64_t> m_Captures;
     size_t m_Next = 0, m_Size = 0;
     uint64_t m_LastId = 0;
     uint32_t m_Backend = 0;

@@ -1520,18 +1520,19 @@ void VrrPacingWorker::recordSubmission(
     if (m_Telemetry != nullptr) {
         Overlay::TimingGraphInput event;
         event.backend = feedback.nativeBackendValid ? uint32_t(feedback.nativeBackend) : 0;
-        event.submitted = observation.submitted;
+        event.submitted = observation.submitted && feedback.submissionTimeValid;
         event.idValid = observation.idValid;
         event.submissionId = observation.id;
-        event.submissionUs = observation.submission;
+        event.submissionUs = feedback.submissionTimeUs;
         // This input goes only to the capture HUD. Predictions can be a little
         // ahead of the poll; the HUD waits until the estimated time has passed.
-        event.displayValid = observation.sampleValid &&
+        event.displayValid = observation.sampleValid && !feedback.captureDisplayIsNested &&
             (observation.timeKind == Vrr13::PresentationTimeKind::DisplayEstimate ||
              (observation.timeKind == Vrr13::PresentationTimeKind::DisplayEvent &&
               observation.sampleTime <= observation.observed));
         event.displayId = observation.sampleId;
         event.displayUs = observation.sampleTime;
+        if (feedback.captureTimingDiscontinuity) m_Telemetry->resetCaptureLatency();
         m_Telemetry->recordCapturePresentation(event, frame.captureStartHostUs(), observation.uncertainty,
                                                observation.timeKind);
     }

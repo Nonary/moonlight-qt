@@ -33,6 +33,7 @@ public:
     virtual bool prepareDecoderContext(AVCodecContext* context, AVDictionary**) override;
     virtual bool prepareDecoderContextInGetFormat(AVCodecContext* context, AVPixelFormat pixelFormat) override;
     virtual void renderFrame(AVFrame* frame) override;
+    void renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer) override;
     virtual IVrrFramePresenter* getVrrFramePresenter() override;
 
     // DXGI can switch to interval one; composition always provides native
@@ -105,7 +106,8 @@ private:
     bool initializeVrrPresentReadyFence();
     bool beginVrrPresentReady();
     bool finishVrrPresentReady(bool releasePresentationWhileWaiting);
-    HRESULT presentPreparedFrame(const DxgiPresentParameters& parameters);
+    HRESULT presentPreparedFrame(const DxgiPresentParameters& parameters,
+                                 VrrPresentFeedback* capture = nullptr);
     UINT legacyPresentFlags() const;
     void initializeVrrPresentationState(SDL_Window* window,
                                         DXGI_SWAP_CHAIN_DESC1* swapChainDesc);

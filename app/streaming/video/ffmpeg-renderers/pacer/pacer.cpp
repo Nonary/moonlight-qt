@@ -62,6 +62,7 @@ void Pacer::shutdown()
         return;
     }
     m_Shutdown = true;
+    if (auto capture = m_Telemetry.captureHistory().lock()) capture->close();
 
     if (m_VrrWorker != nullptr) {
         // The VRR worker owns the renderer context and releases it from its
@@ -303,7 +304,6 @@ bool Pacer::initialize(SDL_Window* window, int maxVideoFps,
                        int vrrLatencyMode, VrrTimingOptions vrrTimingOptions, bool ultraLowLatencyVrr)
 {
     m_MaxVideoFps = maxVideoFps;
-    m_CaptureLatencyRequested = enableVrr;
     m_RendererAttributes = m_VsyncRenderer->getRendererAttributes();
 
     // VRR is deliberately a third pacing mode. It is selected once, before
@@ -491,22 +491,36 @@ void Pacer::renderFrame(AVFrame* frame)
 {
     const uint64_t decoderOutputUs =
         static_cast<uint64_t>(frame->pkt_dts);
-    const uint64_t beforeRender = LiGetMicroseconds();
-    // Render it
-    m_VsyncRenderer->renderFrame(frame);
-    const uint64_t afterRender = LiGetMicroseconds();
-
-    if (m_CaptureLatencyRequested) {
-        uint64_t captureStartHostUs;
-        {
-            QMutexLocker lock(&m_FrameQueueLock);
-            captureStartHostUs = m_LegacyCaptureStarts.take(frame);
-        }
-        Overlay::TimingGraphInput submission;
-        submission.submitted = true;
-        submission.submissionUs = afterRender;
-        m_Telemetry.recordCapturePresentation(submission, captureStartHostUs, 0);
+    CapturePresentObserver observer;
+    if (LiIsCaptureTimingEnabled()) {
+        QMutexLocker lock(&m_FrameQueueLock);
+        const auto captureStartHostUs = m_LegacyCaptureStarts.take(frame);
+        auto history = m_Telemetry.captureHistory();
+        const auto epoch = history.lock()->epoch();
+        observer = [history, epoch, captureStartHostUs](const VrrPresentFeedback& feedback) {
+            if (auto active = history.lock()) {
+                Overlay::TimingGraphInput event;
+                event.backend = feedback.nativeBackendValid ? uint32_t(feedback.nativeBackend) : 0;
+                event.submitted = feedback.presented && !feedback.cancelled &&
+                    feedback.submissionTimeValid;
+                event.idValid = feedback.submissionIdValid;
+                event.submissionId = feedback.submissionId;
+                event.submissionUs = feedback.submissionTimeUs;
+                event.displayValid = feedback.latchSampleValid && !feedback.captureDisplayIsNested &&
+                    (feedback.latchTimeKind == Vrr13::PresentationTimeKind::DisplayEstimate ||
+                     (feedback.latchTimeKind == Vrr13::PresentationTimeKind::DisplayEvent &&
+                      feedback.latchTimeUs <= LiGetMicroseconds()));
+                event.displayId = feedback.latchSubmissionId;
+                event.displayUs = feedback.latchTimeUs;
+                active->record(event, captureStartHostUs, feedback.presentationUncertaintyUs,
+                               feedback.latchTimeKind, epoch, feedback.captureTimingDiscontinuity);
+            }
+        };
     }
+    const uint64_t beforeRender = LiGetMicroseconds();
+    if (observer) m_VsyncRenderer->renderFrameWithCaptureTiming(frame, observer);
+    else m_VsyncRenderer->renderFrame(frame);
+    const uint64_t afterRender = LiGetMicroseconds();
 
     m_Telemetry.recordLegacyFrame(
         afterRender >= decoderOutputUs ?
@@ -580,7 +594,7 @@ void Pacer::submitFrame(AVFrame* frame, uint64_t captureStartHostUs)
 
     // Queue the frame and possibly wake up the render thread
     m_FrameQueueLock.lock();
-    if (m_CaptureLatencyRequested && captureStartHostUs) {
+    if (captureStartHostUs) {
         m_LegacyCaptureStarts.insert(frame, captureStartHostUs);
     }
     if (m_VsyncSource != nullptr) {

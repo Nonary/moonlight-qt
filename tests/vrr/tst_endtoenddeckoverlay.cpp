@@ -1,4 +1,5 @@
 #include "streaming/video/ffmpeg.h"
+#include "streaming/video/framecapturetimestamp.h"
 #include "streaming/video/ffmpeg-renderers/pacer/pacer.h"
 
 #include "assertions.h"
@@ -6,17 +7,96 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <vector>
 
 static bool clockReady = true;
-extern "C" bool __wrap_LiGetCaptureClockOffset(int64_t* offsetUs, uint64_t* uncertaintyUs)
+static int64_t clockOffsetUs = 0;
+static bool readCaptureClock(int64_t* offsetUs, uint64_t* uncertaintyUs)
 {
-    *offsetUs = 0;
+    *offsetUs = clockOffsetUs;
     *uncertaintyUs = 250;
     return clockReady;
 }
 
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+static void checkReorderedDecode()
+{
+    const AVCodec* encoder = avcodec_find_encoder(AV_CODEC_ID_MPEG2VIDEO);
+    const AVCodec* decoder = avcodec_find_decoder(AV_CODEC_ID_MPEG2VIDEO);
+    if (!encoder || !decoder) {
+        std::cout << "FFmpeg reorder test skipped (MPEG-2 encoder or decoder unavailable)\n";
+        return;
+    }
+
+    AVCodecContext* encode = avcodec_alloc_context3(encoder);
+    AVCodecContext* decode = avcodec_alloc_context3(decoder);
+    assert(encode && decode);
+    encode->width = encode->height = 32;
+    encode->time_base = {1, 60};
+    encode->pix_fmt = AV_PIX_FMT_YUV420P;
+    encode->max_b_frames = 2;
+    decode->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+    assert(avcodec_open2(encode, encoder, nullptr) == 0);
+    assert(avcodec_open2(decode, decoder, nullptr) == 0);
+
+    AVFrame* input = av_frame_alloc();
+    AVFrame* output = av_frame_alloc();
+    AVPacket* packet = av_packet_alloc();
+    assert(input && output && packet);
+    input->width = input->height = 32;
+    input->format = AV_PIX_FMT_YUV420P;
+    assert(av_frame_get_buffer(input, 0) == 0);
+    std::vector<int64_t> submitted, displayed;
+
+    const auto receive = [&] {
+        int result;
+        while ((result = avcodec_receive_frame(decode, output)) == 0) {
+            assert(output->pts >= 0 && output->pts < 8);
+            assert(FrameCaptureTimestamp::take(output) ==
+                (output->pts == 3 ? 0 : 10000 + uint64_t(output->pts)));
+            assert(FrameCaptureTimestamp::take(output) == 0);
+            displayed.push_back(output->pts);
+            av_frame_unref(output);
+        }
+        assert(result == AVERROR(EAGAIN) || result == AVERROR_EOF);
+    };
+    const auto transfer = [&] {
+        int result;
+        while ((result = avcodec_receive_packet(encode, packet)) == 0) {
+            submitted.push_back(packet->pts);
+            FrameCaptureTimestamp::attach(packet, packet->pts == 3 ? 0 : 10000 + uint64_t(packet->pts));
+            assert(avcodec_send_packet(decode, packet) == 0);
+            av_packet_unref(packet);
+            receive();
+        }
+        assert(result == AVERROR(EAGAIN) || result == AVERROR_EOF);
+    };
+
+    for (int i = 0; i < 8; ++i) {
+        assert(av_frame_make_writable(input) == 0);
+        for (int plane = 0; plane < 3; ++plane) {
+            memset(input->data[plane], 128 + i, input->linesize[plane] * (plane ? 16 : 32));
+        }
+        input->pts = i;
+        assert(avcodec_send_frame(encode, input) == 0);
+        transfer();
+    }
+    assert(avcodec_send_frame(encode, nullptr) == 0);
+    transfer();
+    assert(avcodec_send_packet(decode, nullptr) == 0);
+    receive();
+    assert(submitted.size() == 8 && displayed.size() == 8 && submitted != displayed);
+    av_frame_free(&input);
+    av_frame_free(&output);
+    av_packet_free(&packet);
+    avcodec_free_context(&encode);
+    avcodec_free_context(&decode);
+    std::cout << "FFmpeg reordered decode: capture timestamps followed decoded frames\n";
+}
+#endif
+
 static void checkOverlay(FFmpegVideoDecoder& decoder, VIDEO_STATS& stats, bool detailed,
-                         const std::string& endpoint, bool timingVisible = true)
+                         const std::string& endpoint)
 {
     char output[4096];
     decoder.stringifyVideoStats(stats, output, sizeof(output), detailed);
@@ -24,35 +104,28 @@ static void checkOverlay(FFmpegVideoDecoder& decoder, VIDEO_STATS& stats, bool d
     const std::string label("End-to-End Latency (estimate): ");
     assert(!text.empty() && text.back() == '\n');
     const auto lastStart = text.rfind('\n', text.size() - 2);
-    if (timingVisible) {
-        assert(lastStart != std::string::npos);
-        assert(text.compare(lastStart + 1, label.size(), label) == 0);
-        assert(text.find(label) == lastStart + 1);
-        assert(text.substr(lastStart + 1).find(endpoint) != std::string::npos);
-        assert(text.find("Incoming smoothness: ") < lastStart);
-    }
-    else {
-        assert(text.find(label) == std::string::npos);
-    }
-    if (detailed) {
-        const auto advanced = text.find("GPU wait within rendering: ");
-        assert(advanced != std::string::npos);
-        if (timingVisible) assert(advanced <= lastStart);
-    }
-    else {
-        assert(text.find("VRR buffer: ") != std::string::npos);
+    assert(lastStart != std::string::npos);
+    assert(text.compare(lastStart + 1, label.size(), label) == 0);
+    assert(text.find(label) == lastStart + 1);
+    assert(text.substr(lastStart + 1 + label.size()).find(endpoint) == 0);
+    assert(text.find("Incoming smoothness: ") < lastStart);
+    if (stats.vrrTelemetryActive) {
+        assert(text.find(detailed ? "GPU wait within rendering: " : "VRR buffer: ") < lastStart);
     }
 }
 
 int main()
 {
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+    checkReorderedDecode();
+#endif
     unsetenv("MOONLIGHT_CAPTURE_TIMING");
     FFmpegVideoDecoder decoder(true);
     decoder.m_VideoFormat = VIDEO_FORMAT_PYROWAVE;
     decoder.m_Pacer = new Pacer(nullptr);
     decoder.m_Pacer->m_Shutdown = true; // The fixture creates no renderer or producer threads.
-    decoder.m_Pacer->m_CaptureLatencyRequested = true;
     auto& telemetry = decoder.m_Pacer->m_Telemetry;
+    telemetry.m_CaptureHistory = std::make_shared<CapturePresentationHistory>(readCaptureClock);
 
     VIDEO_STATS stats{};
     stats.vrrTelemetryActive = true;
@@ -75,7 +148,8 @@ int main()
     submit.submissionUs = now - 18000;
     telemetry.recordCapturePresentation(submit, now - 24000, 0);
     for (const bool detailed : {false, true}) {
-        checkOverlay(decoder, stats, detailed, "6.0 / 6.0 ms (submit only,");
+        checkOverlay(decoder, stats, detailed,
+                     "unavailable | Capture-to-submit (estimate) 6.0 / 6.0 ms");
     }
 
     Overlay::TimingGraphInput display;
@@ -91,15 +165,38 @@ int main()
     display.displayUs = now - 12000;
     telemetry.recordCapturePresentation(display, 0, 50, PresentationTimeKind::DisplayEvent);
     for (const bool detailed : {false, true}) {
-        checkOverlay(decoder, stats, detailed, "12.0 / 12.0 ms (measured scanout,");
+        checkOverlay(decoder, stats, detailed, "12.0 / 12.0 ms (platform-reported presentation,");
     }
 
     clockReady = false;
     checkOverlay(decoder, stats, true, "unavailable");
+    clockReady = true;
+    checkOverlay(decoder, stats, true, "unavailable\n");
+
+    VIDEO_STATS fixed{};
+    checkOverlay(decoder, fixed, false, "unavailable\n");
+    checkOverlay(decoder, fixed, true, "unavailable\n");
+    telemetry.recordCapturePresentation(submit, now - 24000, 0);
+    telemetry.recordCapturePresentation(display, 0, 50, PresentationTimeKind::DisplayEvent);
+    checkOverlay(decoder, fixed, false, "12.0 / 12.0 ms (platform-reported presentation,");
+    checkOverlay(decoder, fixed, true, "12.0 / 12.0 ms (platform-reported presentation,");
+
+    const auto epoch = telemetry.m_CaptureHistory->epoch();
+    telemetry.resetCaptureLatency();
+    telemetry.m_CaptureHistory->record(submit, now - 24000, 0,
+        PresentationTimeKind::Unavailable, epoch); // An old Metal callback after an output change.
+    checkOverlay(decoder, fixed, false, "unavailable\n");
+    telemetry.recordCapturePresentation(submit, now - 24000, 0);
+    clockOffsetUs = 7000;
+    submit.submissionId = 2;
+    submit.submissionUs = now - 10000;
+    telemetry.recordCapturePresentation(submit, now - 22000, 0);
+    checkOverlay(decoder, fixed, false, "unavailable | Capture-to-submit (estimate) 5.0 / 5.0 ms");
+
     setenv("MOONLIGHT_CAPTURE_TIMING", "0", 1);
     checkOverlay(decoder, stats, false, "disabled");
     checkOverlay(decoder, stats, true, "disabled");
-    decoder.m_Pacer->m_CaptureLatencyRequested = false;
-    checkOverlay(decoder, stats, false, "", false);
+    checkOverlay(decoder, fixed, false, "disabled");
+    checkOverlay(decoder, fixed, true, "disabled");
     std::cout << "Production video stats: exact final row and all endpoints passed (compact and advanced)\n";
 }

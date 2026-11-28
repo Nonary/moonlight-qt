@@ -54,7 +54,6 @@ public:
 
     void submitFrame(AVFrame* frame, uint64_t captureStartHostUs = 0);
 
-    bool captureLatencyRequested() const { return m_CaptureLatencyRequested; }
     CaptureLatencyStats captureLatencyStats() const;
 
     bool isVrrActive() const;
@@ -107,7 +106,6 @@ private:
     int m_MaxVideoFps;
     int m_DisplayFps;
     int m_RendererAttributes;
-    bool m_CaptureLatencyRequested = false;
     PacerTelemetry m_Telemetry;
     std::unique_ptr<VrrPacingWorker> m_VrrWorker;
 };

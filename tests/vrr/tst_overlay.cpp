@@ -698,11 +698,46 @@ void testCaptureLatency()
            presented.displayed == 2);
     assert(presented.medianUs == 25000 && presented.p95Us == 25000);
     assert(presented.uncertaintyUs == 270);
+    submission.submissionId = 3;
+    submission.submissionUs = 1026000;
+    latency.record(submission, 991000, 1000, 200, 0); // Repeat the same host capture under a new present ID.
+    latency.record(submission, 1000000, 1000, 200, 0); // Repeated native ID cannot overwrite the association.
+    display.displayId = 3;
+    display.displayUs = 1030000;
+    latency.record(display, 0, 0, 0, 0);
+    const auto deduplicated = latency.stats(1040000);
+    assert(deduplicated.eligible == 2 && deduplicated.displayed == 2);
+    assert(deduplicated.medianUs == 25000 && deduplicated.p95Us == 25000);
     assert(latency.stats(4000000).displayKind == PresentationTimeKind::Unavailable);
     assert(!latency.stats(7000000).valid);
     latency.clear();
     latency.record(display, 0, 0, 0, 0);
     assert(!latency.stats(1020000).valid);
+
+    // A renderer reset/wrapped native counter starts a new identity range.
+    submission.submissionId = UINT32_MAX;
+    submission.submissionUs = 6000000;
+    latency.record(submission, 5990000, 0, 200, 0);
+    submission.submissionId = 0;
+    submission.submissionUs = 6010000;
+    latency.record(submission, 6000000, 0, 200, 0);
+    display.displayId = UINT32_MAX;
+    display.displayUs = 6020000;
+    latency.record(display, 0, 0, 0, 0);
+    display.displayId = 0;
+    display.displayUs = 6015000;
+    latency.record(display, 0, 0, 0, 0);
+    assert(latency.stats(6020000).eligible == 1 && latency.stats(6020000).medianUs == 15000);
+
+    // A stale or unrepresentable mapped capture cannot appear in the HUD.
+    submission.submissionId = 1;
+    submission.submissionUs = 6016000;
+    latency.record(submission, 1, 0, 200, 0);
+    submission.submissionId = 2;
+    latency.record(submission, UINT64_MAX, 1, 200, 0);
+    submission.submissionId = 3;
+    latency.record(submission, 1, INT64_MIN, 200, 0);
+    assert(latency.stats(6020000).eligible == 1);
 }
 } // namespace
 

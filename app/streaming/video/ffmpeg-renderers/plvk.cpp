@@ -543,7 +543,8 @@ bool PlVkRenderer::tryInitializeDevice(VkPhysicalDevice device, VkPhysicalDevice
 #ifdef Q_OS_LINUX
     const char* videoDriver = SDL_GetCurrentVideoDriver();
     const bool gamescopeWsi = isGamescopeWsiPresentation(videoDriver);
-    const bool gamescopeTiming = decoderParams->enableVrr && gamescopeWsi &&
+    const bool gamescopeTiming = gamescopeWsi &&
+        (decoderParams->enableVrr || (!decoderParams->testOnly && LiIsCaptureTimingEnabled())) &&
         isExtensionSupportedByPhysicalDevice(device, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
     if (gamescopeTiming) optionalExtensions.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
 #ifdef VK_EXT_present_timing
@@ -884,18 +885,19 @@ bool PlVkRenderer::initialize(PDECODER_PARAMETERS params)
 #endif
     m_Renderer = pl_renderer_create(m_Log, m_Vulkan->gpu);
 #ifdef HAS_WAYLAND
-    if (m_VrrRequested && m_VrrFallbackReason == VrrFallbackReason::NoFallback) {
+    const bool desktopWayland = isWaylandPresentation(SDL_GetCurrentVideoDriver());
+    const bool vrrFeedback = m_VrrRequested && m_VrrFallbackReason == VrrFallbackReason::NoFallback;
+    if (vrrFeedback || (desktopWayland && !params->testOnly && LiIsCaptureTimingEnabled())) {
         auto feedback = std::make_unique<Vrr13::WaylandFeedback>();
 #ifdef Q_OS_LINUX
         if (m_VulkanTiming && !supportsScheduledPresentation()) feedback.reset();
 #endif
         if (feedback && feedback->initialize(m_Window)) {
             m_PresentationFeedback = std::move(feedback);
-            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                        "Vulkan VRR: Wayland presentation feedback enabled for adaptive buffering");
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Vulkan: Wayland presentation feedback enabled");
         }
         else if (feedback) SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                         "Vulkan VRR: presentation feedback unavailable; native-hitch buffer adaptation inactive");
+                         "Vulkan: Wayland presentation feedback unavailable");
     }
 #endif
     if (m_Renderer == nullptr) {
@@ -1544,9 +1546,10 @@ void PlVkRenderer::finishVrrRenderTiming()
     m_VrrRenderTimingActive = false;
 }
 
-bool PlVkRenderer::submitSwapchainFrame()
+bool PlVkRenderer::submitSwapchainFrame(uint64_t* submissionUs)
 {
     std::lock_guard<std::mutex> lock(m_CommandLock);
+    if (submissionUs) *submissionUs = LiGetMicroseconds();
     return pl_swapchain_submit_frame(m_Swapchain);
 }
 
@@ -2712,62 +2715,74 @@ VrrPresentFeedback PlVkRenderer::presentAdaptive(const VrrPresentRequest& reques
     if (m_PresentationFeedback) {
         feedback.submissionIdValid = true;
         feedback.submissionId = presentationId;
-        Vrr13::Feedback sample;
-        // Return the oldest usable completion; subsequent submissions drain
-        // delayed feedback in order without collapsing intervals.
-        while (m_PresentationFeedback->poll(sample)) {
-            // Keep every native outcome in the independent GPU trace before
-            // filtering it for controller use. Otherwise missing identities
-            // cannot distinguish discarded images from rejected timestamps.
-            if (m_GpuTrace) {
-                const char* event = "wayland_unavailable";
-                const char* reason = "unavailable";
-                switch (sample.outcome) {
-                case Vrr13::Outcome::Presented:
-                    event = "wayland_presented";
-                    reason = sample.presented <= 0 || sample.presented > sample.observed ?
-                        "invalid_timestamp" :
-                        sample.observed - sample.presented > 100 * Vrr13::Millisecond ?
-                        "stale" : sample.uncertainty > 500000 ? "uncertain" : "accepted";
-                    break;
-                case Vrr13::Outcome::Discarded:
-                    event = "wayland_discarded"; reason = "discarded"; break;
-                case Vrr13::Outcome::Reset:
-                    event = "wayland_reset"; reason = "clock_or_output_reset"; break;
-                case Vrr13::Outcome::Unavailable:
-                    break;
-                }
-                GpuTrace::Row row{event, -1, 0,
-                    sample.presented > 0 ? uint64_t(sample.presented / 1000) : 0,
-                    sample.observed > 0 ? uint64_t(sample.observed / 1000) : 0,
-                    sample.id, int64_t(sample.sequence), int64_t(sample.flags),
-                    int64_t(sample.refresh), sample.uncertainty, int64_t(sample.quality)};
-                SDL_strlcpy(row.detail, reason, sizeof(row.detail));
-                m_GpuTrace->record(row);
-            }
-            if (sample.outcome != Vrr13::Outcome::Presented ||
-                sample.presented <= 0 || sample.presented > sample.observed ||
-                sample.observed - sample.presented > 100 * Vrr13::Millisecond ||
-                sample.uncertainty > 500000) continue;
-            feedback.latchSampleValid = true;
-            feedback.latchTimeKind = Vrr13::PresentationTimeKind::DisplayEvent;
-            feedback.latchSubmissionId = sample.id;
-            feedback.latchTimeUs = uint64_t(sample.presented / 1000);
-            feedback.presentationUncertaintyUs = uint64_t((sample.uncertainty + 999) / 1000);
-            if (!m_LoggedPresentationFeedback) {
-                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                            "Vulkan VRR: received Wayland presentation timestamp (clock uncertainty %llu us)",
-                            static_cast<unsigned long long>(feedback.presentationUncertaintyUs));
-                m_LoggedPresentationFeedback = true;
-            }
-            break;
-        }
+        pollWaylandPresentation(feedback);
     }
 #else
     (void) presentationId;
 #endif
     return feedback;
 }
+
+#ifdef HAS_WAYLAND
+void PlVkRenderer::pollWaylandPresentation(VrrPresentFeedback& feedback)
+{
+    Vrr13::Feedback sample;
+    // Return the oldest usable completion; subsequent submissions drain
+    // delayed feedback in order without collapsing intervals.
+    while (m_PresentationFeedback->poll(sample)) {
+        // Keep every native outcome in the independent GPU trace before
+        // filtering it for controller use. Otherwise missing identities
+        // cannot distinguish discarded images from rejected timestamps.
+        if (m_GpuTrace) {
+            const char* event = "wayland_unavailable";
+            const char* reason = "unavailable";
+            switch (sample.outcome) {
+            case Vrr13::Outcome::Presented:
+                event = "wayland_presented";
+                reason = sample.presented <= 0 || sample.presented > sample.observed ?
+                    "invalid_timestamp" :
+                    sample.observed - sample.presented > 100 * Vrr13::Millisecond ?
+                    "stale" : sample.uncertainty > 500000 ? "uncertain" : "accepted";
+                break;
+            case Vrr13::Outcome::Discarded:
+                event = "wayland_discarded"; reason = "discarded"; break;
+            case Vrr13::Outcome::Reset:
+                event = "wayland_reset"; reason = "clock_or_output_reset"; break;
+            case Vrr13::Outcome::Unavailable:
+                break;
+            }
+            GpuTrace::Row row{event, -1, 0,
+                sample.presented > 0 ? uint64_t(sample.presented / 1000) : 0,
+                sample.observed > 0 ? uint64_t(sample.observed / 1000) : 0,
+                sample.id, int64_t(sample.sequence), int64_t(sample.flags),
+                int64_t(sample.refresh), sample.uncertainty, int64_t(sample.quality)};
+            SDL_strlcpy(row.detail, reason, sizeof(row.detail));
+            m_GpuTrace->record(row);
+        }
+        if (sample.outcome == Vrr13::Outcome::Reset) {
+            feedback.captureTimingDiscontinuity = true;
+            break;
+        }
+        if (sample.outcome != Vrr13::Outcome::Presented ||
+            sample.presented <= 0 || sample.presented > sample.observed ||
+            sample.observed - sample.presented > 100 * Vrr13::Millisecond ||
+            sample.uncertainty > 500000) continue;
+        feedback.latchSampleValid = true;
+        feedback.latchTimeKind = Vrr13::PresentationTimeKind::DisplayEvent;
+        feedback.captureDisplayIsNested = !isWaylandPresentation(SDL_GetCurrentVideoDriver());
+        feedback.latchSubmissionId = sample.id;
+        feedback.latchTimeUs = uint64_t(sample.presented / 1000);
+        feedback.presentationUncertaintyUs = uint64_t((sample.uncertainty + 999) / 1000);
+        if (!m_LoggedPresentationFeedback) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Vulkan VRR: received Wayland presentation timestamp (clock uncertainty %llu us)",
+                        static_cast<unsigned long long>(feedback.presentationUncertaintyUs));
+            m_LoggedPresentationFeedback = true;
+        }
+        break;
+    }
+}
+#endif
 
 bool PlVkRenderer::cancelVrrFrame()
 {
@@ -2946,7 +2961,14 @@ bool PlVkRenderer::renderMappedImage(pl_renderer renderer, const pl_frame& sourc
 
 void PlVkRenderer::renderFrame(AVFrame *frame)
 {
+    renderFrameWithCaptureTiming(frame, {});
+}
+
+void PlVkRenderer::renderFrameWithCaptureTiming(AVFrame *frame, const CapturePresentObserver& observer)
+{
     pl_frame mappedFrame = {}, targetFrame = {};
+    VrrPresentFeedback capture;
+    bool submitted;
 
     // If waitToRender() failed to get the next swapchain frame, skip
     // rendering this frame. It probably means the window is occluded.
@@ -3062,8 +3084,37 @@ void PlVkRenderer::renderFrame(AVFrame *frame)
     }
 
     // Submit the frame for display and swap buffers
+    if (observer && renderSucceeded) {
+        capture.nativeBackendValid = true;
+        capture.nativeBackend = VrrNativePresentationBackend::Vulkan;
+        capture.submissionIdValid = true;
+        capture.submissionId = ++m_PresentationId;
+#ifdef HAS_WAYLAND
+        if (m_PresentationFeedback) {
+            if (m_CaptureOutputChanged.exchange(false)) m_PresentationFeedback->clear();
+            m_PresentationFeedback->request(capture.submissionId, false);
+        }
+#endif
+#ifdef Q_OS_LINUX
+        if (m_VulkanTiming) m_VulkanTiming->begin(capture.submissionId, 0);
+#endif
+    }
     m_HasPendingSwapchainFrame = false;
-    if (!submitSwapchainFrame()) {
+    submitted = submitSwapchainFrame(capture.submissionIdValid ? &capture.submissionTimeUs : nullptr);
+    if (capture.submissionIdValid) {
+        capture.presented = capture.submissionTimeValid = submitted;
+#ifdef Q_OS_LINUX
+        if (m_VulkanTiming) m_VulkanTiming->finish(capture);
+#endif
+#ifdef HAS_WAYLAND
+        if (m_PresentationFeedback) {
+            if (submitted) pollWaylandPresentation(capture);
+            else m_PresentationFeedback->clear();
+        }
+#endif
+        observer(capture);
+    }
+    if (!submitted) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "pl_swapchain_submit_frame() failed");
 
@@ -3268,6 +3319,12 @@ bool PlVkRenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info)
         // and balances any acquired frame before resizing on its next prepare.
         m_VrrWindowChangePending.store(true);
     }
+#ifdef HAS_WAYLAND
+    if (info->stateChangeFlags & (WINDOW_STATE_CHANGE_SIZE | WINDOW_STATE_CHANGE_DISPLAY |
+                                  WINDOW_STATE_CHANGE_SUSPENDED | WINDOW_STATE_CHANGE_RESTORED)) {
+        m_CaptureOutputChanged.store(true);
+    }
+#endif
 
     // We can transparently handle size and display changes
     return !(info->stateChangeFlags & ~(WINDOW_STATE_CHANGE_SIZE | WINDOW_STATE_CHANGE_DISPLAY));

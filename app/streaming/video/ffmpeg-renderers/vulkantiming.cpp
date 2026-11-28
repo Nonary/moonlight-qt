@@ -439,6 +439,7 @@ void VulkanTiming::collectScheduledEstimate(VrrPresentFeedback& feedback)
 
     feedback.latchSampleValid = true;
     feedback.latchTimeKind = Vrr13::PresentationTimeKind::DisplayEstimate;
+    feedback.captureDisplayIsNested = false;
     feedback.latchSubmissionId = estimate.id;
     feedback.latchTimeUs = predictedUs;
     feedback.presentationUncertaintyUs = uncertaintyUs;

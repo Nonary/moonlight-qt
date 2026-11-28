@@ -1065,6 +1065,11 @@ bool D3D11VARenderer::prepareDecoderContextInGetFormat(AVCodecContext *context, 
 
 void D3D11VARenderer::renderFrame(AVFrame* frame)
 {
+    renderFrameWithCaptureTiming(frame, {});
+}
+
+void D3D11VARenderer::renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer)
+{
     // Serialize with swapchain resizing. On a shared device this also
     // excludes FFmpeg's decoder from the common immediate context.
     lockPresentation();
@@ -1072,9 +1077,13 @@ void D3D11VARenderer::renderFrame(AVFrame* frame)
     // Keep the existing fixed/unpaced behavior intact while sharing the same
     // preparation and final Present helpers used by the opt-in VRR backend.
     bool prepared = prepareFrameForPresent(frame);
-    HRESULT hr = prepared ? presentPreparedFrame({0, legacyPresentFlags()}) : E_FAIL;
+    VrrPresentFeedback capture;
+    HRESULT hr = prepared ?
+        presentPreparedFrame({0, legacyPresentFlags()}, observer ? &capture : nullptr) : E_FAIL;
 
     unlockPresentation();
+
+    if (observer) observer(capture);
 
     if (FAILED(hr)) {
         if (prepared) {
@@ -2955,17 +2964,40 @@ bool D3D11VARenderer::finishVrrPresentReady(
 }
 
 HRESULT D3D11VARenderer::presentPreparedFrame(
-    const DxgiPresentParameters& parameters)
+    const DxgiPresentParameters& parameters, VrrPresentFeedback* capture)
 {
     if (m_SwapChain == nullptr) {
         return E_FAIL;
     }
 
     if (m_CompositionPresenter.active()) {
-        return m_CompositionPresenter.present(m_CompositionPresentId);
+        if (!capture) return m_CompositionPresenter.present(m_CompositionPresentId);
+        D3D11CompositionPresenter::PresentResult timing;
+        const HRESULT result = m_CompositionPresenter.present(
+            0, LiGetMicroseconds, m_CompositionPresentId, &timing);
+        capture->nativeBackendValid = true;
+        capture->nativeBackend = VrrNativePresentationBackend::Composition;
+        capture->presented = capture->submissionIdValid = capture->submissionTimeValid = result == S_OK;
+        capture->submissionId = m_CompositionPresentId;
+        capture->submissionTimeUs = timing.submissionTimeUs;
+        D3D11CompositionPresenter::DisplayedFrame displayed;
+        if (m_CompositionPresenter.pollDisplayedFrame(LiGetMicroseconds, displayed)) {
+            capture->latchSampleValid = true;
+            capture->latchTimeKind = Vrr13::PresentationTimeKind::DisplayEvent;
+            capture->latchSubmissionId = displayed.id;
+            capture->latchTimeUs = displayed.clock.timeUs;
+            capture->presentationUncertaintyUs = displayed.clock.uncertaintyUs;
+        }
+        return result;
     }
+    const uint64_t submissionUs = capture ? LiGetMicroseconds() : 0;
     const HRESULT result = parameters.present(*m_SwapChain.Get());
     m_DxgiAdmission.presented();
+    if (capture && result == S_OK) {
+        capture->nativeBackendValid = capture->presented = capture->submissionTimeValid = true;
+        capture->nativeBackend = VrrNativePresentationBackend::Dxgi;
+        capture->submissionTimeUs = submissionUs;
+    }
     return result;
 }
 

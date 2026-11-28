@@ -1,6 +1,7 @@
 #include <CaptureClock.h>
 #include <Limelight.h>
 #include "ffmpeg.h"
+#include "framecapturetimestamp.h"
 #include "performancestats.h"
 #include "videothreadpriority.h"
 #include "utils.h"
@@ -705,6 +706,11 @@ bool FFmpegVideoDecoder::initializeAVCodecContext(const AVCodec* decoder, enum A
 
     // Always request low delay decoding
     m_VideoDecoderCtx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+    if (LiIsCaptureTimingEnabled()) {
+        m_VideoDecoderCtx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+    }
+#endif
 
     // Allow display of corrupt frames and frames missing references
     m_VideoDecoderCtx->flags |= AV_CODEC_FLAG_OUTPUT_CORRUPT;
@@ -1227,7 +1233,7 @@ void FFmpegVideoDecoder::finalizeActiveVideoStats()
 void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, int length, bool detailed)
 {
     if (length <= 0) return;
-    if (!m_Pacer || !m_Pacer->captureLatencyRequested()) {
+    if (!m_Pacer) {
         stringifyVideoStatsBody(stats, output, length, detailed);
         return;
     }
@@ -1243,13 +1249,18 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
         if (!capture.valid) {
             footerLength = snprintf(footer, sizeof(footer), "%s: unavailable\n", label);
         }
+        else if (capture.displayKind == Vrr13::PresentationTimeKind::Unavailable) {
+            footerLength = snprintf(footer, sizeof(footer),
+                "%s: unavailable | Capture-to-submit (estimate) %.1f / %.1f ms (median / p95, timing ±%.1f ms)\n",
+                label, capture.medianUs / 1000.0, capture.p95Us / 1000.0,
+                capture.uncertaintyUs / 1000.0);
+        }
         else {
             using Vrr13::PresentationTimeKind;
-            const char* endpoint = "submit only";
-            if (capture.displayKind == PresentationTimeKind::DisplayEvent) endpoint = "measured scanout";
-            if (capture.displayKind == PresentationTimeKind::DisplayEstimate) endpoint = "Gamescope predicted scanout";
+            const char* endpoint = capture.displayKind == PresentationTimeKind::DisplayEvent ?
+                "platform-reported presentation" : "Gamescope predicted scanout";
             footerLength = snprintf(footer, sizeof(footer),
-                "%s: %.1f / %.1f ms (%s, median / p95, clock ±%.1f ms, coverage %.0f%%)\n",
+                "%s: %.1f / %.1f ms (%s, median / p95, timing ±%.1f ms, coverage %.0f%%)\n",
                 label, capture.medianUs / 1000.0, capture.p95Us / 1000.0, endpoint,
                 capture.uncertaintyUs / 1000.0, 100.0 * capture.displayed / capture.eligible);
         }
@@ -2908,14 +2919,23 @@ void FFmpegVideoDecoder::decoderThreadProc()
                     uint64_t receiveUs = 0;
                     uint64_t reassembledUs = 0;
                     uint64_t decodeSubmitUs = 0;
-                    const uint64_t captureStartHostUs = m_FrameInfoQueue.isEmpty() ?
-                        0 : m_FrameInfoQueue.head().captureStartHostUs;
+                    uint64_t captureStartHostUs = 0;
+                    if (m_PyroWaveActive && !m_FrameInfoQueue.isEmpty()) {
+                        // The synchronous PyroWave input path adds metadata
+                        // only when it inserts that input's output into the FIFO.
+                        captureStartHostUs = m_FrameInfoQueue.head().captureStartHostUs;
+                    }
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+                    else if (m_VideoDecoderCtx &&
+                             (m_VideoDecoderCtx->flags & AV_CODEC_FLAG_COPY_OPAQUE)) {
+                        // Follow the decoded frame through reordering and
+                        // decoder drops. A missing association stays missing.
+                        captureStartHostUs = FrameCaptureTimestamp::take(frame);
+                    }
+#endif
 
                     if (vrrActive) {
-                        // Capture timing while the matching DECODE_UNIT is
-                        // still available. RTP timestamp 0 is valid, so
-                        // validity is represented separately rather than
-                        // inferred from the raw value.
+                        // RTP timestamp 0 is valid. Track validity separately.
                         if (!m_FrameInfoQueue.isEmpty()) {
                             // Snapshot without moving the legacy dequeue point.
                             const DECODE_UNIT& du = m_FrameInfoQueue.head();
@@ -3321,7 +3341,15 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
         return DR_OK;
     }
 
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+    if (m_VideoDecoderCtx->flags & AV_CODEC_FLAG_COPY_OPAQUE) {
+        FrameCaptureTimestamp::attach(m_Pkt, du->captureStartHostUs);
+    }
+#endif
     err = avcodec_send_packet(m_VideoDecoderCtx, m_Pkt);
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+    av_buffer_unref(&m_Pkt->opaque_ref);
+#endif
     const auto sendEndUs = gpuTrace ? LiGetMicroseconds() : 0;
     if (gpuTrace) gpuTrace->recordThreadSpan({"packet_send", du->rtpTimestamp, 0,
         decodeSubmitUs, sendEndUs, 0, err}, sendCpu);

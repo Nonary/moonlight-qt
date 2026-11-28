@@ -16,6 +16,7 @@
 #include "streaming/session.h"
 #include "streaming/streamutils.h"
 #include "path.h"
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <condition_variable>
@@ -62,6 +63,18 @@ struct MetalPresentationObservation {
     uint64_t submissionId = 0;
     PresentationClockSample timestamp;
 };
+
+static PresentationClockSample metalPresentedTime(id<MTLDrawable> drawable)
+{
+    const double presented = drawable.presentedTime;
+    if (!std::isfinite(presented) || presented <= 0) return {};
+    const uint64_t beforeUs = LiGetMicroseconds();
+    const double reference = CACurrentMediaTime();
+    const uint64_t afterUs = LiGetMicroseconds();
+    return PresentationClockSample::translate(
+        static_cast<uint64_t>(presented * 10000000.0),
+        static_cast<uint64_t>(reference * 10000000.0), beforeUs, afterUs);
+}
 
 struct MetalCommandCompletion {
     std::mutex lock;
@@ -640,15 +653,42 @@ public:
     }
 
     // Caller frees frame after we return
-    virtual void renderFrameIntoDrawable(AVFrame* frame, id<CAMetalDrawable> drawable)
+    void renderFrameIntoDrawable(AVFrame* frame, id<CAMetalDrawable> drawable,
+                                 const CapturePresentObserver& observer)
     { @autoreleasepool {
         auto commandBuffer = encodeFrameIntoDrawable(frame, drawable);
         if (commandBuffer == nullptr) {
             return;
         }
 
-        // Flip to the newly rendered buffer
+        VrrPresentFeedback submission;
+        if (observer) {
+            const uint64_t submissionId = ++m_NextSubmissionId;
+            const auto callback = observer;
+            [drawable addPresentedHandler:^(id<MTLDrawable> presentedDrawable) {
+                const auto timestamp = metalPresentedTime(presentedDrawable);
+                if (!timestamp.timeUs) return;
+                VrrPresentFeedback display;
+                display.nativeBackendValid = true;
+                display.nativeBackend = VrrNativePresentationBackend::Metal;
+                display.latchSampleValid = true;
+                display.latchSubmissionId = submissionId;
+                display.latchTimeKind = Vrr13::PresentationTimeKind::DisplayEvent;
+                display.latchTimeUs = timestamp.timeUs;
+                display.presentationUncertaintyUs = timestamp.uncertaintyUs;
+                callback(display);
+            }];
+            submission.nativeBackendValid = true;
+            submission.nativeBackend = VrrNativePresentationBackend::Metal;
+            submission.presented = submission.submissionIdValid = submission.submissionTimeValid = true;
+            submission.submissionId = submissionId;
+            submission.submissionTimeUs = LiGetMicroseconds();
+        }
+
+        // Queue the native presentation. Publish its identity before commit
+        // allows the presented handler to run.
         [commandBuffer presentDrawable:drawable];
+        if (observer) observer(submission);
         [commandBuffer commit];
 
         // Wait for the command buffer to complete and free our CVMetalTextureCache references
@@ -806,15 +846,7 @@ public:
         const uint64_t submissionId = ++m_NextSubmissionId;
         auto observation = m_PresentationObservation;
         [m_PreparedDrawable addPresentedHandler:^(id<MTLDrawable> drawable) {
-            if (drawable.presentedTime <= 0) {
-                return; // The compositor skipped this drawable.
-            }
-            const uint64_t beforeUs = LiGetMicroseconds();
-            const double referenceSeconds = CACurrentMediaTime();
-            const uint64_t afterUs = LiGetMicroseconds();
-            const auto timestamp = PresentationClockSample::translate(
-                static_cast<uint64_t>(drawable.presentedTime * 10000000.0),
-                static_cast<uint64_t>(referenceSeconds * 10000000.0), beforeUs, afterUs);
+            const auto timestamp = metalPresentedTime(drawable);
             if (timestamp.timeUs == 0) {
                 return;
             }
@@ -879,7 +911,12 @@ public:
     }
 
     // Caller frees frame after we return
-    virtual void renderFrame(AVFrame* frame) override
+    void renderFrame(AVFrame* frame) override
+    {
+        renderFrameWithCaptureTiming(frame, {});
+    }
+
+    void renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer) override
     { @autoreleasepool {
 #ifdef HAVE_PYROWAVE
         waitForDecode(frame);
@@ -909,6 +946,7 @@ public:
         if (hasDisplayLink()) {
             // Move the buffers into a new AVFrame
             AVFrame* newFrame = av_frame_alloc();
+            if (!newFrame) return;
             av_frame_move_ref(newFrame, frame);
 
             // Replace any existing unrendered frame with this new one
@@ -919,6 +957,7 @@ public:
                 oldFrame = m_LatestUnrenderedFrame;
             }
             m_LatestUnrenderedFrame = newFrame;
+            m_LatestCaptureObserver = observer;
             SDL_UnlockMutex(m_FrameLock);
             SDL_CondSignal(m_FrameReady);
 
@@ -931,7 +970,7 @@ public:
                 return;
             }
 
-            renderFrameIntoDrawable(frame, drawable);
+            renderFrameIntoDrawable(frame, drawable, observer);
         }
     }}
 
@@ -1290,6 +1329,7 @@ public:
     void renderLatestFrameOnDrawable(id<CAMetalDrawable> drawable, CFTimeInterval targetTimestamp)
     {
         AVFrame* frame = nullptr;
+        CapturePresentObserver observer;
 
         // Determine how long we can wait depending on how long our CAMetalDisplayLink
         // says we have until the next frame needs to be rendered. We will wait up to
@@ -1304,12 +1344,13 @@ public:
         if (m_LatestUnrenderedFrame != nullptr || SDL_CondWaitTimeout(m_FrameReady, m_FrameLock, waitTimeMs) == 0) {
             frame = m_LatestUnrenderedFrame;
             m_LatestUnrenderedFrame = nullptr;
+            observer = std::move(m_LatestCaptureObserver);
         }
         SDL_UnlockMutex(m_FrameLock);
 
         // Render a frame if we got one in time
         if (frame != nullptr) {
-            renderFrameIntoDrawable(frame, drawable);
+            renderFrameIntoDrawable(frame, drawable, observer);
             av_frame_free(&frame);
         }
     }
@@ -1328,10 +1369,11 @@ private:
     MacDisplayTiming m_DisplayTiming;
     id<CAMetalDrawable> m_PreparedDrawable;
     VrrPresentFeedback m_PreparedFeedback;
-    uint64_t m_NextSubmissionId;
+    std::atomic<uint64_t> m_NextSubmissionId;
     std::shared_ptr<MetalPresentationObservation> m_PresentationObservation;
     CAFrameRateRange m_FrameRateRange;
     AVFrame* m_LatestUnrenderedFrame;
+    CapturePresentObserver m_LatestCaptureObserver;
     SDL_mutex* m_FrameLock;
     SDL_cond* m_FrameReady;
     CVMetalTextureCacheRef m_TextureCache;
