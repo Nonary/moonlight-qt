@@ -79,24 +79,7 @@ jobs:
           restore-keys: |
             flatpak-ccache-v1-${{ runner.arch }}-${{ steps.flatpak-sdk.outputs.abi }}-${{ hashFiles('packaging/flatpak/**', 'app/deploy/linux/appimage/*.patch', '.github/workflows/build-release.yml') }}-
       - name: Pin manifest to release source and version
-        run: |
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          path = Path('packaging/flatpak/com.moonlight_stream.Moonlight.json')
-          manifest = json.loads(path.read_text())
-          for dependency in manifest['modules']:
-              for source in dependency.get('sources', []):
-                  if source.get('type') == 'patch':
-                      original = (path.parent / source['path']).resolve()
-                      staged = path.parent / original.name
-                      staged.write_bytes(original.read_bytes())
-                      source['path'] = staged.name
-          module = next(m for m in manifest['modules'] if m['name'] == 'moonlight')
-          module['sources'][0]['commit'] = os.environ['GITHUB_SHA']
-          module['sources'][1]['commands'] = ['echo ' + os.environ['CI_VERSION'] + ' > app/version.txt']
-          path.write_text(json.dumps(manifest, indent=4) + '\n')
-          PY
+        run: python3 scripts/prepare-flatpak.py "$GITHUB_SHA" "$CI_VERSION"
       - name: Build Flatpak
         run: |
           dbus-run-session -- flatpak run --env=CCACHE_DIR="$CCACHE_DIR" --env=CCACHE_MAXSIZE=512M org.flatpak.Builder --user --force-clean --sandbox --ccache --jobs="$BUILD_JOBS" --rebuild-on-sdk-change \
