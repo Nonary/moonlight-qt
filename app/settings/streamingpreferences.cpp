@@ -53,6 +53,7 @@
 #define SER_STARTWINDOWED "startwindowed"
 #define SER_FRAMEPACING "framepacing"
 #define SER_CONNWARNINGS "connwarnings"
+#define SER_STEAMOVERLAYWARNING "steamperformanceoverlaywarning"
 #define SER_HIDEVRRBUFFERWARNINGS "hidevrrbufferwarnings"
 #define SER_CONFWARNINGS "confwarnings"
 #define SER_UIDISPLAYMODE "uidisplaymode"
@@ -240,6 +241,7 @@ void StreamingPreferences::reload()
     absoluteTouchMode = settings.value(SER_ABSTOUCHMODE, true).toBool();
     framePacing = settings.value(SER_FRAMEPACING, false).toBool();
     connectionWarnings = settings.value(SER_CONNWARNINGS, true).toBool();
+    steamPerformanceOverlayWarning = settings.value(SER_STEAMOVERLAYWARNING, true).toBool();
     hideVrrBufferWarnings = settings.value(SER_HIDEVRRBUFFERWARNINGS, false).toBool();
     configurationWarnings = settings.value(SER_CONFWARNINGS, true).toBool();
     richPresence = settings.value(SER_RICHPRESENCE, true).toBool();
@@ -488,6 +490,7 @@ void StreamingPreferences::save()
     settings.setValue(SER_ABSTOUCHMODE, absoluteTouchMode);
     settings.setValue(SER_FRAMEPACING, framePacing);
     settings.setValue(SER_CONNWARNINGS, connectionWarnings);
+    settings.setValue(SER_STEAMOVERLAYWARNING, steamPerformanceOverlayWarning);
     settings.setValue(SER_HIDEVRRBUFFERWARNINGS, hideVrrBufferWarnings);
     settings.setValue(SER_CONFWARNINGS, configurationWarnings);
     settings.setValue(SER_RICHPRESENCE, richPresence);

@@ -113,11 +113,20 @@ static xcb_window_t findMangoApp(xcb_connection_t* x, xcb_window_t root)
     const auto owner = windowOwner(x, mango);
     if (!owner || cardinal(x, mango, "_NET_WM_PID") != owner) return XCB_WINDOW_NONE;
 
-    const auto requestAttrs = xcb_get_window_attributes(x, mango);
-    std::unique_ptr<xcb_get_window_attributes_reply_t, decltype(&free)> attrs(
-        xcb_get_window_attributes_reply(x, requestAttrs, nullptr), free);
-    if (!attrs || attrs->map_state != XCB_MAP_STATE_VIEWABLE) return XCB_WINDOW_NONE;
     return mango;
+}
+
+static bool mangoStateMatches(xcb_connection_t* x, xcb_window_t mango, State state)
+{
+    const auto role = cardinal(x, mango, "GAMESCOPE_EXTERNAL_OVERLAY", UINT32_MAX);
+    if (role != (state == Off ? 0 : 1)) return false;
+
+    const auto request = xcb_get_window_attributes(x, mango);
+    std::unique_ptr<xcb_get_window_attributes_reply_t, decltype(&free)> attrs(
+        xcb_get_window_attributes_reply(x, request, nullptr), free);
+    // SteamOS can unmap MangoApp entirely when the overlay is off.
+    return attrs && (attrs->map_state == XCB_MAP_STATE_VIEWABLE ||
+                     (state == Off && attrs->map_state == XCB_MAP_STATE_UNMAPPED));
 }
 
 static bool sameFile(const struct stat& a, const struct stat& b)
@@ -224,11 +233,10 @@ static State probe(uint32_t window, uint32_t clientPid)
     const auto config = readConfig(configFile.get(), before);
     const auto state = configState(config);
     if (state == Unknown) return Unknown;
-    const uint32_t expectedRole = state == Off ? 0 : 1;
-    if (cardinal(steam.get(), mango, "GAMESCOPE_EXTERNAL_OVERLAY", UINT32_MAX) != expectedRole ||
+    if (!mangoStateMatches(steam.get(), mango, state) ||
         findMangoApp(steam.get(), steamRoot) != mango ||
         readConfig(configFile.get(), after) != config || !sameFile(before, after) ||
-        cardinal(steam.get(), mango, "GAMESCOPE_EXTERNAL_OVERLAY", UINT32_MAX) != expectedRole ||
+        !mangoStateMatches(steam.get(), mango, state) ||
         !focused(steam.get(), steamRoot, display, app, window)) return Unknown;
     return state;
 }

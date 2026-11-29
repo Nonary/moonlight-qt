@@ -850,9 +850,7 @@ bool Session::recoverDockVrr(QQuickWindow* window)
 bool Session::checkSteamPerformanceOverlay(QQuickWindow* window)
 {
 #if defined(Q_OS_LINUX) && defined(MOONLIGHT_FLATPAK_BUILD)
-    if (!m_Preferences->enableVrr || !window ||
-        QGuiApplication::platformName() != QStringLiteral("xcb") ||
-        qgetenv("SteamOS") != "1" || qgetenv("XDG_CURRENT_DESKTOP") != "gamescope") {
+    if (!m_Preferences->enableVrr || !window || !SystemProperties::supportsSteamPerformanceOverlayWarning()) {
         return false;
     }
 

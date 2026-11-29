@@ -72,6 +72,18 @@ SystemProperties::BenqGr10State SystemProperties::benqGr10State()
     return Gr10Absent;
 }
 
+bool SystemProperties::supportsSteamPerformanceOverlayWarning()
+{
+#if defined(Q_OS_LINUX) && defined(MOONLIGHT_FLATPAK_BUILD)
+    return QGuiApplication::platformName() == QStringLiteral("xcb") &&
+           qgetenv("SteamOS") == "1" &&
+           qgetenv("XDG_CURRENT_DESKTOP") == "gamescope" &&
+           qgetenv("XDG_SESSION_DESKTOP") == "gamescope";
+#else
+    return false;
+#endif
+}
+
 SystemProperties::SystemProperties()
 {
     versionString = QString(VERSION_STR);

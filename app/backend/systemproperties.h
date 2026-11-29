@@ -20,10 +20,13 @@ public:
     Q_INVOKABLE static BenqGr10State benqGr10State();
     static constexpr const char* Gr10RecoverySocket = "/run/benq-gr10-vrr/preflight.sock";
 
+    static bool supportsSteamPerformanceOverlayWarning();
+
     // Static properties queried synchronously during the constructor
     Q_PROPERTY(bool isRunningWayland MEMBER isRunningWayland CONSTANT)
     Q_PROPERTY(bool isRunningXWayland MEMBER isRunningXWayland CONSTANT)
     Q_PROPERTY(bool isGamescopeSession MEMBER isGamescopeSession CONSTANT)
+    Q_PROPERTY(bool supportsSteamPerformanceOverlayWarning READ supportsSteamPerformanceOverlayWarning CONSTANT)
     Q_PROPERTY(bool isWow64 MEMBER isWow64 CONSTANT)
     Q_PROPERTY(bool isDarwin MEMBER isDarwin CONSTANT)
     Q_PROPERTY(QString friendlyNativeArchName MEMBER friendlyNativeArchName CONSTANT)

@@ -229,10 +229,13 @@ For SteamOS Gaming Mode Flatpak launches with VRR requested, Start and Resume
 share an asynchronous performance-overlay check. The probe verifies Gamescope
 focus on Moonlight's Xwayland window, the running MangoApp window and its X
 client owner, and agreement between MangoApp's external-overlay role and the
-current session config. Unavailable or inconsistent data yields Unknown. A
-confirmed Off result shows a noninteractive banner above the launch artwork in
-Gaming Mode. The launch UI waits up to 300 ms for the probe and shows a
-confirmed warning for the same 3.5 seconds as other stream launch warnings.
+current session config. MangoApp may be unmapped at level 0. The probe accepts
+that state only when the role and config both indicate Off. Unavailable or
+inconsistent data yields Unknown. A confirmed Off result shows a noninteractive
+banner above the launch artwork in Gaming Mode. The launch UI waits up to
+300 ms for the probe and shows a confirmed warning for the same 3.5 seconds
+as other stream launch warnings. The Gaming Mode Video settings can disable
+the warning and skip the probe on later launches.
 
 On SteamOS, a locally installed BenQ GR10 helper can restore a lost VRR range before Moonlight probes the presentation settings or contacts the host to launch. The Video settings show a restart checkbox when the GR10 USB controller is present. The preference defaults to off. Before requesting recovery, the client checks the saved opt-in, the connected dock and installed helper, the selected output, the VRR and V-sync preferences, and the known broken LG EDID. The helper verifies the dock, waits for the original display range and wired route, and reports its result over a local socket. A failed display recovery offers fixed-refresh playback for that session. The optional system trace records DRM ownership, connector state, VRR range and live DP AUX responses across compositor transitions.
 

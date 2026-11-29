@@ -245,6 +245,8 @@ private slots:
             << QSize(3840, 2160) << int(StreamingPreferences::UI_WINDOWED) << false << 2 << 2 << true << false << false;
         QTest::newRow("gamescope-no-art")
             << QSize(1280, 720) << int(StreamingPreferences::UI_WINDOWED) << false << 5 << 0 << true << false << false;
+        QTest::newRow("gamescope-overlay-warning-disabled")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_WINDOWED) << false << 2 << 2 << true << false << false;
         QTest::newRow("gamescope-switch")
             << QSize(1920, 1080) << int(StreamingPreferences::UI_WINDOWED) << false << 3 << 1 << true << false << false;
         QTest::newRow("gamescope-fullscreen-resume-late-artwork")
@@ -260,6 +262,9 @@ private slots:
         QFETCH(bool, gamescope);
         QFETCH(bool, frameless);
         QFETCH(bool, lateArtwork);
+        const QByteArray tag = QTest::currentDataTag();
+        const QScopedValueRollback<bool> overlayWarning(prefs->steamPerformanceOverlayWarning,
+                                                         tag != "gamescope-overlay-warning-disabled");
         prefs->uiDisplayMode = static_cast<StreamingPreferences::UIDisplayMode>(displayMode);
         prefs->uiControllerFullscreen = controllerFullscreen;
         prefs->uiLastHostUuid.clear();
@@ -316,8 +321,8 @@ private slots:
         auto* model = qobject_cast<ConsoleAppModel*>(page->property("appModel").value<QObject*>());
         QVERIFY(model);
         auto* session = new ConsoleSession(model);
-        const QByteArray tag = QTest::currentDataTag();
         session->reportSteamOverlayOff = gamescope || tag == "deck" || tag == "docked-resume" || tag == "windowed";
+        const bool hasOverlayWarning = prefs->steamPerformanceOverlayWarning && session->reportSteamOverlayOff;
         const bool hasLaunchWarning = tag == "maximized";
         if (hasLaunchWarning) session->launchWarnings = {QStringLiteral("Software decoding may reduce performance.")};
         model->launchSession = session;
@@ -358,7 +363,7 @@ private slots:
             }
             QVERIFY(QMetaObject::invokeMethod(manager, "quitAppCompleted", Q_ARG(QVariant, QVariant())));
         }
-        if (hasLaunchWarning || session->reportSteamOverlayOff) {
+        if (hasLaunchWarning || hasOverlayWarning) {
             QTRY_VERIFY(visualItem(root->contentItem(), "launchWarningBanner") &&
                         visualItem(root->contentItem(), "launchWarningBanner")->isVisible());
             auto* warning = visualItem(root->contentItem(), "launchWarningBanner");
@@ -366,7 +371,12 @@ private slots:
             QVERIFY(copy);
             const auto expected = hasLaunchWarning ? session->launchWarnings.first() :
                                                      QStringLiteral("Steam Performance Overlay is off.");
-            QVERIFY(copy->property("text").toString().contains(expected));
+            const auto text = copy->property("text").toString();
+            QVERIFY(text.contains(expected));
+            if (hasOverlayWarning) {
+                QVERIFY(text.contains("VRR may not work because of Gamescope bugs."));
+                QVERIFY(text.contains("level 1 or higher"));
+            }
             QVERIFY(!session->started);
             QVERIFY(!warning->hasActiveFocus());
             QVERIFY(copy->height() > 0 && warning->height() >= copy->height());
@@ -374,7 +384,11 @@ private slots:
                 QVERIFY(warning->mapToScene({0, warning->height()}).y() <= title->mapToScene({}).y());
             }
         }
-        QTRY_VERIFY_WITH_TIMEOUT(session->started, hasLaunchWarning || session->reportSteamOverlayOff ? 4600 : 1500);
+        QTRY_VERIFY_WITH_TIMEOUT(session->started, hasLaunchWarning || hasOverlayWarning ? 4600 : 1500);
+        if (!hasLaunchWarning && !hasOverlayWarning) {
+            auto* warning = visualItem(root->contentItem(), "launchWarningBanner");
+            QVERIFY(!warning || !warning->isVisible());
+        }
         QCOMPARE(QGuiApplication::focusWindow(), root);
         QCOMPARE(root->visibility(), visibility);
         auto* compact = visualItem(root->contentItem(), "compactLaunchView");
@@ -1825,11 +1839,13 @@ ApplicationWindow {
         QTest::newRow("desktop-fullscreen") << true << false << false;
         QTest::newRow("controller-fullscreen") << true << true << false;
         QTest::newRow("gamescope-pointer") << false << false << true;
+        QTest::newRow("gamescope-warning-toggle") << false << true << true;
     }
     void settingsPresentation() {
         QFETCH(bool, fullscreen);
         QFETCH(bool, controller);
         QFETCH(bool, gamescope);
+        QScopedValueRollback<bool> warningEnabled(prefs->steamPerformanceOverlayWarning, true);
         QQmlApplicationEngine engine;
         engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
         QScopedValueRollback<QString> host(prefs->uiLastHostUuid, {});
@@ -1841,7 +1857,12 @@ ApplicationWindow {
             environment.setData(R"(
                 import QtQml
                 import SystemProperties 1.0
-                QtObject { Component.onCompleted: SystemProperties.isGamescopeSession = true }
+                QtObject {
+                    Component.onCompleted: {
+                        SystemProperties.isGamescopeSession = true
+                        SystemProperties.supportsSteamPerformanceOverlayWarning = true
+                    }
+                }
             )", QUrl());
             std::unique_ptr<QObject> environmentSetup(environment.create());
             QVERIFY2(environmentSetup, qPrintable(environment.errorString()));
@@ -1879,6 +1900,24 @@ ApplicationWindow {
         QVERIFY(resolution);
         auto* pane = root->findChild<QQuickItem*>("settingsContent");
         QVERIFY(pane);
+        auto* overlayWarning = root->findChild<QQuickItem*>("steamPerformanceOverlayWarning");
+        QVERIFY(overlayWarning);
+        QCOMPARE(overlayWarning->isVisible(), gamescope);
+        if (qstrcmp(QTest::currentDataTag(), "gamescope-warning-toggle") == 0) {
+            press(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+            for (int i = 0; i < 40 && !overlayWarning->hasActiveFocus(); ++i)
+                press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+            QVERIFY(overlayWarning->hasActiveFocus());
+            QVERIFY(overlayWarning->property("checked").toBool());
+            press(SDL_CONTROLLER_BUTTON_A);
+            QVERIFY(!prefs->steamPerformanceOverlayWarning);
+            prefs->save();
+            QCOMPARE(QSettings().value("steamperformanceoverlaywarning").toBool(), false);
+            press(SDL_CONTROLLER_BUTTON_A);
+            QVERIFY(prefs->steamPerformanceOverlayWarning);
+            prefs->save();
+            return;
+        }
         const auto capture = [&](const QString& state) {
             const QString dir = qEnvironmentVariable("CONSOLE_UI_CAPTURE_DIR");
             if (dir.isEmpty()) return;

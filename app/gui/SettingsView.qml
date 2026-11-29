@@ -1567,6 +1567,19 @@ FocusScope {
                     }
                 }
 
+                ConsoleCheckBox {
+                    width: parent.width
+                    objectName: "steamPerformanceOverlayWarning"
+                    text: qsTr("Warn when the Steam Performance Overlay is off")
+                    visible: SystemProperties.supportsSteamPerformanceOverlayWarning
+                    checked: StreamingPreferences.steamPerformanceOverlayWarning
+                    onToggled: StreamingPreferences.steamPerformanceOverlayWarning = checked
+
+                    ToolTip.delay: 1000
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
+                    ToolTip.text: qsTr("Gamescope bugs can prevent VRR from working with the Steam Performance Overlay off. The warning recommends setting the overlay to level 1 or higher.")
+                }
+
                 VrrTimingSettings {
                     width: parent.width
                     visible: StreamingPreferences.enableVrr

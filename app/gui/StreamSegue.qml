@@ -5,6 +5,7 @@ import AppModel 1.0
 import SdlGamepadKeyNavigation 1.0
 import Session 1.0
 import SystemProperties 1.0
+import StreamingPreferences 1.0
 import "ConsoleStyle.js" as Style
 
 Item {
@@ -28,7 +29,7 @@ Item {
     function finishLaunchPreflight(overlayOff) {
         if (!launchUiVisible || quitting || stackView.currentItem !== segue) return
         if (overlayOff) {
-            const warning = qsTr("Steam Performance Overlay is off. Set it to level 1 if VRR frame pacing looks uneven.")
+            const warning = qsTr("Steam Performance Overlay is off. VRR may not work because of Gamescope bugs. Set the overlay to level 1 or higher.")
             console.warn(warning)
             launchWarningText = launchWarningText ? launchWarningText + "\n\n" + warning : warning
         }
@@ -266,7 +267,8 @@ Item {
             }
 
             segue.launchWarningText = warnings.join("\n\n")
-            if (!session.checkSteamPerformanceOverlay(window)) {
+            if (!StreamingPreferences.steamPerformanceOverlayWarning ||
+                    !session.checkSteamPerformanceOverlay(window)) {
                 finishLaunchPreflight(false)
             }
         }
