@@ -1669,12 +1669,15 @@ ApplicationWindow {
             button(SDL_CONTROLLERBUTTONUP, key);
             settleLayout(engine, root);
         };
-        const auto click = [&](QQuickItem* item) {
+        const auto flushLayout = [&] {
             settleLayout(engine, root);
 #if QT_VERSION < QT_VERSION_CHECK(6, 3, 0)
-            // Qt 6.2 needs a rendered frame to polish the popup footer.
+            // Qt 6.2 needs a rendered frame to finish polishing the layout.
             root->grabWindow();
 #endif
+        };
+        const auto click = [&](QQuickItem* item) {
+            flushLayout();
             QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
                               item->mapToScene(item->boundingRect().center()).toPoint());
         };
@@ -1729,9 +1732,13 @@ ApplicationWindow {
             press(SDL_CONTROLLER_BUTTON_A);
         } else {
             // Search focuses the row before its deferred scroll into view.
-            QTRY_VERIFY(QRect(QPoint(), root->size()).contains(
-                action->mapToScene(action->boundingRect().center()).toPoint()));
-            click(action);
+            // Check the rendered scroll viewport before clicking the result.
+            flushLayout();
+            auto* viewport = page->findChild<QQuickItem*>("settingsContent");
+            QVERIFY(viewport);
+            QTRY_VERIFY(viewport->contains(action->mapToItem(viewport, action->boundingRect().center())));
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                              action->mapToScene(action->boundingRect().center()).toPoint());
         }
         auto* dialog = root->findChild<QObject*>("pyrowaveCalibrationDialog");
         QTRY_VERIFY(dialog && dialog->property("opened").toBool());
