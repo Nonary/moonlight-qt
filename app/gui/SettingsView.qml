@@ -1266,9 +1266,13 @@ FocusScope {
                 Column {
                     width: parent.width
                     spacing: Style.px(12, settingsShell.Window.window)
-                    visible: slider.pyroWave && (Qt.platform.os === "linux" || Qt.platform.os === "windows")
+                    visible: slider.pyroWave && Qt.platform.os === "windows"
 
-                    Component.onCompleted: NetworkBuffers.refresh()
+                    Component.onCompleted: {
+                        if (Qt.platform.os === "windows") {
+                            NetworkBuffers.refresh()
+                        }
+                    }
 
                     ConsoleText {
                         width: parent.width
@@ -1285,7 +1289,6 @@ FocusScope {
 
                         ConsoleListRow {
                             text: qsTr("Fix it")
-                            visible: NetworkBuffers.canApply
                             enabled: !NetworkBuffers.busy
                             onClicked: NetworkBuffers.apply()
 
@@ -1299,13 +1302,6 @@ FocusScope {
                             text: qsTr("Copy command")
                             onClicked: NetworkBuffers.copyCommand()
                         }
-                    }
-
-                    ConsoleText {
-                        width: parent.width
-                        wrapMode: Text.Wrap
-                        visible: NetworkBuffers.needsFix && !NetworkBuffers.canApply
-                        text: NetworkBuffers.manualHint + "\n" + NetworkBuffers.manualCommand
                     }
 
                     ConsoleText {

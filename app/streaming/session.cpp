@@ -1302,10 +1302,12 @@ bool Session::validateLaunch(SDL_Window* testWindow)
                 emitLaunchWarning(tr("PyroWave is set to %1 Mbps, but this PC's %2 Mbps wired link carries at most %3 Mbps including FEC and headers. Lower the bitrate or run calibration.")
                                   .arg(m_StreamConfig.bitrate / 1000).arg(clientLinkMbps).arg(clientLinkMbps));
             }
+#ifdef Q_OS_WIN
             const QString bufferWarning = NetworkBuffers::launchWarning();
             if (!bufferWarning.isEmpty()) {
                 emitLaunchWarning(bufferWarning);
             }
+#endif
         }
     }
 
