@@ -792,7 +792,7 @@ private slots:
                 QCOMPARE(label("confirm"),QString(swapped ? "B" : "A"));
                 QCOMPARE(label("back"),QString(swapped ? "A" : "B"));
                 QCOMPARE(label("options"),QString(swapped ? "Y" : "X"));
-                QCOMPARE(label("done"),QString(swapped ? "X" : "Y"));
+                QCOMPARE(label("done"),QString("RT"));
                 QCOMPARE(label("sections"),QString("LB / RB"));
             }
         }
@@ -803,11 +803,12 @@ private slots:
                 QCOMPARE(label("confirm"),QString::fromUtf8(swapped ? "○" : "×"));
                 QCOMPARE(label("back"),QString::fromUtf8(swapped ? "×" : "○"));
                 QCOMPARE(label("options"),QString::fromUtf8(swapped ? "△" : "□"));
-                QCOMPARE(label("done"),QString::fromUtf8(swapped ? "□" : "△"));
+                QCOMPARE(label("done"),QString("R2"));
                 QCOMPARE(label("sections"),QString("L1 / R1"));
             }
         }
         select(SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO);
+        QCOMPARE(label("done"),QString("ZR"));
         QCOMPARE(label("sections"),QString("L / R"));
         prefs->swapFaceButtons=false;
         QCOMPARE(label("confirm"),QString("B"));
@@ -1210,6 +1211,39 @@ private slots:
         const int appId = dialog->property("appId").toInt();
         QVERIFY(!resetBitrate->isVisible() && !resetHdr->isVisible());
         QTRY_VERIFY(resolution->hasActiveFocus());
+        // Open the profile's custom-width field through the controller UI.
+        resolution->setProperty("currentIndex", resolution->property("count").toInt() - 1);
+        auto* customWidth = dialog->findChild<QQuickItem*>("gameProfileWidth");
+        QVERIFY(customWidth);
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        QTRY_VERIFY(customWidth->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_A);
+        auto* keyboard = root->findChild<QObject*>("consoleKeyboard");
+        QVERIFY(keyboard);
+        QTRY_VERIFY(keyboard->property("opened").toBool());
+        auto* keys = keyboard->findChild<QQuickItem*>("keyboardKeys");
+        QVERIFY(keys);
+        QCOMPARE(keys->property("columns").toInt(), 3);
+        QVERIFY(keyboard->property("numberPad").toBool());
+        QVERIFY(keyboard->property("height").toReal() <= size.height());
+        if (!capture.isEmpty()) {
+            QTest::qWait(100);
+            QVERIFY(root->grabWindow().save(capture + "/keypad-" + QTest::currentDataTag() + ".png"));
+        }
+        keyboard->setProperty("draftText", "1440");
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+        auto* pad = virtualControllers.first();
+        QCOMPARE(SDL_JoystickSetVirtualAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, SDL_JOYSTICK_AXIS_MAX), 0);
+        QTRY_VERIFY(!keyboard->property("visible").toBool());
+        QCOMPARE(SDL_JoystickSetVirtualAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, SDL_JOYSTICK_AXIS_MIN), 0);
+#else
+        emit navigation->triggerPressed(1);
+#endif
+        QTRY_VERIFY(!keyboard->property("visible").toBool());
+        QCOMPARE(customWidth->property("text").toString(), QString("1440"));
+        QTRY_VERIFY(customWidth->hasActiveFocus());
+        resolution->setProperty("currentIndex", 0);
+        resolution->forceActiveFocus();
         press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
         press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
         QTRY_VERIFY(row->hasActiveFocus());
