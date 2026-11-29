@@ -1,5 +1,8 @@
 name: Daily Windows, macOS and Linux prerelease
 on:
+  # Explicit early-release commits trigger the same gated nightly as a dispatch.
+  push:
+    branches: [master]
   schedule:
     - cron: '47 6 * * *'
   workflow_dispatch:
@@ -16,7 +19,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   prepare:
-    if: github.repository == 'Nonary/moonlight-qt' && github.ref == 'refs/heads/master' && vars.DAILY_RELEASE_SOURCE_BRANCH == 'master' && (github.event_name == 'workflow_dispatch' || vars.DAILY_RELEASE_ENABLED == 'true')
+    if: >-
+      github.repository == 'Nonary/moonlight-qt' && github.ref == 'refs/heads/master' && vars.DAILY_RELEASE_SOURCE_BRANCH == 'master' && (github.event_name == 'workflow_dispatch' || (vars.DAILY_RELEASE_ENABLED == 'true' && (github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci(release): Start early nightly')))))
     runs-on: ubuntu-latest
     outputs:
       should_release: ${{ steps.changes.outputs.should_release }}
@@ -80,7 +84,8 @@ jobs:
       source_ref: ${{ needs.prepare.outputs.source_sha }}
   publish:
     needs: [prepare, windows, linux, flatpak]
-    if: needs.prepare.outputs.should_release == 'true' && needs.prepare.result == 'success' && needs.windows.result == 'success' && needs.linux.result == 'success' && needs.flatpak.result == 'success' && vars.DAILY_RELEASE_ENABLED == 'true' && vars.DAILY_RELEASE_SOURCE_BRANCH == 'master' && (github.event_name == 'schedule' || inputs.publish)
+    if: >-
+      needs.prepare.outputs.should_release == 'true' && needs.prepare.result == 'success' && needs.windows.result == 'success' && needs.linux.result == 'success' && needs.flatpak.result == 'success' && vars.DAILY_RELEASE_ENABLED == 'true' && vars.DAILY_RELEASE_SOURCE_BRANCH == 'master' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci(release): Start early nightly')))
     runs-on: ubuntu-latest
     permissions:
       contents: write
