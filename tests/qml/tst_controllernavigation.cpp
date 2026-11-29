@@ -1556,17 +1556,24 @@ private slots:
         QTest::addColumn<int>("limit");
         QTest::addColumn<int>("requestedFps");
         QTest::addColumn<int>("shownFps");
-        QTest::newRow("qualified") << 116 << 120 << 116;
-        QTest::newRow("fallback") << 100 << 120 << 100;
-        QTest::newRow("explicit 116") << 116 << 116 << 116;
-        QTest::newRow("explicit 100") << 116 << 100 << 100;
-        QTest::newRow("explicit below fallback") << 100 << 90 << 90;
+        QTest::addColumn<bool>("custom");
+        QTest::newRow("qualified") << 116 << 120 << 116 << false;
+        QTest::newRow("fallback") << 116 << 120 << 116 << false;
+        QTest::newRow("explicit 116") << 116 << 116 << 116 << false;
+        QTest::newRow("explicit 100") << 116 << 100 << 100 << false;
+        QTest::newRow("custom below refresh") << 116 << 90 << 90 << true;
+        QTest::newRow("custom above refresh") << 116 << 200 << 200 << true;
+        QTest::newRow("custom equal refresh") << 116 << 120 << 120 << true;
     }
     void ultraLowLatencyFrameRateSetting() {
         QFETCH(int, limit);
         QFETCH(int, requestedFps);
         QFETCH(int, shownFps);
+        QFETCH(bool, custom);
         const int savedFps = prefs->fps;
+        const int savedBitrate = prefs->bitrateKbps;
+        const bool savedCustomFps = prefs->customFps;
+        prefs->setProperty("customFps", custom);
         const bool savedVrr = prefs->enableVrr;
         const bool savedVsync = prefs->enableVsync;
         const bool savedUltraLowLatency = prefs->ultraLowLatencyVrr;
@@ -1606,17 +1613,19 @@ ApplicationWindow {
 
         QVERIFY(QMetaObject::invokeMethod(toggle, "activateSetting"));
         QVERIFY(prefs->ultraLowLatencyVrr);
-        QCOMPARE(editor->property("fpsLimit").toInt(), limit);
+        QCOMPARE(editor->property("fpsLimit").toInt(), 1);
         QVERIFY(editor->property("currentText").toString().contains(QString("%1 FPS").arg(shownFps)));
-        QCOMPARE(prefs->fps, requestedFps);
+        QCOMPARE(prefs->fps, shownFps);
 
         QVERIFY(QMetaObject::invokeMethod(toggle, "activateSetting"));
         QVERIFY(!prefs->ultraLowLatencyVrr);
         QCOMPARE(editor->property("fpsLimit").toInt(), 0);
-        QVERIFY(editor->property("currentText").toString().contains(QString("%1 FPS").arg(requestedFps)));
-        QCOMPARE(prefs->fps, requestedFps);
+        QVERIFY(editor->property("currentText").toString().contains(QString("%1 FPS").arg(shownFps)));
+        QCOMPARE(prefs->fps, shownFps);
 
+        prefs->setProperty("customFps", savedCustomFps);
         prefs->setProperty("fps", savedFps);
+        prefs->setProperty("bitrateKbps", savedBitrate);
         prefs->setProperty("enableVrr", savedVrr);
         prefs->setProperty("enableVsync", savedVsync);
         prefs->setProperty("ultraLowLatencyVrr", savedUltraLowLatency);
@@ -2681,7 +2690,7 @@ ApplicationWindow {
             latencyRow->forceActiveFocus();
             press(SDL_CONTROLLER_BUTTON_X);
             QTRY_VERIFY(help->property("opened").toBool());
-            QVERIFY(help->property("text").toString().contains("2 frames of presentation latency on average"));
+            QVERIFY(help->property("text").toString().contains("Latency savings depend on the display"));
 
             auto* background = help->property("background").value<QQuickItem*>();
             auto* message = visualItem(root->contentItem(), "messageScroll");
@@ -2773,13 +2782,13 @@ ApplicationWindow {
         ultraLowLatency->forceActiveFocus();
         press(SDL_CONTROLLER_BUTTON_A);
         QVERIFY(prefs->ultraLowLatencyVrr);
-        QCOMPARE(frameRate->property("fpsLimit").toInt(), 116);
+        QCOMPARE(frameRate->property("fpsLimit").toInt(), 1);
         QCOMPARE(frameRate->property("currentText").toString(), QString("116 FPS"));
-        QCOMPARE(prefs->fps, 120);
+        QCOMPARE(prefs->fps, 116);
         press(SDL_CONTROLLER_BUTTON_A);
         QVERIFY(!prefs->ultraLowLatencyVrr);
         QCOMPARE(frameRate->property("fpsLimit").toInt(), 0);
-        QCOMPARE(frameRate->property("currentText").toString(), QString("120 FPS"));
+        QCOMPARE(frameRate->property("currentText").toString(), QString("116 FPS"));
         prefs->setProperty("fps", savedFps);
         prefs->setProperty("bitrateKbps", savedBitrate);
 #endif

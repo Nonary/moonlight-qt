@@ -7,10 +7,12 @@
 #include "video/ffmpeg-renderers/d3d11composition.h"
 #include <SDL_syswm.h>
 #elif defined(Q_OS_LINUX) && defined(HAVE_LIBPLACEBO_VULKAN)
+#include "video/ffmpeg-renderers/plvk.h"
+#endif
+
+#ifdef Q_OS_LINUX
 #include <QFileInfo>
 #include <QSettings>
-#include <QVersionNumber>
-#include "video/ffmpeg-renderers/plvk.h"
 #endif
 
 #ifdef Q_OS_DARWIN
@@ -96,23 +98,27 @@ Uint32 StreamUtils::getPlatformWindowFlags()
 #endif
 }
 
+bool StreamUtils::isSteamOS()
+{
+#ifdef Q_OS_LINUX
+    const QString hostRelease = QStringLiteral("/run/host/os-release");
+    const QSettings os(QFileInfo::exists(hostRelease) ? hostRelease : QStringLiteral("/etc/os-release"),
+                       QSettings::IniFormat);
+    return os.value("ID").toString() == "steamos";
+#else
+    return false;
+#endif
+}
+
 bool StreamUtils::ultraLowLatencyVrrPlatformSupported()
 {
 #if defined(Q_OS_WIN) && !defined(Q_OS_WINRT) && defined(HAVE_FFMPEG)
     return qgetenv("MOONLIGHT_VRR_COMPOSITION") != "0" && qgetenv("D3D11VA_ENABLED") != "0" &&
            D3D11CompositionPresenter::runtimeSupported();
 #elif defined(Q_OS_LINUX) && defined(HAVE_LIBPLACEBO_VULKAN)
-    if (!qgetenv("XDG_CURRENT_DESKTOP").toLower().split(':').contains("gamescope")) {
-        const char* driver = SDL_GetCurrentVideoDriver();
-        return driver && SDL_strcmp(driver, "wayland") == 0;
-    }
-
-    // Flatpak's /etc describes its runtime. Prefer the host OS identification.
-    const QString hostRelease = QStringLiteral("/run/host/os-release");
-    const QSettings os(QFileInfo::exists(hostRelease) ? hostRelease : QStringLiteral("/etc/os-release"),
-                       QSettings::IniFormat);
-    return os.value("ID").toString() == "steamos" &&
-           QVersionNumber::fromString(os.value("VERSION_ID").toString()) >= QVersionNumber(3, 10);
+    // The renderer probes the actual surface and Vulkan capabilities. Do not
+    // reject supported compositor or driver backports by OS version.
+    return SDL_GetCurrentVideoDriver() != nullptr;
 #else
     return false;
 #endif

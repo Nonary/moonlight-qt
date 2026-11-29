@@ -848,6 +848,7 @@ FocusScope {
                             var selectedFps = parseInt(model.get(fpsComboBox.currentIndex).video_fps)
                             var fpsChanged = StreamingPreferences.fps !== selectedFps
                             StreamingPreferences.fps = selectedFps
+                            StreamingPreferences.customFps = model.get(fpsComboBox.currentIndex).is_custom
 
                             if (fpsChanged && StreamingPreferences.autoAdjustBitrate) {
                                 StreamingPreferences.bitrateKbps = slider.defaultBitrate();
@@ -931,7 +932,7 @@ FocusScope {
                                         inputMethodHints: Qt.ImhDigitsOnly
                                         placeholderText: fpsComboBox.currentIndex >= 0 && fpsComboBox.currentIndex < fpsListModel.count ?
                                                              fpsListModel.get(fpsComboBox.currentIndex).video_fps : ""
-                                        validator: IntValidator{bottom:10; top:fpsComboBox.fpsLimit >= 10 ? fpsComboBox.fpsLimit : 9999}
+                                        validator: IntValidator{bottom:10; top:9999}
                                         focus: true
 
                                         onTextChanged: {
@@ -981,6 +982,7 @@ FocusScope {
                         }
 
                         function swapVrrRate(enabled) {
+                            if (StreamingPreferences.customFps) return
                             var fastestRefresh = Math.max.apply(null, getRefreshRates())
                             if (!isFinite(fastestRefresh)) return
 
@@ -995,8 +997,20 @@ FocusScope {
                         }
 
                         function reinitialize() {
+                            if (StreamingPreferences.enableVrr && StreamingPreferences.enableVsync &&
+                                    StreamingPreferences.ultraLowLatencyVrr && !StreamingPreferences.customFps) {
+                                var refresh = Math.max.apply(null, getRefreshRates())
+                                if (isFinite(refresh)) {
+                                    var recommended = StreamingPreferences.fpsAfterVrrToggle(refresh, true)
+                                    if (recommended !== StreamingPreferences.fps) {
+                                        StreamingPreferences.fps = recommended
+                                        if (StreamingPreferences.autoAdjustBitrate)
+                                            StreamingPreferences.bitrateKbps = slider.defaultBitrate()
+                                    }
+                                }
+                            }
                             fpsLimit = StreamingPreferences.enableVrr && StreamingPreferences.enableVsync &&
-                                       StreamingPreferences.ultraLowLatencyVrr ? SystemProperties.getUltraLowLatencyVrrFpsLimit() : 0
+                                       StreamingPreferences.ultraLowLatencyVrr ? 1 : 0
                             var choices = StreamingPreferences.getFpsChoices(getRefreshRates(), fpsLimit)
                             model.clear()
                             var hasCustomChoice = false
@@ -1012,7 +1026,6 @@ FocusScope {
                             }
 
                             var saved_fps = StreamingPreferences.fps
-                            if (fpsLimit > 0) saved_fps = Math.min(saved_fps, fpsLimit)
                             var found = false
                             for (var i = 0; i < model.count; i++) {
                                 var el_fps = parseInt(model.get(i).video_fps);
@@ -1509,7 +1522,7 @@ FocusScope {
                         checked: StreamingPreferences.enableVrr
                         onToggled: {
                             StreamingPreferences.enableVrr = checked
-                            if (Qt.platform.os === "windows") {
+                            if (Qt.platform.os === "windows" && !StreamingPreferences.ultraLowLatencyVrr) {
                                 fpsComboBox.swapVrrRate(checked)
                             }
                         }
@@ -1555,15 +1568,17 @@ FocusScope {
                         visible: StreamingPreferences.enableVrr
                         enabled: StreamingPreferences.enableVsync && StreamingPreferences.enableVrr
                         checked: StreamingPreferences.ultraLowLatencyVrr
-                        onToggled: StreamingPreferences.ultraLowLatencyVrr = checked
+                        onToggled: {
+                            if (checked) fpsComboBox.swapVrrRate(true)
+                            StreamingPreferences.ultraLowLatencyVrr = checked
+                        }
 
                         ToolTip.delay: 1000
                         ToolTip.timeout: 10000
                         ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                        ToolTip.text: qsTr("On supported systems, saves about 2 frames of presentation latency on average compared with standard VRR.") + "\n\n" +
-                                      qsTr("Uses low-latency presentation on supported Windows 11 systems, SteamOS 3.10 or later in Gaming Mode, and Linux Wayland displays that support scheduled Vulkan presentation. Your VRR timing profile still controls Moonlight's adaptive buffer.") + "\n\n" +
-                                      qsTr("Caps a 120 Hz display at 116 FPS when supported. Other setups use five-sixths of the refresh rate and keep their configured buffer.") +
-                                      (fpsComboBox.fpsLimit > 0 ? "\n\n" + qsTr("Current frame rate limit: %1 FPS").arg(fpsComboBox.fpsLimit) : "")
+                        ToolTip.text: qsTr("Ultra Low Latency uses scheduled presentation on supported systems. Latency savings depend on the display, frame rate, and adaptive buffer.") + "\n\n" +
+                                      qsTr("Uses low-latency presentation on supported Windows 11 systems, SteamOS 3.10 or later, and Linux Wayland displays that support scheduled Vulkan presentation. SteamOS Desktop Mode also requires compositor commit timing. Your VRR timing profile still controls Moonlight's adaptive buffer.") + "\n\n" +
+                                      qsTr("Recommends 116 FPS on a 120 Hz display while preserving custom frame rates. If low-latency presentation is unavailable, standard VRR and the configured buffer are used.")
                     }
                 }
 

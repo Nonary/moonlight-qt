@@ -401,9 +401,7 @@ FocusScope {
                 readonly property var overrides: appPage.videoOverrides
                 readonly property size resolution: overrides.resolution || Qt.size(StreamingPreferences.width, StreamingPreferences.height)
                 readonly property int requestedFps: overrides.fps === undefined ? StreamingPreferences.fps : overrides.fps
-                readonly property int fpsLimit: StreamingPreferences.enableVrr && StreamingPreferences.enableVsync &&
-                                                StreamingPreferences.ultraLowLatencyVrr ? SystemProperties.getUltraLowLatencyVrrFpsLimit() : 0
-                readonly property int fps: fpsLimit > 0 ? Math.min(requestedFps, fpsLimit) : requestedFps
+                readonly property int fps: requestedFps
                 readonly property int bitrate: overrides.bitrateKbps === undefined ? StreamingPreferences.bitrateKbps : overrides.bitrateKbps
                 readonly property bool hdr: overrides.hdr === undefined ? StreamingPreferences.enableHdr : overrides.hdr
                 ConsoleText { role: "secondary"; text: qsTr("Resolution") }

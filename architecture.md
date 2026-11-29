@@ -196,23 +196,18 @@ Legacy frame pacing defaults off. The default requested stream is 720p60.
 These are defaults, not evidence of the user's current saved settings.
 
 The FPS picker offers fixed 30 and 60 FPS, usable native display rates, and a
-below-refresh choice at `floor(refresh - refresh^2 / 3600)`. Windows with
-VRR and V-sync enabled also offers a low-latency FPS preset at
-`5 * floor(refresh / 6)`. The choice of FPS alone leaves the adaptive
-buffer under the selected VRR timing profile.
+below-refresh recommendation such as 116 FPS at 120 Hz. Windows with VRR and
+V-sync also offers a lower latency preset when Ultra Low Latency is off. When
+Ultra Low Latency is enabled, the picker replaces the maximum-refresh preset
+with its below-refresh recommendation and preserves explicit custom and per-game
+rates; stream negotiation does not impose a cap on custom rates. Existing
+settings created before the custom-selection marker cannot distinguish a custom
+value equal to native refresh from the native preset.
 
-Ultra Low Latency VRR limits the request to the near-refresh rate on supported
-Windows 11 Composition, SteamOS 3.10 or later Gaming Mode, and desktop Wayland
-surfaces. At
-120, 144, and 288 Hz the native limits are 116, 138, and 264 FPS. Unsupported
-setups use the five-sixths limits (100, 120, and 240 FPS). The picker shows a
-ceiling across available outputs. Session
-startup probes the actual streaming display before negotiation and applies
-its limit after resolving global and per-game FPS. Turning the option off
-restores access to the saved requested FPS. If the live presenter falls back
-after negotiation, the agreed FPS is retained. The selected timing profile
-sets Moonlight's adaptive buffer allowance on both paths. Exact replay can
-still restore the former zero-buffer policy from captured parameters.
+The native presentation path is qualified using the actual surface and device.
+SteamOS 3.10 and KDE Plasma 6.8 are recommended, not runtime version gates.
+When the presenter is unavailable Moonlight warns and uses ordinary VRR. The
+selected timing profile controls the adaptive buffer on either path.
 
 Toggling VRR in Windows Settings swaps the global FPS between the fastest
 display's native rate and its near-refresh preset, when the current selection
@@ -1762,10 +1757,11 @@ X11/KMSDRM, and Immediate on Gamescope. Gamescope additionally tries Mailbox
 when the dormant SteamOS experiment is enabled, according to exposed surface
 capabilities.
 On Linux, Ultra Low Latency VRR probes a timed Vulkan FIFO swapchain before
-rate negotiation on SteamOS 3.10 or later Gamescope WSI or on desktop Wayland.
+rate negotiation on Gamescope WSI or on desktop Wayland; OS versions do not
+replace the capability probe.
 Desktop Wayland also requires per-surface compositor feedback for frame
 admission. Playback enables scheduled Vulkan presentation when the probe
-succeeds. If qualification fails, negotiation uses the five-sixths cap and
+succeeds. If qualification fails, negotiation uses the near-refresh cap and
 ordinary renderer policy.
 
 The same timed FIFO presenter can be requested independently for experiments
@@ -1774,7 +1770,10 @@ features, and absolute timing and pixel-out feedback on the streaming surface.
 The shipped SteamOS 3.10.1 Gamescope layer exposes these on its Xwayland-bypass
 route. Plasma Wayland with Mesa requires the FIFO and commit-timing protocols.
 KWin 6.8.2 requires `KWIN_WAYLAND_SUPPORT_COMMIT_TIMING_V1=1` in the compositor
-environment. The extension and surface features are queried at runtime.
+environment before starting the desktop session; setting it on Moonlight alone
+does not enable the compositor protocol. SteamOS 3.10 is not by itself proof
+that desktop presentation qualifies. The extension and surface features are
+queried at runtime.
 The Flatpak pins the same Vulkan headers as its libplacebo build and checks
 the shipped renderer for scheduled FIFO. Its x86-64 launcher tests whether the
 host Gamescope layer loads inside the sandbox. If it needs the host C++ runtime

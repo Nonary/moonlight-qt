@@ -37,8 +37,8 @@ int VrrRatePolicy::vrrRateForRefresh(int refreshHz)
 
 int VrrRatePolicy::ultraLowLatencyMaxFps(int refreshHz, bool nativeSupport)
 {
-    const int nearRefresh = nativeSupport ? vrrRateForRefresh(refreshHz) : 0;
-    return nearRefresh > 0 ? nearRefresh : lowLatencyRateForRefresh(refreshHz);
+    (void)nativeSupport;
+    return vrrRateForRefresh(refreshHz);
 }
 
 int VrrRatePolicy::rateAfterVrrToggle(int selectedFps, int refreshHz, bool enabled)
@@ -76,7 +76,7 @@ std::vector<VrrFpsChoice> VrrRatePolicy::buildChoices(const std::vector<int>& re
     // Native refresh remains a normal choice with VRR enabled. Insert all
     // native rates first so another display's recommendation cannot relabel one.
     for (const int refreshHz : refreshRates) {
-        if (isUsableRefreshRate(refreshHz)) {
+        if (isUsableRefreshRate(refreshHz) && fpsLimit <= 0) {
             addChoice(choices, refreshHz, VrrFpsChoiceKind::Fixed);
         }
     }
@@ -89,19 +89,19 @@ std::vector<VrrFpsChoice> VrrRatePolicy::buildChoices(const std::vector<int>& re
         addChoice(choices, vrrRateForRefresh(refreshHz), VrrFpsChoiceKind::Fixed);
     }
 
-    if (windowsVrrEnabled) {
+    if (windowsVrrEnabled && fpsLimit <= 0) {
         for (const int refreshHz : refreshRates) {
             addChoice(choices, lowLatencyRateForRefresh(refreshHz), VrrFpsChoiceKind::LowLatencyVrr);
         }
     }
 
     if (fpsLimit > 0) {
-        choices.erase(choices.upper_bound(fpsLimit), choices.end());
-        addChoice(choices, fpsLimit, VrrFpsChoiceKind::Fixed);
-        savedFps = std::min(savedFps, fpsLimit);
+        for (const int refreshHz : refreshRates) {
+            choices.erase(refreshHz);
+        }
     }
 
-    // Preserve manually saved values within the available range.
+    // Preserve manually saved values, even above the recommended rate.
     if (savedFps > 0) {
         addChoice(choices, savedFps, VrrFpsChoiceKind::Custom);
     }

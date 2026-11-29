@@ -173,6 +173,7 @@ public:
     Q_PROPERTY(int width MEMBER width NOTIFY displayModeChanged)
     Q_PROPERTY(int height MEMBER height NOTIFY displayModeChanged)
     Q_PROPERTY(int fps MEMBER fps NOTIFY displayModeChanged)
+    Q_PROPERTY(bool customFps MEMBER customFps NOTIFY displayModeChanged)
     Q_PROPERTY(int bitrateKbps MEMBER bitrateKbps NOTIFY bitrateChanged)
     // Calibrated PyroWave frame pace (0 = let the host choose); see PyroWaveLink::searchPace.
     Q_PROPERTY(int pyroWavePaceMbps MEMBER pyroWavePaceMbps NOTIFY bitrateChanged)
@@ -253,8 +254,7 @@ public:
     Q_INVOKABLE void exportLatestDiagnostics();
     void setDiagnosticsStatus(const QString& message);
 
-    // Rate choices are advisory; toggling VRR never rewrites the saved FPS
-    // preference.
+    // Return the available presets and any saved custom rate.
     Q_INVOKABLE QVariantList getFpsChoices(const QVariantList& refreshRates, int fpsLimit = 0) const;
     Q_INVOKABLE int fpsAfterVrrToggle(int refreshHz, bool enabled) const;
 
@@ -262,6 +262,7 @@ public:
     int width;
     int height;
     int fps;
+    bool customFps;
     int bitrateKbps;
     bool unlockBitrate;
     bool autoAdjustBitrate;
