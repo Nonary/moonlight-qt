@@ -29,7 +29,7 @@ FocusScope {
     property int recentCount: 0
     function refreshLibraryCount() { libraryCount = appModel.rowCount() }
     function refreshRecentCount() { recentCount = recentModel.rowCount() }
-    readonly property real shelfHeight: Math.max(Style.px(100, Window.window), Math.min(Style.px(196, Window.window),
+    readonly property real shelfHeight: Math.max(Style.px(100, Window.window), Math.min(Style.px(SystemProperties.isGamescopeSession ? 332 : 196, Window.window),
         Math.floor((shelfScroll.height - recentHeading.height - libraryHeading.height - shelfRows.spacing -
                     recentRow.spacing - libraryRow.spacing - (appPage.recentCount ? 0 : recentEmpty.height + recentRow.spacing)) /
                    (appPage.recentCount ? 2 : 1))))
@@ -462,6 +462,7 @@ FocusScope {
                     (nextId && appModel.indexOfApp(nextId) < 0)) return
             var running = appModel.get(appModel.indexOfApp(runningId))
             var params = {"appName": appName, "artwork": running.boxart || "",
+                          "artworkModel": appModel, "appId": runningId,
                           "quitRunningAppFn": function() {
                               if (appModel.getRunningAppId() !== runningId) return false
                               appModel.quitRunningApp()

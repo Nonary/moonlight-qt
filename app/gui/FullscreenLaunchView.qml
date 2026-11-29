@@ -8,24 +8,57 @@ Item {
 
     property string title
     property url artwork
+    property string warningText
     property string status
     property string disconnectHint
     property bool showSpinner
 
     readonly property real uiScale: Style.scale(width, height)
-    readonly property real sideInset: width * 0.08
-    readonly property real verticalInset: Math.round(36 * uiScale)
+    readonly property real sideInset: width * 0.055
+    readonly property real verticalInset: Math.round(24 * uiScale)
     readonly property bool hasArtwork: poster.status === Image.Ready
 
     LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
     LayoutMirroring.childrenInherit: true
+
+    Rectangle {
+        id: warning
+        objectName: "launchWarningBanner"
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.leftMargin: launchView.sideInset
+        anchors.rightMargin: launchView.sideInset
+        anchors.topMargin: launchView.verticalInset
+        visible: launchView.warningText.length > 0
+        height: visible ? warningLabel.implicitHeight + 2 * Math.round(16 * launchView.uiScale) : 0
+        color: "#332713"
+        radius: Math.round(10 * launchView.uiScale)
+        border.color: Style.warning
+        border.width: Math.max(1, Math.round(2 * launchView.uiScale))
+
+        Text {
+            id: warningLabel
+            objectName: "launchWarningText"
+            anchors.centerIn: parent
+            width: parent.width - Math.round(48 * launchView.uiScale)
+            text: launchView.warningText
+            textFormat: Text.PlainText
+            font.pixelSize: Math.round(28 * launchView.uiScale)
+            font.weight: Font.DemiBold
+            color: "#FFF1D3"
+            wrapMode: Text.Wrap
+            Accessible.role: Accessible.AlertMessage
+            Accessible.name: text
+        }
+    }
 
     Item {
         id: body
         anchors.fill: parent
         anchors.leftMargin: launchView.sideInset
         anchors.rightMargin: launchView.sideInset
-        anchors.topMargin: launchView.verticalInset
+        anchors.topMargin: launchView.verticalInset + (warning.visible ? warning.height + launchView.verticalInset : 0)
         anchors.bottomMargin: launchView.verticalInset + footer.height
 
         Image {
@@ -33,8 +66,8 @@ Item {
             objectName: "launchArtwork"
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
-            width: launchView.hasArtwork ? Math.min(parent.width * 0.35, height * 0.95) : 0
-            height: parent.height * 0.76
+            width: launchView.hasArtwork ? Math.min(parent.width * 0.43, height) : 0
+            height: parent.height * 0.94
             source: Style.placeholder(launchView.artwork) ? "" : launchView.artwork
             visible: status === Image.Ready
             fillMode: Image.PreserveAspectFit
@@ -45,7 +78,7 @@ Item {
         Column {
             id: details
             anchors.left: poster.right
-            anchors.leftMargin: launchView.hasArtwork ? parent.width * 0.065 : 0
+            anchors.leftMargin: launchView.hasArtwork ? parent.width * 0.045 : 0
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             spacing: Math.round(22 * launchView.uiScale)
@@ -56,7 +89,7 @@ Item {
                 text: launchView.title
                 textFormat: Text.PlainText
                 color: Style.text
-                font.pixelSize: Math.round(58 * launchView.uiScale)
+                font.pixelSize: Math.round(60 * launchView.uiScale)
                 font.weight: Font.DemiBold
                 horizontalAlignment: launchView.hasArtwork ? Text.AlignLeft : Text.AlignHCenter
                 wrapMode: Text.Wrap
@@ -96,7 +129,7 @@ Item {
                     text: launchView.status
                     textFormat: Text.PlainText
                     color: Style.muted
-                    font.pixelSize: Math.round(24 * launchView.uiScale)
+                    font.pixelSize: Math.round(32 * launchView.uiScale)
                     wrapMode: Text.Wrap
                     maximumLineCount: 3
                     elide: Text.ElideRight
@@ -120,7 +153,7 @@ Item {
         text: launchView.disconnectHint
         textFormat: Text.PlainText
         color: Style.muted
-        font.pixelSize: Math.round(18 * launchView.uiScale)
+        font.pixelSize: Math.round(23 * launchView.uiScale)
         horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.Wrap
     }

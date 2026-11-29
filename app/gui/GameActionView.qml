@@ -9,6 +9,7 @@ Item {
     objectName: "gameActionView"
     property string appName
     property url artwork
+    property string warningText
     property string status
     property string compactStatus
     property string disconnectHint
@@ -29,6 +30,7 @@ Item {
         active: view.largeLayout && view.visible
         sourceComponent: FullscreenLaunchView {
             title: view.appName
+            warningText: view.warningText
             artwork: view.artwork
             status: view.status
             disconnectHint: view.disconnectHint

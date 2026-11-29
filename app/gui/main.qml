@@ -24,7 +24,9 @@ ApplicationWindow {
     minimumWidth: 800
     minimumHeight: 500
     color: Style.background
-    readonly property bool compactDesktop: SystemProperties.hasDesktopEnvironment && SdlGamepadKeyNavigation.connectedGamepads === 0
+    // Gamescope sizes the surface itself and may leave Qt in Windowed state.
+    readonly property bool largeGameActionLayout: SystemProperties.isGamescopeSession || visibility === Window.FullScreen
+    readonly property bool compactDesktop: !SystemProperties.isGamescopeSession && SystemProperties.hasDesktopEnvironment && SdlGamepadKeyNavigation.connectedGamepads === 0
     readonly property real uiScale: Style.windowScale(window)
     font.family: "Inter"
     font.pixelSize: Style.typeSize("body", window)

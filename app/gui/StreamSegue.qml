@@ -50,6 +50,7 @@ Item {
 
     function connectionStarted()
     {
+        warningTimer.stop()
         steamOverlayWarning.close()
 
         // Hide the UI contents so the user doesn't
@@ -78,6 +79,7 @@ Item {
 
     function sessionFinished(portTestResult)
     {
+        warningTimer.stop()
         steamOverlayWarning.close()
 
         if (portTestResult !== 0 && portTestResult !== -1 && streamSegueErrorDialog.text) {
@@ -120,6 +122,7 @@ Item {
     }
 
     StackView.onDeactivating: {
+        warningTimer.stop()
         steamOverlayWarning.close()
 
         // Show the toolbar again when popped off the stack
@@ -141,7 +144,8 @@ Item {
         session.steamPerformanceOverlayOff.connect(function() {
             if (launchUiVisible && stackView.currentItem === segue) {
                 console.warn(steamOverlayWarning.text)
-                steamOverlayWarning.open()
+                if (window.largeGameActionLayout) warningTimer.restart()
+                else steamOverlayWarning.open()
             }
         })
         session.quitStarting.connect(quitStarting)
@@ -183,6 +187,8 @@ Item {
             sessionReadyForDeletion()
         }
     }
+
+    Timer { id: warningTimer; interval: 3500 }
 
     ToolTip {
         id: steamOverlayWarning
@@ -281,6 +287,7 @@ Item {
         anchors.fill: parent
         visible: segue.launchUiVisible
         appName: segue.appName
+        warningText: warningTimer.running && !segue.quitting ? steamOverlayWarning.text : ""
         artwork: segue.artwork
         status: segue.stageText || (segue.isResume ? qsTr("Resuming…") : qsTr("Starting…"))
         compactStatus: segue.stageText || (segue.isResume ? qsTr("Resuming %1...").arg(segue.appName) :

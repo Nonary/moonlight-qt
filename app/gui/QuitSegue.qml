@@ -1,11 +1,21 @@
 import QtQuick 2.0
 import QtQuick.Controls 2.2
 
+import AppModel 1.0
 import ComputerManager 1.0
 
 Item {
     id: segue
     property url artwork: ""
+    property AppModel artworkModel
+    property int appId
+
+    Connections {
+        target: segue.artworkModel
+        function onArtworkAvailable(appId, image) {
+            if (appId === segue.appId) segue.artwork = image
+        }
+    }
     property bool waitingForHost: false
     property string appName
     property var quitRunningAppFn
@@ -54,6 +64,11 @@ Item {
     Connections {
         target: segue.waitingForHost && segue.StackView.status === StackView.Active ? ComputerManager : null
         function onQuitAppCompleted(error) { segue.quitAppCompleted(error) }
+    }
+
+    ConsoleBackdrop {
+        anchors.fill: parent
+        artwork: window.largeGameActionLayout ? segue.artwork : ""
     }
 
     GameActionView {
