@@ -407,6 +407,7 @@ public:
 
     virtual bool supportsScheduledPresentation() const { return false; }
     virtual bool supportsUltraLowLatencyVrr() const { return false; }
+    virtual bool probeUltraLowLatencyVrr() const { return false; }
 
     virtual bool supportsGapRefresh() const { return false; }
     // Called by the idle pacing worker. Reuse only previously displayed

@@ -5,7 +5,7 @@ correction, with VRR18 interval feedback revision 21 and worker Reduce judder
 mode 10, built on the full-refresh buffer policy in `b88a77ff`.
 Buffer growth uses delivery and decode readiness at both ends of an interval.
 Windows uses DXGI at full refresh. Ultra Low Latency VRR uses qualified
-Windows Composition, SteamOS Gaming Mode, or desktop Wayland presentation and retains the
+Windows Composition, external macOS Metal, SteamOS Gaming Mode, or desktop Wayland presentation and retains the
 adaptive buffer configured in the VRR timing profile.
 The opt-in Windows Composition gap refresh uses first-packet RTP timing and
 verified independent-flip feedback as described in section 10.4.
@@ -273,6 +273,14 @@ Before initializing SDL video, a requested Mac VRR+V-sync session forces
 presentation choices for that connection because SDL caches the hint at Cocoa
 driver startup. The Metal presenter additionally requires that the Cocoa window
 actually entered native fullscreen; the hint alone does not qualify playback.
+Before the host request, a Mac Ultra Low Latency session qualifies the
+streaming window in native fullscreen on the selected external display. The
+selected decoder must use Metal and acquire a drawable that can use
+minimum-duration presentation. The display's native range must contain the
+requested rate. Custom and per-game rates remain unchanged when qualification
+fails. Playback reuses the qualified window. If it leaves native fullscreen or
+the display identity, timing range, or presenter no longer qualifies, playback
+can fall back to fixed pacing at the agreed FPS.
 
 The renderer must subsequently support the mode. The Pacer constructs
 `VrrSessionConfig`, checks the presenter, resolves the buffer and smoothing

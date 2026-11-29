@@ -234,8 +234,15 @@ int SystemProperties::getUltraLowLatencyVrrFpsLimit()
         if (probe) {
             SDL_SetWindowPosition(probe, SDL_WINDOWPOS_CENTERED_DISPLAY(index), SDL_WINDOWPOS_CENTERED_DISPLAY(index));
         }
+#if defined(Q_OS_DARWIN) && defined(HAVE_FFMPEG)
+        // This is the picker ceiling. Session startup verifies the chosen
+        // renderer in native fullscreen on the actual display before launch.
+        const bool supported = qgetenv("VT_FORCE_METAL") != "0" &&
+            nativeTiming.supportsExternalVariableRefreshRate(VrrRatePolicy::ultraLowLatencyMaxFps(refreshHz, true));
+#else
         const bool supported = probe && SDL_GetWindowDisplayIndex(probe) == index &&
             StreamUtils::supportsUltraLowLatencyVrr(probe, refreshHz);
+#endif
         limit = qMax(limit, VrrRatePolicy::ultraLowLatencyMaxFps(refreshHz, supported));
     }
     if (probe) SDL_DestroyWindow(probe);

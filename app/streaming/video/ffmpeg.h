@@ -37,6 +37,9 @@ public:
     virtual bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info) override;
 
     virtual IFFmpegRenderer* getBackendRenderer();
+#ifdef Q_OS_DARWIN
+    bool probeUltraLowLatencyVrr() const;
+#endif
 
 private:
     enum class TestMode {

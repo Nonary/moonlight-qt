@@ -751,6 +751,39 @@ public:
         return VrrFallbackReason::NoFallback;
     }
 
+    bool supportsUltraLowLatencyVrr() const override
+    {
+        return checkSupport() == VrrFallbackReason::NoFallback &&
+            m_DisplayTiming.supportsExternalVariableRefreshRate(static_cast<int>(m_FrameRateRange.preferred));
+    }
+
+    bool probeUltraLowLatencyVrr() const override
+    { @autoreleasepool {
+        if (!m_DisplayTiming.nativeFullscreen ||
+                !m_DisplayTiming.supportsExternalVariableRefreshRate(static_cast<int>(m_FrameRateRange.preferred)) ||
+                m_CommandQueue == nullptr || m_MetalView != nullptr) {
+            return false;
+        }
+
+        // The decoder probe checked the selected Metal device and video format
+        // without creating a view. Verify a drawable on the actual stream window.
+        SDL_MetalView view = SDL_Metal_CreateView(m_Window);
+        if (view == nullptr) {
+            return false;
+        }
+        CAMetalLayer* layer = (CAMetalLayer*)SDL_Metal_GetLayer(view);
+        layer.device = m_CommandQueue.device;
+        layer.displaySyncEnabled = YES;
+        layer.allowsNextDrawableTimeout = YES;
+        bool supported;
+        @autoreleasepool {
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            supported = [drawable respondsToSelector:@selector(presentAfterMinimumDuration:)];
+        }
+        SDL_Metal_DestroyView(view);
+        return supported;
+    }}
+
     bool canLatchAdaptivePresent() const override
     {
         // Every VRR drawable is synchronized and requests at least one native

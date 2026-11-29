@@ -356,11 +356,18 @@ bool Pacer::initialize(SDL_Window* window, int maxVideoFps,
             }
             else {
                 fallbackReason = presenter->checkSupport();
-                if (fallbackReason == VrrFallbackReason::NoFallback) {
-                    if (ultraLowLatencyVrr && !presenter->supportsUltraLowLatencyVrr()) {
-                        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                                    "Ultra Low Latency VRR: playback presenter unavailable; retaining the negotiated stream rate");
+                if (fallbackReason == VrrFallbackReason::NoFallback &&
+                        ultraLowLatencyVrr && !presenter->supportsUltraLowLatencyVrr()) {
+                    SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                                "Ultra Low Latency VRR: playback presenter unavailable; retaining the negotiated stream rate");
+#ifdef Q_OS_DARWIN
+                    fallbackReason = VrrFallbackReason::AdaptivePresentationUnavailable;
+                    if (!presenter->restoreFixedPresentation(fallbackReason)) {
+                        return false;
                     }
+#endif
+                }
+                if (fallbackReason == VrrFallbackReason::NoFallback) {
                     m_VrrWorker = std::make_unique<VrrPacingWorker>(
                         presenter, config, &m_Telemetry);
                     if (m_VrrWorker->start()) {
