@@ -14,6 +14,11 @@ instead of through XWayland in SteamOS Gaming Mode. The manifest also keeps
 libdrm enabled so Moonlight can read the real display refresh rate rather than
 Gamescope's synthetic XWayland mode.
 
+When Steam Input emulates an Xbox controller on SteamOS, SDL reads the file
+named by `SteamVirtualGamepadInfo` to identify the physical controller for each
+slot. The package grants read-only access to this file in Steam’s standard
+data directory so Moonlight can show the active controller’s button prompts.
+
 ## Build
 
 Build from a committed checkout. Use a staging directory so the generated

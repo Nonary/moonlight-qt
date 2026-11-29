@@ -1,5 +1,6 @@
 """Check release provenance and the compiled scheduled Vulkan presenter."""
 
+import configparser
 import json
 from pathlib import Path
 import sys
@@ -17,6 +18,12 @@ assert any(
     'libplacebo-disable-internally-synchronized-queues.patch' in entry['path']
     for entry in modules['libplacebo']['sources']
 ), 'Missing libplacebo Gamescope compatibility patch'
+
+metadata = configparser.ConfigParser(interpolation=None)
+metadata.read(root.parent / 'metadata')
+assert 'xdg-data/Steam/config/virtualgamepadinfo.txt:ro' in metadata['Context']['filesystems'].split(';'), (
+    'Missing read-only Steam Input controller identity file in Flatpak permissions'
+)
 
 entrypoint = root / 'bin/moonlight'
 assert entrypoint.is_file(), 'Missing Flatpak entry point'

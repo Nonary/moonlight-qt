@@ -22,6 +22,7 @@
         "--unset-env=LIBVA_DRIVER_NAME",
         "--env=LIBVA_DRIVERS_PATH=",
         "--unset-env=LIBVA_DRIVERS_PATH",
+        "--filesystem=xdg-data/Steam/config/virtualgamepadinfo.txt:ro",
         "--filesystem=xdg-run/gamescope-0",
         "--filesystem=xdg-run/gamescope-stats/mangohud.config:ro",
         "--filesystem=/run/benq-gr10-vrr:ro",
