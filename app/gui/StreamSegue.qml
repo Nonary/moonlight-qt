@@ -50,6 +50,8 @@ Item {
 
     function connectionStarted()
     {
+        steamOverlayWarning.close()
+
         // Hide the UI contents so the user doesn't
         // see them briefly when we pop off the StackView
         launchUiVisible = false
@@ -76,6 +78,8 @@ Item {
 
     function sessionFinished(portTestResult)
     {
+        steamOverlayWarning.close()
+
         if (portTestResult !== 0 && portTestResult !== -1 && streamSegueErrorDialog.text) {
             streamSegueErrorDialog.text += "\n\n" + qsTr("This PC's Internet connection is blocking Moonlight. Streaming over the Internet may not work while connected to this network.")
         }
@@ -116,6 +120,8 @@ Item {
     }
 
     StackView.onDeactivating: {
+        steamOverlayWarning.close()
+
         // Show the toolbar again when popped off the stack
         toolBar.visible = true
 
@@ -132,6 +138,12 @@ Item {
         session.stageFailed.connect(stageFailed)
         session.connectionStarted.connect(connectionStarted)
         session.displayLaunchError.connect(displayLaunchError)
+        session.steamPerformanceOverlayOff.connect(function() {
+            if (launchUiVisible && stackView.currentItem === segue) {
+                console.warn(steamOverlayWarning.text)
+                steamOverlayWarning.open()
+            }
+        })
         session.quitStarting.connect(quitStarting)
         session.sessionFinished.connect(sessionFinished)
         session.readyForDeletion.connect(sessionReadyForDeletion)
@@ -170,6 +182,21 @@ Item {
             sessionFinished(0)
             sessionReadyForDeletion()
         }
+    }
+
+    ToolTip {
+        id: steamOverlayWarning
+        objectName: "steamOverlayWarning"
+        parent: segue
+        x: (parent.width - width) / 2
+        y: (parent.height - height) / 2
+        width: Math.min(parent.width * 0.85, implicitWidth)
+        modal: false
+        focus: false
+        closePolicy: Popup.NoAutoClose
+        exit: Transition {}
+        timeout: 3500
+        text: qsTr("VRR frame pacing may be uneven with the Steam Performance Overlay off. Try level 1 if you notice stutter.")
     }
 
     Timer {

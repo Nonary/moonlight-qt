@@ -23,6 +23,7 @@
         "--env=LIBVA_DRIVERS_PATH=",
         "--unset-env=LIBVA_DRIVERS_PATH",
         "--filesystem=xdg-run/gamescope-0",
+        "--filesystem=xdg-run/gamescope-stats/mangohud.config:ro",
         "--filesystem=/run/benq-gr10-vrr:ro",
         "--filesystem=host-os:ro"
     ],
@@ -246,6 +247,7 @@
                 "install -Dm755 VkLayer_FROG_gamescope_wsi.x86_64.json /app/share/vulkan/implicit_layer.d/VkLayer_FROG_gamescope_wsi.x86_64.json",
                 "install -d /app/libexec",
                 "cc $CFLAGS $LDFLAGS probe-gamescope-wsi.c -o /app/libexec/probe-gamescope-wsi -ldl",
+                "c++ -std=c++17 $CXXFLAGS $LDFLAGS probe-steam-performance-overlay.cpp -o /app/libexec/probe-steam-performance-overlay $(pkg-config --cflags --libs xcb xcb-res)",
                 "mv /app/bin/moonlight /app/libexec/moonlight",
                 "install -m755 moonlight-gamescope-launcher.sh /app/bin/moonlight"
             ],
@@ -260,6 +262,10 @@
                 {
                     "type": "file",
                     "path": "probe-gamescope-wsi.c"
+                },
+                {
+                    "type": "file",
+                    "path": "probe-steam-performance-overlay.cpp"
                 },
                 {
                     "type": "file",

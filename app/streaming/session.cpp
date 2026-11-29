@@ -8,6 +8,11 @@
 #include <QLocalSocket>
 #include <QScreen>
 #include <QTimer>
+#ifdef MOONLIGHT_FLATPAK_BUILD
+#include <QElapsedTimer>
+#include <QPointer>
+#include <QProcess>
+#endif
 #endif
 #include <QSysInfo>
 #include <QDir>
@@ -844,9 +849,48 @@ bool Session::recoverDockVrr(QQuickWindow* window)
 #endif
 }
 
+#if defined(Q_OS_LINUX) && defined(MOONLIGHT_FLATPAK_BUILD)
+void Session::checkSteamPerformanceOverlay(QQuickWindow* window)
+{
+    if (m_SteamPerformanceOverlayChecked) return;
+    m_SteamPerformanceOverlayChecked = true;
+    if (!m_Preferences->enableVrr || !window || !window->isActive() ||
+        QGuiApplication::platformName() != QStringLiteral("xcb") ||
+        qgetenv("SteamOS") != "1" || qgetenv("XDG_CURRENT_DESKTOP") != "gamescope") {
+        return;
+    }
+
+    // The helper has no UI and does no host execution. Its answer is optional
+    // and must never hold up the normal start/resume path.
+    auto* probe = new QProcess(QCoreApplication::instance());
+    const QPointer<QQuickWindow> launchWindow(window);
+    constexpr int MaxProbeMs = 250;
+    QElapsedTimer requested;
+    requested.start();
+    connect(probe, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this, launchWindow, requested](int code, QProcess::ExitStatus status) {
+        if (status == QProcess::NormalExit && code == 0 && !requested.hasExpired(MaxProbeMs) &&
+            launchWindow && launchWindow->isVisible() && launchWindow->isActive()) {
+            emit steamPerformanceOverlayOff();
+        }
+    });
+    connect(probe, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            probe, &QObject::deleteLater);
+    connect(probe, &QProcess::errorOccurred, probe, [probe](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) probe->deleteLater();
+    });
+    QTimer::singleShot(MaxProbeMs, probe, &QProcess::kill);
+    probe->start(QStringLiteral("/app/libexec/probe-steam-performance-overlay"),
+                 {QString::number(window->winId()), QString::number(QCoreApplication::applicationPid())});
+}
+#endif
+
 bool Session::initialize(QQuickWindow* qtWindow)
 {
     m_QtWindow = qtWindow;
+#if defined(Q_OS_LINUX) && defined(MOONLIGHT_FLATPAK_BUILD)
+    checkSteamPerformanceOverlay(qtWindow);
+#endif
 
 #ifdef Q_OS_DARWIN
     if (qEnvironmentVariableIntValue("I_WANT_BUGGY_FULLSCREEN") == 0) {

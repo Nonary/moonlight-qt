@@ -11,14 +11,19 @@ public:
     using QObject::QObject;
     QStringList launchWarnings;
     bool started = false;
+    bool reportSteamOverlayOff = false;
     Q_INVOKABLE bool recoverDockVrr(QObject*) { return false; }
-    Q_INVOKABLE bool initialize(QObject*) { return true; }
+    Q_INVOKABLE bool initialize(QObject*) {
+        if (reportSteamOverlayOff) emit steamPerformanceOverlayOff();
+        return true;
+    }
     Q_INVOKABLE void start() { started = true; }
 signals:
     void stageStarting(const QString& stage);
     void stageFailed(const QString& stage, int errorCode, const QString& failingPorts);
     void connectionStarted();
     void displayLaunchError(const QString& text);
+    void steamPerformanceOverlayOff();
     void quitStarting();
     void sessionFinished(int portTestResult);
     void readyForDeletion();

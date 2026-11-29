@@ -310,6 +310,8 @@ private slots:
         auto* model = qobject_cast<ConsoleAppModel*>(page->property("appModel").value<QObject*>());
         QVERIFY(model);
         auto* session = new ConsoleSession(model);
+        session->reportSteamOverlayOff = qstrcmp(QTest::currentDataTag(), "deck") == 0 ||
+                                         qstrcmp(QTest::currentDataTag(), "docked-resume") == 0;
         model->launchSession = session;
         model->runningAppId = runningAppId;
         if (lateArtwork) model->artworkOverrides.insert(appId, QUrl("qrc:/res/no_app_image.png"));
@@ -343,7 +345,13 @@ private slots:
             QTest::qWait(150);
             QVERIFY(QMetaObject::invokeMethod(manager, "quitAppCompleted", Q_ARG(QVariant, QVariant())));
         }
-        QTRY_VERIFY(session->started);
+        QTRY_VERIFY_WITH_TIMEOUT(session->started, 1500);
+        auto* steamWarning = root->findChild<QObject*>("steamOverlayWarning");
+        QVERIFY(steamWarning);
+        QCOMPARE(steamWarning->property("visible").toBool(), session->reportSteamOverlayOff);
+        QCOMPARE(steamWarning->property("modal").toBool(), false);
+        QCOMPARE(steamWarning->property("focus").toBool(), false);
+        QCOMPARE(QGuiApplication::focusWindow(), root);
         QCOMPARE(root->visibility(), visibility);
         auto* compact = visualItem(root->contentItem(), "compactLaunchView");
         QVERIFY(compact);
@@ -435,6 +443,8 @@ private slots:
         } else {
             emit session->connectionStarted();
             QTRY_VERIFY(!root->isVisible());
+            emit session->steamPerformanceOverlayOff();
+            QTRY_VERIFY(!steamWarning->property("visible").toBool());
             QVERIFY(!visualItem(root->contentItem(), "fullscreenLaunchView"));
             QVERIFY(!compact->isVisible());
             if (!gamescope && (runningAppId == appId || !expectLargeLayout)) {
