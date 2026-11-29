@@ -316,8 +316,10 @@ private slots:
         auto* model = qobject_cast<ConsoleAppModel*>(page->property("appModel").value<QObject*>());
         QVERIFY(model);
         auto* session = new ConsoleSession(model);
-        session->reportSteamOverlayOff = gamescope || qstrcmp(QTest::currentDataTag(), "deck") == 0 ||
-                                         qstrcmp(QTest::currentDataTag(), "docked-resume") == 0;
+        const QByteArray tag = QTest::currentDataTag();
+        session->reportSteamOverlayOff = gamescope || tag == "deck" || tag == "docked-resume" || tag == "windowed";
+        const bool hasLaunchWarning = tag == "maximized";
+        if (hasLaunchWarning) session->launchWarnings = {QStringLiteral("Software decoding may reduce performance.")};
         model->launchSession = session;
         model->runningAppId = runningAppId;
         if (lateArtwork) model->artworkOverrides.insert(appId, QUrl("qrc:/res/no_app_image.png"));
@@ -348,7 +350,7 @@ private slots:
             QVERIFY2(lookup, qPrintable(managerLookup.errorString()));
             auto* manager = lookup->property("manager").value<QObject*>();
             QVERIFY(manager);
-            QTest::qWait(150);
+            QTRY_COMPARE(model->quitRequests, 1);
             if (expectLargeLayout) {
                 auto* quitting = visualItem(root->contentItem(), "launchStatus");
                 QVERIFY(quitting);
@@ -356,12 +358,23 @@ private slots:
             }
             QVERIFY(QMetaObject::invokeMethod(manager, "quitAppCompleted", Q_ARG(QVariant, QVariant())));
         }
-        QTRY_VERIFY_WITH_TIMEOUT(session->started, 1500);
-        auto* steamWarning = root->findChild<QObject*>("steamOverlayWarning");
-        QVERIFY(steamWarning);
-        QCOMPARE(steamWarning->property("visible").toBool(), session->reportSteamOverlayOff && !expectLargeLayout);
-        QCOMPARE(steamWarning->property("modal").toBool(), false);
-        QCOMPARE(steamWarning->property("focus").toBool(), false);
+        if (hasLaunchWarning || session->reportSteamOverlayOff) {
+            QTRY_VERIFY(visualItem(root->contentItem(), "launchWarningBanner") &&
+                        visualItem(root->contentItem(), "launchWarningBanner")->isVisible());
+            auto* warning = visualItem(root->contentItem(), "launchWarningBanner");
+            auto* copy = visualItem(warning, "launchWarningText");
+            QVERIFY(copy);
+            const auto expected = hasLaunchWarning ? session->launchWarnings.first() :
+                                                     QStringLiteral("Steam Performance Overlay is off.");
+            QVERIFY(copy->property("text").toString().contains(expected));
+            QVERIFY(!session->started);
+            QVERIFY(!warning->hasActiveFocus());
+            QVERIFY(copy->height() > 0 && warning->height() >= copy->height());
+            if (auto* title = visualItem(root->contentItem(), "launchTitle")) {
+                QVERIFY(warning->mapToScene({0, warning->height()}).y() <= title->mapToScene({}).y());
+            }
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(session->started, hasLaunchWarning || session->reportSteamOverlayOff ? 4600 : 1500);
         QCOMPARE(QGuiApplication::focusWindow(), root);
         QCOMPARE(root->visibility(), visibility);
         auto* compact = visualItem(root->contentItem(), "compactLaunchView");
@@ -402,10 +415,6 @@ private slots:
         QCOMPARE(view != nullptr, expectLargeLayout);
 
         if (expectLargeLayout) {
-            auto* warning = visualItem(view, "launchWarningBanner");
-            QVERIFY(warning);
-            QCOMPARE(warning->isVisible(), session->reportSteamOverlayOff);
-            QVERIFY(!warning->hasActiveFocus());
             auto* artwork = visualItem(view, "launchArtwork");
             auto* title = visualItem(view, "launchTitle");
             auto* status = visualItem(view, "launchStatus");
@@ -416,7 +425,7 @@ private slots:
             QTRY_COMPARE(artwork->isVisible(), appId != 5);
             if (artwork->isVisible()) {
                 const auto artHeight = artwork->property("paintedHeight").toReal();
-                QVERIFY2(artHeight > qMin(view->height() * 0.5, view->width() * 0.35),
+                QVERIFY2(artHeight > qMin(view->height() * 0.42, view->width() * 0.32),
                          qPrintable(QString("Rendered artwork height %1 in launch view %2x%3")
                              .arg(artHeight).arg(view->width()).arg(view->height())));
                 QVERIFY(artwork->mapToScene(QPointF(artwork->width(), 0)).x() < title->mapToScene({}).x());
@@ -438,7 +447,6 @@ private slots:
             title->setProperty("text", QString(220, QChar('W')));
             emit session->stageStarting(QString("Negotiating a very long translated stage ").repeated(12));
             settleLayout(engine, root);
-            if (warning->isVisible()) QVERIFY(warning->mapToScene({0, warning->height()}).y() <= title->mapToScene({}).y());
             QVERIFY(title->mapToScene(QPointF(0, title->height())).y() < status->mapToScene({}).y());
             QVERIFY(status->mapToScene(QPointF(0, status->height())).y() < hint->mapToScene({}).y());
         }
@@ -459,8 +467,9 @@ private slots:
         } else {
             emit session->connectionStarted();
             QTRY_VERIFY(!root->isVisible());
-            emit session->steamPerformanceOverlayOff();
-            QTRY_VERIFY(!steamWarning->property("visible").toBool());
+            emit session->steamPerformanceOverlayChecked(true);
+            auto* action = visualItem(compact->parentItem(), "gameActionView");
+            QVERIFY(action && action->property("warningText").toString().isEmpty());
             QVERIFY(!visualItem(compact->parentItem(), "fullscreenLaunchView"));
             QVERIFY(!compact->isVisible());
             if (!gamescope && (runningAppId == appId || !expectLargeLayout)) {

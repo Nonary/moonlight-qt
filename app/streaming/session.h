@@ -111,6 +111,7 @@ public:
     virtual ~Session();
 
     Q_INVOKABLE bool recoverDockVrr(QQuickWindow* window);
+    Q_INVOKABLE bool checkSteamPerformanceOverlay(QQuickWindow* window);
     Q_INVOKABLE bool initialize(QQuickWindow* qtWindow);
     Q_INVOKABLE void start();
     Q_INVOKABLE void interrupt();
@@ -164,7 +165,7 @@ signals:
     void readyForDeletion();
 
     void launchWarningsChanged();
-    void steamPerformanceOverlayOff();
+    void steamPerformanceOverlayChecked(bool off);
 
 private:
     void exec();
@@ -174,11 +175,6 @@ private:
     bool validateLaunch(SDL_Window* testWindow);
 
     void emitLaunchWarning(QString text);
-
-#if defined(Q_OS_LINUX) && defined(MOONLIGHT_FLATPAK_BUILD)
-    void checkSteamPerformanceOverlay(QQuickWindow* window);
-    bool m_SteamPerformanceOverlayChecked = false;
-#endif
 
     bool populateDecoderProperties(SDL_Window* window);
 

@@ -5,6 +5,7 @@ import AppModel 1.0
 import SdlGamepadKeyNavigation 1.0
 import Session 1.0
 import SystemProperties 1.0
+import "ConsoleStyle.js" as Style
 
 Item {
     id: segue
@@ -21,6 +22,19 @@ Item {
     property bool launchUiVisible: true
     property bool spinnerReady: false
     property string disconnectHint: ""
+    property string launchWarningText: ""
+    readonly property string warningText: quitting ? "" : launchWarningText
+
+    function finishLaunchPreflight(overlayOff) {
+        if (!launchUiVisible || quitting || stackView.currentItem !== segue) return
+        if (overlayOff) {
+            const warning = qsTr("Steam Performance Overlay is off. Set it to level 1 if VRR frame pacing looks uneven.")
+            console.warn(warning)
+            launchWarningText = launchWarningText ? launchWarningText + "\n\n" + warning : warning
+        }
+        startSessionTimer.interval = launchWarningText ? 3500 : 0
+        startSessionTimer.start()
+    }
 
     ConsoleBackdrop { anchors.fill: parent; artwork: segue.artwork }
 
@@ -50,8 +64,8 @@ Item {
 
     function connectionStarted()
     {
-        warningTimer.stop()
-        steamOverlayWarning.close()
+        startSessionTimer.stop()
+        launchWarningText = ""
 
         // Hide the UI contents so the user doesn't
         // see them briefly when we pop off the StackView
@@ -79,8 +93,8 @@ Item {
 
     function sessionFinished(portTestResult)
     {
-        warningTimer.stop()
-        steamOverlayWarning.close()
+        startSessionTimer.stop()
+        launchWarningText = ""
 
         if (portTestResult !== 0 && portTestResult !== -1 && streamSegueErrorDialog.text) {
             streamSegueErrorDialog.text += "\n\n" + qsTr("This PC's Internet connection is blocking Moonlight. Streaming over the Internet may not work while connected to this network.")
@@ -122,8 +136,8 @@ Item {
     }
 
     StackView.onDeactivating: {
-        warningTimer.stop()
-        steamOverlayWarning.close()
+        startSessionTimer.stop()
+        launchWarningText = ""
 
         // Show the toolbar again when popped off the stack
         toolBar.visible = true
@@ -141,13 +155,7 @@ Item {
         session.stageFailed.connect(stageFailed)
         session.connectionStarted.connect(connectionStarted)
         session.displayLaunchError.connect(displayLaunchError)
-        session.steamPerformanceOverlayOff.connect(function() {
-            if (launchUiVisible && stackView.currentItem === segue) {
-                console.warn(steamOverlayWarning.text)
-                if (window.largeGameActionLayout) warningTimer.restart()
-                else steamOverlayWarning.open()
-            }
-        })
+        session.steamPerformanceOverlayChecked.connect(finishLaunchPreflight)
         session.quitStarting.connect(quitStarting)
         session.sessionFinished.connect(sessionFinished)
         session.readyForDeletion.connect(sessionReadyForDeletion)
@@ -179,30 +187,28 @@ Item {
         property bool waitingForNetwork: false
         title: waitingForNetwork ? qsTr("Dock Ethernet is unavailable") : qsTr("Dock VRR is unavailable")
         modal: true
+        width: Math.min(segue.width * 0.88, Style.px(640, window))
+        padding: Style.px(20, window)
         standardButtons: Dialog.Yes | Dialog.No
-        Label { text: dockRecoveryDialog.waitingForNetwork ? qsTr("VRR is restored. Try streaming on the available network?") : qsTr("Start this stream at fixed refresh?") }
+
+        background: Rectangle {
+            radius: Style.px(14, window)
+            color: Style.raised
+            border.color: Style.warning
+        }
+
+        contentItem: Label {
+            text: dockRecoveryDialog.waitingForNetwork ? qsTr("VRR is restored. Try streaming on the available network?") : qsTr("Start this stream at fixed refresh?")
+            font.pixelSize: Style.typeSize("body", window)
+            color: Style.text
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+        }
         onAccepted: streamLoader.active = true
         onRejected: {
             sessionFinished(0)
             sessionReadyForDeletion()
         }
-    }
-
-    Timer { id: warningTimer; interval: 3500 }
-
-    ToolTip {
-        id: steamOverlayWarning
-        objectName: "steamOverlayWarning"
-        parent: segue
-        x: (parent.width - width) / 2
-        y: (parent.height - height) / 2
-        width: Math.min(parent.width * 0.85, implicitWidth)
-        modal: false
-        focus: false
-        closePolicy: Popup.NoAutoClose
-        exit: Transition {}
-        timeout: 3500
-        text: qsTr("VRR frame pacing may be uneven with the Steam Performance Overlay off. Try level 1 if you notice stutter.")
     }
 
     Timer {
@@ -226,6 +232,7 @@ Item {
             gc()
 
             // Run the streaming session to completion
+            segue.launchWarningText = ""
             session.start()
         }
     }
@@ -253,31 +260,15 @@ Item {
                 return;
             }
 
-            // Don't wait unless we have toasts to display
-            startSessionTimer.interval = 0
-
-            // Display the toasts together in a vertical centered arrangement
-            var yOffset = 0
-            for (var i = 0; i < session.launchWarnings.length; i++) {
-                var text = session.launchWarnings[i]
-                console.warn(text)
-
-                // Show the tooltip for 3 seconds
-                var toast = Qt.createQmlObject('import QtQuick.Controls 2.2; ToolTip {}', parent, '')
-                toast.timeout = 3000
-                toast.text = text
-                toast.y += yOffset
-                toast.visible = true
-
-                // Offset the next toast below the previous one
-                yOffset = toast.y + toast.padding + toast.height
-
-                // Allow an extra 500 ms for the tooltip's fade-out animation to finish
-                startSessionTimer.interval = toast.timeout + 500;
+            const warnings = session.launchWarnings
+            for (var i = 0; i < warnings.length; i++) {
+                console.warn(warnings[i])
             }
 
-            // Start the timer to wait for toasts (or start the session immediately)
-            startSessionTimer.start()
+            segue.launchWarningText = warnings.join("\n\n")
+            if (!session.checkSteamPerformanceOverlay(window)) {
+                finishLaunchPreflight(false)
+            }
         }
 
         sourceComponent: Item {}
@@ -287,7 +278,7 @@ Item {
         anchors.fill: parent
         visible: segue.launchUiVisible
         appName: segue.appName
-        warningText: warningTimer.running && !segue.quitting ? steamOverlayWarning.text : ""
+        warningText: segue.warningText
         artwork: segue.artwork
         status: segue.stageText || (segue.isResume ? qsTr("Resuming…") : qsTr("Starting…"))
         compactStatus: segue.stageText || (segue.isResume ? qsTr("Resuming %1...").arg(segue.appName) :

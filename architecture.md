@@ -230,8 +230,9 @@ share an asynchronous performance-overlay check. The probe verifies Gamescope
 focus on Moonlight's Xwayland window, the running MangoApp window and its X
 client owner, and agreement between MangoApp's external-overlay role and the
 current session config. Unavailable or inconsistent data yields Unknown. A
-confirmed Off result can show a noninteractive banner above the launch artwork
-in Gaming Mode. The probe and notice never delay starting the connection.
+confirmed Off result shows a noninteractive banner above the launch artwork in
+Gaming Mode. The launch UI waits up to 300 ms for the probe and shows a
+confirmed warning for the same 3.5 seconds as other stream launch warnings.
 
 On SteamOS, a locally installed BenQ GR10 helper can restore a lost VRR range before Moonlight probes the presentation settings or contacts the host to launch. The Video settings show a restart checkbox when the GR10 USB controller is present. The preference defaults to off. Before requesting recovery, the client checks the saved opt-in, the connected dock and installed helper, the selected output, the VRR and V-sync preferences, and the known broken LG EDID. The helper verifies the dock, waits for the original display range and wired route, and reports its result over a local socket. A failed display recovery offers fixed-refresh playback for that session. The optional system trace records DRM ownership, connector state, VRR range and live DP AUX responses across compositor transitions.
 

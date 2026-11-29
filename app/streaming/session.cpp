@@ -9,8 +9,6 @@
 #include <QScreen>
 #include <QTimer>
 #ifdef MOONLIGHT_FLATPAK_BUILD
-#include <QElapsedTimer>
-#include <QPointer>
 #include <QProcess>
 #endif
 #endif
@@ -849,48 +847,46 @@ bool Session::recoverDockVrr(QQuickWindow* window)
 #endif
 }
 
-#if defined(Q_OS_LINUX) && defined(MOONLIGHT_FLATPAK_BUILD)
-void Session::checkSteamPerformanceOverlay(QQuickWindow* window)
+bool Session::checkSteamPerformanceOverlay(QQuickWindow* window)
 {
-    if (m_SteamPerformanceOverlayChecked) return;
-    m_SteamPerformanceOverlayChecked = true;
-    if (!m_Preferences->enableVrr || !window || !window->isActive() ||
+#if defined(Q_OS_LINUX) && defined(MOONLIGHT_FLATPAK_BUILD)
+    if (!m_Preferences->enableVrr || !window ||
         QGuiApplication::platformName() != QStringLiteral("xcb") ||
         qgetenv("SteamOS") != "1" || qgetenv("XDG_CURRENT_DESKTOP") != "gamescope") {
-        return;
+        return false;
     }
 
-    // The helper has no UI and does no host execution. Its answer is optional
-    // and must never hold up the normal start/resume path.
+    // Let the launch screen paint while the helper waits briefly for focus
+    // and MangoApp state to settle. Unknown state allows normal startup.
     auto* probe = new QProcess(QCoreApplication::instance());
-    const QPointer<QQuickWindow> launchWindow(window);
-    constexpr int MaxProbeMs = 250;
-    QElapsedTimer requested;
-    requested.start();
+    constexpr int MaxProbeMs = 300;
     connect(probe, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
-            this, [this, launchWindow, requested](int code, QProcess::ExitStatus status) {
-        if (status == QProcess::NormalExit && code == 0 && !requested.hasExpired(MaxProbeMs) &&
-            launchWindow && launchWindow->isVisible() && launchWindow->isActive()) {
-            emit steamPerformanceOverlayOff();
-        }
+            this, [this](int code, QProcess::ExitStatus status) {
+        emit steamPerformanceOverlayChecked(status == QProcess::NormalExit && code == 0);
     });
     connect(probe, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
             probe, &QObject::deleteLater);
-    connect(probe, &QProcess::errorOccurred, probe, [probe](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) probe->deleteLater();
+    connect(probe, &QProcess::errorOccurred, this, [this, probe](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) {
+            probe->deleteLater();
+            emit steamPerformanceOverlayChecked(false);
+        }
     });
     QTimer::singleShot(MaxProbeMs, probe, &QProcess::kill);
-    probe->start(QStringLiteral("/app/libexec/probe-steam-performance-overlay"),
-                 {QString::number(window->winId()), QString::number(QCoreApplication::applicationPid())});
-}
+    probe->setProgram(QStringLiteral("/app/libexec/probe-steam-performance-overlay"));
+    probe->setArguments({QString::number(window->winId()), QString::number(QCoreApplication::applicationPid())});
+    // Start on the next event-loop turn, so completion cannot run inline.
+    QTimer::singleShot(0, probe, [probe]() { probe->start(); });
+    return true;
+#else
+    Q_UNUSED(window);
+    return false;
 #endif
+}
 
 bool Session::initialize(QQuickWindow* qtWindow)
 {
     m_QtWindow = qtWindow;
-#if defined(Q_OS_LINUX) && defined(MOONLIGHT_FLATPAK_BUILD)
-    checkSteamPerformanceOverlay(qtWindow);
-#endif
 
 #ifdef Q_OS_DARWIN
     if (qEnvironmentVariableIntValue("I_WANT_BUGGY_FULLSCREEN") == 0) {

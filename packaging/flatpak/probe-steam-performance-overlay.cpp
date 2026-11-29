@@ -3,6 +3,7 @@
 #include <xcb/res.h>
 #include <xcb/xcb.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -239,5 +240,13 @@ int main(int argc, char** argv)
     if (argc != 3) return Unknown;
     const auto window = number(argv[1]);
     const auto clientPid = number(argv[2]);
-    return window && clientPid ? probe(window, clientPid) : Unknown;
+    if (!window || !clientPid) return Unknown;
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(225);
+    do {
+        const auto state = probe(window, clientPid);
+        if (state != Unknown) return state;
+        usleep(25000);
+    } while (std::chrono::steady_clock::now() < deadline);
+    return Unknown;
 }

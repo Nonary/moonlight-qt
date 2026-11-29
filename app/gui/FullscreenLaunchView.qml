@@ -21,36 +21,14 @@ Item {
     LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
     LayoutMirroring.childrenInherit: true
 
-    Rectangle {
+    StreamWarningCard {
         id: warning
-        objectName: "launchWarningBanner"
-        anchors.left: parent.left
-        anchors.right: parent.right
+        anchors.horizontalCenter: parent.horizontalCenter
         anchors.top: parent.top
-        anchors.leftMargin: launchView.sideInset
-        anchors.rightMargin: launchView.sideInset
         anchors.topMargin: launchView.verticalInset
-        visible: launchView.warningText.length > 0
-        height: visible ? warningLabel.implicitHeight + 2 * Math.round(16 * launchView.uiScale) : 0
-        color: "#332713"
-        radius: Math.round(10 * launchView.uiScale)
-        border.color: Style.warning
-        border.width: Math.max(1, Math.round(2 * launchView.uiScale))
-
-        Text {
-            id: warningLabel
-            objectName: "launchWarningText"
-            anchors.centerIn: parent
-            width: parent.width - Math.round(48 * launchView.uiScale)
-            text: launchView.warningText
-            textFormat: Text.PlainText
-            font.pixelSize: Math.round(28 * launchView.uiScale)
-            font.weight: Font.DemiBold
-            color: "#FFF1D3"
-            wrapMode: Text.Wrap
-            Accessible.role: Accessible.AlertMessage
-            Accessible.name: text
-        }
+        width: Math.min(parent.width - launchView.sideInset * 2, Math.round(1000 * launchView.uiScale))
+        uiScale: launchView.uiScale
+        message: launchView.warningText
     }
 
     Item {
@@ -66,8 +44,8 @@ Item {
             objectName: "launchArtwork"
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
-            width: launchView.hasArtwork ? Math.min(parent.width * 0.43, height) : 0
-            height: parent.height * 0.94
+            width: launchView.hasArtwork ? Math.min(parent.width * 0.39, height) : 0
+            height: parent.height * 0.83
             source: Style.placeholder(launchView.artwork) ? "" : launchView.artwork
             visible: status === Image.Ready
             fillMode: Image.PreserveAspectFit
@@ -89,7 +67,7 @@ Item {
                 text: launchView.title
                 textFormat: Text.PlainText
                 color: Style.text
-                font.pixelSize: Math.round(60 * launchView.uiScale)
+                font.pixelSize: Math.round(48 * launchView.uiScale)
                 font.weight: Font.DemiBold
                 horizontalAlignment: launchView.hasArtwork ? Text.AlignLeft : Text.AlignHCenter
                 wrapMode: Text.Wrap
@@ -102,7 +80,7 @@ Item {
             Item {
                 id: progress
                 readonly property real gap: Math.round(12 * launchView.uiScale)
-                readonly property real indicatorSize: Math.round(36 * launchView.uiScale)
+                readonly property real indicatorSize: Math.round(30 * launchView.uiScale)
                 width: Math.min(details.width, indicatorSize + gap + statusLabel.implicitWidth)
                 height: Math.max(indicatorSize, statusLabel.implicitHeight)
                 anchors.left: parent.left
@@ -115,6 +93,7 @@ Item {
                     width: progress.indicatorSize
                     height: width
                     visible: launchView.showSpinner
+                    palette.text: Style.muted
                     running: visible
                     Accessible.ignored: true
                 }
@@ -129,7 +108,7 @@ Item {
                     text: launchView.status
                     textFormat: Text.PlainText
                     color: Style.muted
-                    font.pixelSize: Math.round(32 * launchView.uiScale)
+                    font.pixelSize: Math.round(27 * launchView.uiScale)
                     wrapMode: Text.Wrap
                     maximumLineCount: 3
                     elide: Text.ElideRight
