@@ -6,7 +6,6 @@ QtObject {
     property int mockGr10State: SystemProperties.Gr10Absent
     function benqGr10State() { return mockGr10State }
 
-    property bool isGamescopeSession: false
     property bool isWow64: false
     property bool hasHardwareAcceleration: true
     property bool isRunningXWayland: false

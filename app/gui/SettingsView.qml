@@ -35,7 +35,7 @@ FocusScope {
     property var categoryNames: [qsTr("Video"), qsTr("Audio"), qsTr("Input & Controllers"), qsTr("Host"), qsTr("Interface"), qsTr("Diagnostics"), qsTr("Advanced"), qsTr("About")]
     property Item hoverRow
     function choosePresentation() {
-        desktopPreferences = SystemProperties.hasDesktopEnvironment &&
+        desktopPreferences = !SystemProperties.isGamescopeSession && SystemProperties.hasDesktopEnvironment &&
                 (SdlGamepadKeyNavigation.connectedGamepads === 0 ||
                  (SdlGamepadKeyNavigation.inputMethod !== "controller" && SdlGamepadKeyNavigation.inputMethod !== "touch"))
     }

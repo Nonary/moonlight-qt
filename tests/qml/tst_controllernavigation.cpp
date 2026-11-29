@@ -1762,19 +1762,32 @@ ApplicationWindow {
     void settingsPresentation_data() {
         QTest::addColumn<bool>("fullscreen");
         QTest::addColumn<bool>("controller");
-        QTest::newRow("desktop-windowed") << false << false;
-        QTest::newRow("desktop-fullscreen") << true << false;
-        QTest::newRow("controller-fullscreen") << true << true;
+        QTest::addColumn<bool>("gamescope");
+        QTest::newRow("desktop-windowed") << false << false << false;
+        QTest::newRow("desktop-fullscreen") << true << false << false;
+        QTest::newRow("controller-fullscreen") << true << true << false;
+        QTest::newRow("gamescope-pointer") << false << false << true;
     }
     void settingsPresentation() {
         QFETCH(bool, fullscreen);
         QFETCH(bool, controller);
+        QFETCH(bool, gamescope);
         QQmlApplicationEngine engine;
         engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
         QScopedValueRollback<QString> host(prefs->uiLastHostUuid, {});
         QScopedValueRollback<StreamingPreferences::UIDisplayMode> mode(prefs->uiDisplayMode, fullscreen ? StreamingPreferences::UI_FULLSCREEN : StreamingPreferences::UI_WINDOWED);
         engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
         engine.rootContext()->setContextProperty("runConfigChecks", false);
+        if (gamescope) {
+            QQmlComponent environment(&engine);
+            environment.setData(R"(
+                import QtQml
+                import SystemProperties 1.0
+                QtObject { Component.onCompleted: SystemProperties.isGamescopeSession = true }
+            )", QUrl());
+            std::unique_ptr<QObject> environmentSetup(environment.create());
+            QVERIFY2(environmentSetup, qPrintable(environment.errorString()));
+        }
         engine.load(QUrl("qrc:/gui/main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
@@ -1817,8 +1830,10 @@ ApplicationWindow {
             QVERIFY(shot.save(dir + QString("/%1-%2-%3.png").arg(fullscreen ? "fullscreen" : "windowed").arg(root->width()).arg(state)));
         };
         auto* page = rail->parentItem();
-        QCOMPARE(page->property("desktopPreferences").toBool(), !controller);
-        if (controller) {
+        QCOMPARE(page->property("desktopPreferences").toBool(), !(controller || gamescope));
+        if (controller || gamescope) {
+            navigation->notifyWindowFocus(true);
+            QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired");
             press(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
             QTRY_COMPARE(root->activeFocusItem(), resolution);
             capture("controller");
