@@ -66,11 +66,6 @@ Item {
         function onQuitAppCompleted(error) { segue.quitAppCompleted(error) }
     }
 
-    ConsoleBackdrop {
-        anchors.fill: parent
-        artwork: window.largeGameActionLayout ? segue.artwork : ""
-    }
-
     GameActionView {
         anchors.fill: parent
         appName: segue.appName

@@ -349,22 +349,17 @@ private slots:
             auto* manager = lookup->property("manager").value<QObject*>();
             QVERIFY(manager);
             QTest::qWait(150);
-            if (large) {
+            if (expectLargeLayout) {
                 auto* quitting = visualItem(root->contentItem(), "launchStatus");
                 QVERIFY(quitting);
                 QCOMPARE(quitting->property("text").toString(), QStringLiteral("Quitting…"));
             }
-            snapshot("quit");
             QVERIFY(QMetaObject::invokeMethod(manager, "quitAppCompleted", Q_ARG(QVariant, QVariant())));
         }
         QTRY_VERIFY_WITH_TIMEOUT(session->started, 1500);
-        if (lateArt) {
-            model->artworkOverrides.insert(appId, initialArt);
-            model->refreshArtwork(appId);
-        }
         auto* steamWarning = root->findChild<QObject*>("steamOverlayWarning");
         QVERIFY(steamWarning);
-        QCOMPARE(steamWarning->property("visible").toBool(), session->reportSteamOverlayOff && !large);
+        QCOMPARE(steamWarning->property("visible").toBool(), session->reportSteamOverlayOff && !expectLargeLayout);
         QCOMPARE(steamWarning->property("modal").toBool(), false);
         QCOMPARE(steamWarning->property("focus").toBool(), false);
         QCOMPARE(QGuiApplication::focusWindow(), root);
@@ -443,7 +438,6 @@ private slots:
             title->setProperty("text", QString(220, QChar('W')));
             emit session->stageStarting(QString("Negotiating a very long translated stage ").repeated(12));
             settleLayout(engine, root);
-            snapshot("long");
             if (warning->isVisible()) QVERIFY(warning->mapToScene({0, warning->height()}).y() <= title->mapToScene({}).y());
             QVERIFY(title->mapToScene(QPointF(0, title->height())).y() < status->mapToScene({}).y());
             QVERIFY(status->mapToScene(QPointF(0, status->height())).y() < hint->mapToScene({}).y());
