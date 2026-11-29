@@ -421,6 +421,7 @@ FocusScope {
     }
     GameStreamProfile {
         id: streamProfile
+        hostWindow: appPage.Window.window
         onClosed: if (appPage.activated && appPage.detailsExpanded) streamProfileButton.forceActiveFocus()
     }
     Column {

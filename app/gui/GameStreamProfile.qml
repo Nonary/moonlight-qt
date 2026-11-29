@@ -10,7 +10,8 @@ NavigableDialog {
     id: profile
     objectName: "gameStreamProfile"
     title: qsTr("Game stream profile")
-    width: Math.min(Style.px(650, hostWindow), hostWindow ? hostWindow.width - Style.px(32, hostWindow) : 650)
+    width: Math.min(Math.max(720, Style.px(800, hostWindow)),
+                    hostWindow ? hostWindow.width - Style.px(32, hostWindow) : 800)
     height: Math.min(implicitHeight, hostWindow ? hostWindow.height - Style.px(24, hostWindow) : implicitHeight)
     standardButtons: Dialog.Save | Dialog.Cancel
     closePolicy: Popup.CloseOnEscape
@@ -121,15 +122,18 @@ NavigableDialog {
         id: bitrateEditor
         objectName: "gameProfileBitrateEditor"
         parent: profile.parent
+        hostWindow: profile.hostWindow
     }
 
     contentItem: Flickable {
         id: viewport
         objectName: "gameProfileViewport"
         implicitHeight: form.height
+        contentWidth: width
         contentHeight: form.height
         clip: true
         ScrollBar.vertical: ScrollBar {
+            id: scrollBar
             policy: viewport.contentHeight > viewport.height + 1 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
         }
         Window.onActiveFocusItemChanged: {
@@ -145,7 +149,7 @@ NavigableDialog {
 
         GridLayout {
             id: form
-            width: viewport.width - Style.px(12, profile.hostWindow)
+            width: viewport.width - (scrollBar.policy === ScrollBar.AlwaysOn ? scrollBar.width : 0)
             columns: 2
             rowSpacing: Style.px(8, profile.hostWindow)
             columnSpacing: Style.px(16, profile.hostWindow)
@@ -154,7 +158,12 @@ NavigableDialog {
                 Layout.columnSpan: 2; Layout.fillWidth: true
                 role: "secondary"; text: profile.appName; wrapMode: Text.Wrap
             }
-            ConsoleText { text: qsTr("Resolution"); Layout.alignment: Qt.AlignTop; Layout.topMargin: Style.px(12, profile.hostWindow) }
+            ConsoleText {
+                text: qsTr("Resolution")
+                Layout.alignment: Qt.AlignTop
+                Layout.leftMargin: Style.px(16, profile.hostWindow)
+                Layout.topMargin: Style.px(12, profile.hostWindow)
+            }
             ColumnLayout {
                 Layout.fillWidth: true
                 AutoResizingComboBox {
@@ -186,7 +195,12 @@ NavigableDialog {
                     }
                 }
             }
-            ConsoleText { text: qsTr("Frame rate"); Layout.alignment: Qt.AlignTop; Layout.topMargin: Style.px(12, profile.hostWindow) }
+            ConsoleText {
+                text: qsTr("Frame rate")
+                Layout.alignment: Qt.AlignTop
+                Layout.leftMargin: Style.px(16, profile.hostWindow)
+                Layout.topMargin: Style.px(12, profile.hostWindow)
+            }
             ColumnLayout {
                 Layout.fillWidth: true
                 AutoResizingComboBox {

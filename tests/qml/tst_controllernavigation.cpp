@@ -1140,7 +1140,15 @@ private slots:
         prefs->saveAppVideoOverrides("profile-host", 4, {});
         QVERIFY(prefs->appVideoOverrides("profile-host", 4).isEmpty());
     }
+    void gameStreamProfileOpenSaveAndCancel_data() {
+        QTest::addColumn<QSize>("size");
+        QTest::newRow("small-window") << QSize(800, 500);
+        QTest::newRow("handheld") << QSize(1280, 800);
+        QTest::newRow("television") << QSize(1920, 1080);
+        QTest::newRow("4k") << QSize(3840, 2160);
+    }
     void gameStreamProfileOpenSaveAndCancel() {
+        QFETCH(QSize, size);
         const auto lastHost = prefs->uiLastHostUuid;
         prefs->uiLastHostUuid.clear();
         QQmlApplicationEngine engine;
@@ -1151,7 +1159,7 @@ private slots:
         QVERIFY(!engine.rootObjects().isEmpty());
         auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
         QVERIFY(root);
-        root->resize(800, 500);
+        root->resize(size);
         root->requestActivate();
         QTRY_COMPARE(QGuiApplication::focusWindow(), root);
         auto* add = root->findChild<QQuickItem*>("addPcTile");
@@ -1183,6 +1191,19 @@ private slots:
         auto* resetHdr = dialog->findChild<QQuickItem*>("gameProfileResetHdr");
         auto* save = dialog->findChild<QQuickItem*>("gameProfileSave");
         QVERIFY(resolution && row && bitrate && editor && resetBitrate && hdr && resetHdr && save);
+        settleLayout(engine, root);
+        const QString capture = qEnvironmentVariable("CONSOLE_UI_CAPTURE_DIR");
+        if (!capture.isEmpty()) {
+            QTest::qWait(100);
+            QVERIFY(root->grabWindow().save(capture + "/profile-" + QTest::currentDataTag() + ".png"));
+        }
+        QCOMPARE(root->size(), size);
+        QCOMPARE(dialog->property("hostWindow").value<QObject*>(), root);
+        const qreal width = dialog->property("width").toReal();
+        QVERIFY2(width >= size.width() * 0.6 && width < size.width(),
+                 "The profile form should use the available controller window width");
+        auto* value = resolution->property("contentItem").value<QQuickItem*>();
+        QVERIFY(value && !value->property("truncated").toBool());
         const int globalBitrate = prefs->bitrateKbps;
         const bool globalHdr = prefs->enableHdr;
         const auto host = dialog->property("hostUuid").toString();
@@ -1194,6 +1215,7 @@ private slots:
         QTRY_VERIFY(row->hasActiveFocus());
         press(SDL_CONTROLLER_BUTTON_A);
         QTRY_VERIFY(editor->property("opened").toBool());
+        QCOMPARE(editor->property("hostWindow").value<QObject*>(), root);
         const int start = editor->property("pendingValue").toInt();
         const int step = bitrate->property("stepSize").toInt();
         press(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
