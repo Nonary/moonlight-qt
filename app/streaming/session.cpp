@@ -108,6 +108,14 @@ void Session::clStageStarting(int stage)
 
 void Session::clStageFailed(int stage, int errorCode)
 {
+    if (stage == STAGE_RTSP_HANDSHAKE && errorCode == 503) {
+        // The RTSP server answered, so a client-side port test cannot explain this refusal.
+        emit s_ActiveSession->displayLaunchError(
+            tr("The host could not start the stream (RTSP 503).\n\n"
+               "Check the host's streaming logs for the cause."));
+        return;
+    }
+
     // Perform the port test now, while we're on the async connection thread and not blocking the UI.
     unsigned int portFlags = LiGetPortFlagsFromStage(stage);
     s_ActiveSession->m_PortTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);

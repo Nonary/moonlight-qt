@@ -191,8 +191,37 @@ static void checkHighRefreshWindow()
     assert(stats.eligible == 2400 && stats.uncertaintyUs == 5000);
 }
 
+static void checkHevcIngressStats()
+{
+    FFmpegVideoDecoder decoder(true);
+    decoder.m_VideoFormat = VIDEO_FORMAT_H265;
+    decoder.m_VideoDecoderCtx = avcodec_alloc_context3(nullptr);
+    assert(decoder.m_VideoDecoderCtx);
+    decoder.m_VideoDecoderCtx->width = 2560;
+    decoder.m_VideoDecoderCtx->height = 1440;
+
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    for (int i = 0; i <= 10; ++i) {
+        decoder.m_BwTracker.updateBucket(250000, now - milliseconds(250 * i));
+    }
+
+    VIDEO_STATS stats{};
+    stats.receivedFps = stats.totalFps = 116;
+    stats.receivedFrames = stats.totalFrames = 2;
+    stats.decodedFrames = stats.renderedFrames = 1;
+    stats.totalReassemblyTimeUs = 600;
+    char output[4096];
+    decoder.stringifyVideoStats(stats, output, sizeof(output), false);
+    const std::string text(output);
+    assert(text.find("Video stream: 2560x1440 116.00 FPS (Codec: HEVC)\n") != std::string::npos);
+    assert(text.find("Received video: 8.0 Mbps\n") != std::string::npos);
+    assert(text.find("Frame reassembly: 0.30 ms\n") != std::string::npos);
+}
+
 int main()
 {
+    checkHevcIngressStats();
     checkClockStepOverlayReadiness();
     checkHighRefreshWindow();
 #ifdef AV_CODEC_FLAG_COPY_OPAQUE

@@ -10,7 +10,7 @@ Item {
     property string description: ""
     property var settingsNavigation: null
     property Item disabledSettingsProxy: null
-    readonly property bool desktop: !!settingsNavigation && settingsNavigation.desktopPreferences === true
+    property bool desktop: !!settingsNavigation && settingsNavigation.desktopPreferences === true
     readonly property Item desktopHelpLink: inlineHint.helpButton
     readonly property bool settingsEntry: true
     readonly property string settingsLabel: labelItem ? labelItem.text : ""
@@ -41,7 +41,7 @@ Item {
         when: !!row.labelItem && row.desktop
         value: 16
     }
-    Rectangle { anchors.fill: parent; color: row.rowFocused ? Style.control : row.desktop && row.settingsNavigation.hoverRow === row ? "#232a32" : "transparent"; radius: Style.px(6, row.Window.window) }
+    Rectangle { anchors.fill: parent; color: row.rowFocused ? Style.control : row.desktop && row.settingsNavigation && row.settingsNavigation.hoverRow === row ? "#232a32" : "transparent"; radius: Style.px(6, row.Window.window) }
     Item { id: labelHolder; x: Style.px(16, row.Window.window); y: (row.height - height) / 2; width: editorHolder.x - x - Style.px(24, row.Window.window); height: (row.labelItem ? row.labelItem.implicitHeight : 0) + (inlineHint.visible ? inlineHint.implicitHeight + 4 : 0); opacity: !row.editor || row.editor.enabled ? 1 : 0.5 }
     DesktopSettingHint {
         id: inlineHint

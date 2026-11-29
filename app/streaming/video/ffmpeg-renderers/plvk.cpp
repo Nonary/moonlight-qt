@@ -128,7 +128,9 @@ bool isGamescopeWsiPresentation(const char* videoDriver)
     // Gamescope's scheduling of the application's original FIFO requests.
     // Prefer an exposed adaptive mode before using this exception.
     const char* enabled = SDL_getenv("ENABLE_GAMESCOPE_WSI");
+    const char* disabled = SDL_getenv("DISABLE_GAMESCOPE_WSI");
     return isGamescopePresentation(videoDriver) && enabled != nullptr &&
+           (disabled == nullptr || SDL_strcmp(disabled, "1") != 0) &&
            SDL_strcmp(enabled, "1") == 0;
 }
 

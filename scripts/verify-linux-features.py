@@ -4,6 +4,8 @@ import ctypes
 import json
 from pathlib import Path
 
+from verify_linux_dependencies import verify_links, verify_loaded_libraries
+
 parser = argparse.ArgumentParser()
 parser.add_argument('--root', type=Path, required=True)
 parser.add_argument('--qt-plugins', type=Path)
@@ -30,8 +32,12 @@ sdl = next((root / 'usr/lib').glob('libSDL3.so.0'), None) or next((root / 'lib')
 library = ctypes.CDLL(str(sdl.resolve()))
 library.SDL_GetVideoDriver.argtypes = [ctypes.c_int]
 library.SDL_GetVideoDriver.restype = ctypes.c_char_p
+library.SDL_GetRevision.restype = ctypes.c_char_p
+print("SDL3 revision", library.SDL_GetRevision().decode())
 drivers = [library.SDL_GetVideoDriver(i).decode() for i in range(library.SDL_GetNumVideoDrivers())]
-assert 'wayland' in drivers, f'SDL native Wayland driver missing: {drivers}'
+assert {'wayland', 'x11'} <= set(drivers), f'SDL Wayland or X11 driver missing: {drivers}'
+verify_links(binary, sdl.parent)
+verify_loaded_libraries(sdl.parent.resolve())
 if args.host_wayland:
     assert not list(root.rglob('libwayland-*.so*')), 'Bundled libwayland shadows host Mesa ABI'
     assert not list(root.rglob('libEGL*.so*')), 'Bundled EGL shadows host Mesa ABI'

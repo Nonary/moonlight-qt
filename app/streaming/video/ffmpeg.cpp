@@ -1359,29 +1359,15 @@ void FFmpegVideoDecoder::stringifyVideoStatsBody(VIDEO_STATS& stats, char* outpu
 
     if (stats.receivedFps > 0) {
         if (m_VideoDecoderCtx != nullptr || m_PyroWaveActive) {
-#ifdef DISPLAY_BITRATE
-            double avgVideoMbps = m_BwTracker.GetAverageMbps();
-            double peakVideoMbps = m_BwTracker.GetPeakMbps();
-#endif
-
             ret = snprintf(&output[offset],
                            length - offset,
                            "Video stream: %dx%d %.2f FPS (Codec: %s)\n"
-#ifdef DISPLAY_BITRATE
-                           "Bitrate: %.1f Mbps, Peak (%us): %.1f\n"
-#endif
-                           ,
+                           "Received video: %.1f Mbps\n",
                            m_VideoDecoderCtx != nullptr ? m_VideoDecoderCtx->width : m_OriginalVideoWidth,
                            m_VideoDecoderCtx != nullptr ? m_VideoDecoderCtx->height : m_OriginalVideoHeight,
                            stats.totalFps,
-                           codecString
-#ifdef DISPLAY_BITRATE
-                           ,
-                           avgVideoMbps,
-                           m_BwTracker.GetWindowSeconds(),
-                           peakVideoMbps
-#endif
-                           );
+                           codecString,
+                           m_BwTracker.GetAverageMbps());
             if (ret < 0 || ret >= length - offset) {
                 SDL_assert(false);
                 return;
@@ -1461,7 +1447,7 @@ void FFmpegVideoDecoder::stringifyVideoStatsBody(VIDEO_STATS& stats, char* outpu
             const double receiveMs = stats.receivedFrames ?
                 stats.totalReassemblyTimeUs / (stats.receivedFrames * 1000.0) : 0;
             ret = snprintf(&output[offset], length - offset,
-                           "Frame receive time: %.2f ms\n"
+                           "Frame reassembly: %.2f ms\n"
                            "Frame queue / render: %.2f / %.2f ms\n",
                            receiveMs,
                            stats.totalQueuePacingTimeUs / (stats.renderedFrames * 1000.0),

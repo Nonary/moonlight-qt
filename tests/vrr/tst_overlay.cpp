@@ -1058,6 +1058,7 @@ int main(int argc, char** argv)
                 // The normal overlay: Moonlight's stats, then the VRR summary.
                 const std::string moonlight = std::string("Video stream: ") +
                     (fourK ? "3840x2160" : "1280x800") + " 110.00 FPS (Codec: PyroWave 10-bit HDR 4:4:4)\n"
+                    "Received video: 592.0 Mbps\n"
                     "Incoming frame rate from network: 110.00 FPS\n"
                     "Decoding frame rate: 110.00 FPS\n"
                     "Rendering frame rate: 110.00 FPS\n"
@@ -1066,7 +1067,7 @@ int main(int argc, char** argv)
                     "Frames dropped by client pacing: 0.00%\n"
                     "Average network latency: 2 ms (variance: 1 ms)\n"
                     "Average decoding time: 3.85 ms (waiting for the decoder 0.02 ms)\n"
-                    "Frame receive time: 4.70 ms\n"
+                    "Frame reassembly: 4.70 ms\n"
                     "Frame queue / render: 8.01 / 1.28 ms\n"
                     "Host pacing: 94.00%\n";
                 auto coherent = adaptiveGraph(6959, true, true);

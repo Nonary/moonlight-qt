@@ -49,7 +49,7 @@
                 {
                     "type": "git",
                     "url": "https://github.com/haasn/libplacebo.git",
-                    "commit": "d4624cbfb37fdef337a7da5794b66202671a89cd"
+                    "commit": "2d0979fb54e025e904c7372666fffbf5dae40f66"
                 },
                 {
                     "type": "patch",
@@ -73,7 +73,7 @@
                 {
                     "type": "git",
                     "url": "https://gitlab.freedesktop.org/libdecor/libdecor.git",
-                    "commit": "3c5ae4d16939b5732ad8e481ee2a12b00202cb00"
+                    "commit": "149c6f0b05663aaa69fdf7f94be2483776d1a311"
                 }
             ]
         },
@@ -83,6 +83,7 @@
             "builddir": true,
             "build-options": {
                 "config-opts": [
+                    "-DSDL_WAYLAND=ON",
                     "-DSDL_ALSA=OFF",
                     "-DSDL_RPATH=OFF",
                     "-DSDL_KMSDRM=OFF",
@@ -97,7 +98,7 @@
                 {
                     "type": "git",
                     "url": "https://github.com/libsdl-org/SDL.git",
-                    "commit": "f87239e71e42da91ca317a12eefb82cfbf3393eb"
+                    "commit": "f00dc919ca35b9756316e86c4777392de442f9b2"
                 }
             ]
         },
@@ -107,14 +108,17 @@
             "builddir": true,
             "build-options": {
                 "config-opts": [
-                    "-DSDL2COMPAT_TESTS=OFF"
+                    "-DSDL2COMPAT_TESTS=OFF",
+                    "-DCMAKE_BUILD_TYPE=Release",
+                    "-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG -flto=1",
+                    "-DCMAKE_SHARED_LINKER_FLAGS=-flto=1"
                 ]
             },
             "sources": [
                 {
                     "type": "git",
                     "url": "https://github.com/libsdl-org/sdl2-compat.git",
-                    "commit": "a53b6ad90ecd2d0ccfe01d5cfd2059793acf8c12"
+                    "commit": "e4df8a55f20da762290a78c2bbe8f8d89d01486a"
                 }
             ]
         },
@@ -149,13 +153,44 @@
                 {
                     "type": "git",
                     "url": "https://code.videolan.org/videolan/dav1d.git",
-                    "commit": "0664c109d1b85503bc32bf89920f951cacf5702e"
+                    "commit": "6c7bee685677fd997a431302be4fea8ea4017606"
+                }
+            ]
+        },
+        {
+            "name": "vulkan-headers",
+            "buildsystem": "simple",
+            "build-commands": [
+                "install -d /app/include",
+                "cp -R include/vulkan include/vk_video /app/include/"
+            ],
+            "sources": [
+                {
+                    "type": "archive",
+                    "url": "https://github.com/KhronosGroup/Vulkan-Headers/archive/74d8a6cb930c68ef617b202c3ff3c59d919e086b.tar.gz",
+                    "sha256": "75967a8288ff16044a86d1af462b96d2e75c435937efb75f2bb4102ab0382f29"
+                }
+            ]
+        },
+        {
+            "name": "vdpau-headers",
+            "buildsystem": "simple",
+            "build-commands": [
+                "install -Dm644 include/vdpau/vdpau.h /app/include/vdpau/vdpau.h",
+                "install -Dm644 include/vdpau/vdpau_x11.h /app/include/vdpau/vdpau_x11.h"
+            ],
+            "sources": [
+                {
+                    "type": "git",
+                    "url": "https://gitlab.freedesktop.org/vdpau/libvdpau.git",
+                    "commit": "79f1506a3307d3275b0fdfb2e110c173f68e6f78"
                 }
             ]
         },
         {
             "name": "ffmpeg",
             "build-options": {
+                "cflags": "-I/app/include",
                 "config-opts": [
                     "--fatal-warnings",
                     "--disable-stripping",
@@ -177,6 +212,9 @@
                     "--enable-hwaccel=hevc_vdpau",
                     "--enable-hwaccel=av1_vdpau",
                     "--enable-libdrm",
+                    "--enable-vaapi",
+                    "--enable-vdpau",
+                    "--enable-vulkan",
                     "--enable-hwaccel=h264_vulkan",
                     "--enable-hwaccel=hevc_vulkan",
                     "--enable-hwaccel=av1_vulkan",
@@ -199,21 +237,6 @@
             ]
         },
         {
-            "name": "vulkan-headers",
-            "buildsystem": "simple",
-            "build-commands": [
-                "install -d /app/include",
-                "cp -R include/vulkan include/vk_video /app/include/"
-            ],
-            "sources": [
-                {
-                    "type": "archive",
-                    "url": "https://github.com/KhronosGroup/Vulkan-Headers/archive/74d8a6cb930c68ef617b202c3ff3c59d919e086b.tar.gz",
-                    "sha256": "75967a8288ff16044a86d1af462b96d2e75c435937efb75f2bb4102ab0382f29"
-                }
-            ]
-        },
-        {
             "name": "moonlight",
             "buildsystem": "qmake",
             "config-opts": [
@@ -222,7 +245,7 @@
             "build-options": {
                 "config-opts": [
                     "CONFIG+=disable-cuda",
-                    "INCLUDEPATH+=/app/include",
+                    "MOONLIGHT_VULKAN_INCLUDE=/app/include",
                     "DEFINES+=MOONLIGHT_FLATPAK_BUILD"
                 ]
             },

@@ -472,6 +472,17 @@ private slots:
             auto* error = root->findChild<QObject*>("streamError");
             QTRY_VERIFY(error && error->property("opened").toBool());
             QVERIFY(error->property("text").toString().contains("TCP 48010"));
+            QCOMPARE(error->property("title").toString(), QString("Stream error"));
+            auto* message = error->findChild<QQuickItem*>("dialogMessage");
+            auto* scroll = error->findChild<QQuickItem*>("messageScroll");
+            QVERIFY(message && scroll);
+            QTRY_VERIFY(message->width() >= root->width() * 0.4);
+            QTRY_VERIFY(message->implicitHeight() <= scroll->height() + 1);
+            const qreal width = message->width();
+            error->setProperty("text", QString("A long translated RTSP error. ").repeated(300));
+            QTRY_VERIFY(scroll->property("contentHeight").toReal() > scroll->height());
+            QCOMPARE(message->width(), width);
+            QVERIFY(error->property("height").toReal() < root->height());
             root->requestActivate();
             QTRY_COMPARE(QGuiApplication::focusWindow(), root);
             navigation->notifyWindowFocus(true);
@@ -664,22 +675,18 @@ private slots:
 
     void bitrateEditorInput_data() {
         QTest::addColumn<bool>("pyroWave");
-        QTest::addColumn<bool>("unlocked");
         QTest::addColumn<int>("fine");
         QTest::addColumn<int>("maximum");
-        QTest::newRow("standard") << false << false << 500 << 150000;
-        QTest::newRow("unlocked") << false << true << 500 << 500000;
-        QTest::newRow("pyrowave") << true << false << 5000 << 3000000;
+        QTest::newRow("standard") << false << 500 << 500000;
+        QTest::newRow("pyrowave") << true << 5000 << 3000000;
     }
 
     void bitrateEditorInput() {
         QFETCH(bool, pyroWave);
-        QFETCH(bool, unlocked);
         QFETCH(int, fine);
         QFETCH(int, maximum);
         QScopedValueRollback<StreamingPreferences::VideoCodecConfig> codec(prefs->videoCodecConfig,
             pyroWave ? StreamingPreferences::VCC_FORCE_PYROWAVE : StreamingPreferences::VCC_AUTO);
-        QScopedValueRollback<bool> unlock(prefs->unlockBitrate, unlocked);
         QScopedValueRollback<bool> controllerFullscreen(prefs->uiControllerFullscreen, false);
         QScopedValueRollback<QString> inputMethod(navigation->m_InputMethod, QStringLiteral("keyboard"));
         QScopedValueRollback<bool> automatic(prefs->autoAdjustBitrate, true);
@@ -702,6 +709,7 @@ private slots:
         QTRY_VERIFY(editor->property("opened").toBool());
         auto* slider = editor->findChild<QQuickItem*>("bitrateRangeSlider");
         QVERIFY(slider);
+        QVERIFY(slider->width() > editor->property("width").toReal() * 0.85);
         QCOMPARE(slider->property("stepSize").toInt(), fine);
         QCOMPARE(slider->property("from").toInt(), fine);
         QCOMPARE(slider->property("to").toInt(), maximum);
@@ -742,6 +750,7 @@ private slots:
         // The windowed settings page also exposes a directly draggable slider.
         auto* inlineSlider = row->property("editor").value<QQuickItem*>();
         QVERIFY(inlineSlider && inlineSlider->property("desktop").toBool());
+        QCOMPARE(inlineSlider->property("to").toInt(), maximum);
         row->forceActiveFocus();
         settleLayout(engine, root);
         const QPoint track = inlineSlider->mapToScene(QPointF(inlineSlider->width() * 0.75,
@@ -1141,6 +1150,92 @@ private slots:
         prefs->saveAppVideoOverrides("profile-host", 4, {});
         QVERIFY(prefs->appVideoOverrides("profile-host", 4).isEmpty());
     }
+    void desktopGameProfileBitrateUsesInlineSlider() {
+        QScopedValueRollback<QString> lastHost(prefs->uiLastHostUuid, {});
+        QScopedValueRollback<StreamingPreferences::VideoCodecConfig> codec(
+            prefs->videoCodecConfig, StreamingPreferences::VCC_AUTO);
+        QScopedValueRollback<int> globalBitrate(prefs->bitrateKbps, 20000);
+        QScopedValueRollback<QString> inputMethod(navigation->m_InputMethod, QStringLiteral("keyboard"));
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        QVERIFY(root);
+        root->resize(800, 500);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        auto* add = root->findChild<QQuickItem*>("addPcTile");
+        QVERIFY(add);
+        add->forceActiveFocus();
+        QTest::keyClick(root, Qt::Key_Left);
+        QTest::keyClick(root, Qt::Key_Return);
+        QQuickItem* shelf = nullptr;
+        QTRY_VERIFY((shelf = root->findChild<QQuickItem*>("gameShelf")) && shelf->isVisible());
+        QTest::keyClick(root, Qt::Key_Menu);
+        auto* entry = root->findChild<QQuickItem*>("gameStreamProfileButton");
+        QTRY_VERIFY(entry && entry->isVisible());
+        QTRY_COMPARE(root->activeFocusItem()->objectName(), QString("gamePlayButton"));
+        QTest::keyClick(root, Qt::Key_Down);
+        QTRY_VERIFY(entry->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Return);
+
+        auto* dialog = root->findChild<QObject*>("gameStreamProfile");
+        QTRY_VERIFY(dialog && dialog->property("opened").toBool());
+        auto* row = dialog->findChild<QQuickItem*>("gameProfileBitrateRow");
+        auto* bitrate = dialog->findChild<QQuickItem*>("gameProfileBitrate");
+        auto* editor = dialog->findChild<QObject*>("gameProfileBitrateEditor");
+        auto* reset = dialog->findChild<QQuickItem*>("gameProfileResetBitrate");
+        QVERIFY(row && bitrate && editor && reset);
+        row->forceActiveFocus();
+        settleLayout(engine, root);
+        QVERIFY(bitrate->property("desktop").toBool());
+        auto* track = bitrate->property("background").value<QQuickItem*>();
+        QVERIFY(track && track->isVisible());
+        QCOMPARE(row->property("settingsLabel").toString(), QString("Video bitrate (global)"));
+        QCOMPARE(bitrate->property("valueText").toString(), QString("20 Mbps"));
+        QVERIFY(!reset->isVisible());
+
+        const auto host = dialog->property("hostUuid").toString();
+        const int appId = dialog->property("appId").toInt();
+        const auto clickTrack = [&] {
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                              track->mapToScene(track->boundingRect().center()).toPoint());
+        };
+        clickTrack();
+        QVERIFY(!editor->property("visible").toBool());
+        const int picked = bitrate->property("value").toInt();
+        QVERIFY(picked > 20000 && picked < 500000);
+        QCOMPARE(picked % 500, 0);
+        QVERIFY(reset->isVisible());
+        QCOMPARE(prefs->bitrateKbps, 20000);
+        QVERIFY(prefs->appVideoOverrides(host, appId).isEmpty());
+
+        row->forceActiveFocus();
+        QTest::keyClick(root, Qt::Key_Return);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        QCOMPARE(editor->property("pendingValue").toInt(), picked);
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(!editor->property("visible").toBool() && row->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Tab);
+        QTRY_VERIFY(reset->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Return);
+        QTRY_VERIFY(!reset->isVisible() && row->hasActiveFocus());
+        QCOMPARE(bitrate->property("value").toInt(), 20000);
+
+        clickTrack();
+        auto* save = dialog->findChild<QQuickItem*>("gameProfileSave");
+        QVERIFY(save);
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                          save->mapToScene(save->boundingRect().center()).toPoint());
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(prefs->appVideoOverrides(host, appId), (QVariantMap{{"bitrateKbps", picked}}));
+        QCOMPARE(prefs->bitrateKbps, 20000);
+        prefs->saveAppVideoOverrides(host, appId, {});
+    }
+
     void gameStreamProfileOpenSaveAndCancel_data() {
         QTest::addColumn<QSize>("size");
         QTest::newRow("small-window") << QSize(800, 500);
@@ -1200,6 +1295,9 @@ private slots:
         }
         QCOMPARE(root->size(), size);
         QCOMPARE(dialog->property("hostWindow").value<QObject*>(), root);
+        QVERIFY(!bitrate->property("desktop").toBool());
+        auto* track = bitrate->property("background").value<QQuickItem*>();
+        QVERIFY(track && !track->isVisible());
         const qreal width = dialog->property("width").toReal();
         QVERIFY2(width >= size.width() * 0.6 && width < size.width(),
                  "The profile form should use the available controller window width");

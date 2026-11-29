@@ -51,6 +51,13 @@ pushd $BUILD_FOLDER
 compiler_args=()
 if [ -n "${CC:-}" ]; then compiler_args+=("QMAKE_CC=$CC"); fi
 if [ -n "${CXX:-}" ]; then compiler_args+=("QMAKE_CXX=$CXX"); fi
+if [ -n "${MOONLIGHT_VULKAN_INCLUDE:-}" ]; then
+  compiler_args+=("MOONLIGHT_VULKAN_INCLUDE=$MOONLIGHT_VULKAN_INCLUDE")
+fi
+if [ -n "${SOURCE_SHA:-}" ]; then
+  [ "$(git -C "$SOURCE_ROOT" rev-parse HEAD)" = "$SOURCE_SHA" ] || fail "Source checkout differs from SOURCE_SHA"
+  compiler_args+=("MOONLIGHT_PACKAGE_SOURCE=$SOURCE_SHA")
+fi
 qmake6 $SOURCE_ROOT/moonlight-qt.pro CONFIG+=disable-libdrm PREFIX=$DEPLOY_FOLDER/usr DEFINES+=APP_IMAGE "${compiler_args[@]}" || fail "Qmake failed!"
 popd
 
@@ -64,6 +71,12 @@ echo Deploying to staging directory
 pushd $BUILD_FOLDER
 make install || fail "Make install failed!"
 popd
+if [ -n "${SOURCE_SHA:-}" ]; then
+  contract="$DEPLOY_FOLDER/usr/share/moonlight/linux-release-contract.json"
+  mkdir -p "$(dirname "$contract")" || fail "Unable to stage release contract"
+  python3 scripts/linux_release_contract.py --source "$SOURCE_SHA" --version "$VERSION" > "$contract" ||
+    fail "Unable to create release contract"
+fi
 
 export QML_SOURCES_PATHS=$SOURCE_ROOT/app/gui
 export QMAKE=qmake6

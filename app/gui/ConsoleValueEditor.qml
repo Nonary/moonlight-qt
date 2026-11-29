@@ -16,7 +16,9 @@ NavigableDialog {
     readonly property int shoulderJumpKbps: 10000
     readonly property int triggerJumpKbps: 100000
     function mbps(kbps) { return qsTr("%1 Mbps").arg(kbps / 1000) }
-    width: Math.min(Style.px(560, hostWindow), hostWindow ? hostWindow.width - Style.px(48, hostWindow) : 560)
+    readonly property real overlayWidth: Overlay.overlay ? Overlay.overlay.width : 800
+    width: Math.min(Style.px(rangeEditor ? 720 : 560, hostWindow),
+                    overlayWidth - Style.px(48, hostWindow))
     tabNavigation: false
     focus: true
     enter: Transition { }
@@ -85,7 +87,10 @@ NavigableDialog {
             id: editorColumn
             width: parent.width; spacing: Style.px(24, dialog.hostWindow)
             ConsoleText {
-                width: parent.width; role: "display"; horizontalAlignment: Text.AlignHCenter
+                objectName: "bitrateEditorValue"
+                width: parent.width
+                role: "display"
+                horizontalAlignment: Text.AlignHCenter
                 visible: dialog.rangeEditor
                 text: dialog.mbps(dialog.pendingValue)
             }
@@ -106,7 +111,9 @@ NavigableDialog {
                 Keys.onEnterPressed: dialog.finish()
             }
             Column {
-                width: parent.width; visible: dialog.rangeEditor
+                width: parent.width
+                spacing: Style.px(4, dialog.hostWindow)
+                visible: dialog.rangeEditor
                 ConsoleSlider {
                     id: rangeSlider
                     objectName: "bitrateRangeSlider"
@@ -121,12 +128,13 @@ NavigableDialog {
                 }
                 RowLayout {
                     width: parent.width
-                    ConsoleText { role: "caption"; text: dialog.mbps(rangeSlider.from); Layout.fillWidth: true }
-                    ConsoleText { role: "caption"; text: dialog.mbps(rangeSlider.to) }
+                    ConsoleText { role: "secondary"; text: dialog.mbps(rangeSlider.from); Layout.fillWidth: true }
+                    ConsoleText { role: "secondary"; text: dialog.mbps(rangeSlider.to) }
                 }
             }
             Flow {
-                width: parent.width; spacing: Style.px(16, dialog.hostWindow)
+                width: parent.width
+                spacing: Style.px(20, dialog.hostWindow)
                 ConsoleText { role: "secondary"; text: dialog.rangeEditor && dialog.target ? qsTr("◀ ▶  %1").arg(dialog.mbps(dialog.target.stepSize)) : qsTr("◀ ▶  Adjust") }
                 ConsoleText { role: "secondary"; visible: dialog.rangeEditor; text: qsTr("%1  %2").arg(dialog.hintKey("sections")).arg(dialog.mbps(dialog.shoulderJumpKbps)) }
                 ConsoleText { role: "secondary"; visible: dialog.rangeEditor; text: qsTr("%1  %2").arg(dialog.hintKey("triggers")).arg(dialog.mbps(dialog.triggerJumpKbps)) }

@@ -418,7 +418,11 @@ queue/pacing      = client processing - rendering - explicitDecodeSyncWait
 Check validity and ordering before subtracting. Post-decode includes queueing,
 GPU dependencies, rendering/preparation, scheduler delays, deliberate pacing,
 and native submission behavior. It is not simply the configured playout delay.
-The performance overlay shows frame queue and rendering time side by side.
+The performance overlay labels the first client packet to decode-unit enqueue
+interval as frame reassembly. It also shows the observed compressed video
+payload rate over recent completed measurement buckets, excluding transport
+headers, FEC packets, and audio. Frame queue and rendering time appear side by
+side.
 Queue/pacing excludes explicit GPU decode wait, which is included in the total.
 The Glass to Glass fallback adds host-reported processing, half the latest control RTT,
 mean frame reassembly, mean decode (including any deliberate pre-decode hold),

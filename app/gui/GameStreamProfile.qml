@@ -2,6 +2,7 @@ import QtQuick 2.9
 import QtQuick.Controls 2.5
 import QtQuick.Layouts 1.3
 import QtQuick.Window 2.2
+import SdlGamepadKeyNavigation 1.0
 import StreamingPreferences 1.0
 import SystemProperties 1.0
 import "ConsoleStyle.js" as Style
@@ -24,6 +25,7 @@ NavigableDialog {
     property int fpsLimit: 0
     property var bitrateOverride
     property var hdrOverride
+    property bool desktopPreferences: false
     readonly property int effectiveBitrate: bitrateOverride === undefined ? StreamingPreferences.bitrateKbps : bitrateOverride
     readonly property int fieldHeight: Style.px(48, hostWindow)
     readonly property int fieldPadding: Style.px(6, hostWindow)
@@ -36,6 +38,7 @@ NavigableDialog {
         hostUuid = host
         appId = app
         appName = name
+        desktopPreferences = Style.useDesktopSettings(SystemProperties, SdlGamepadKeyNavigation)
 
         var global = StreamingPreferences
         var sizes = [null, Qt.size(1280, 720), Qt.size(1920, 1080), Qt.size(1920, 1200),
@@ -218,18 +221,20 @@ NavigableDialog {
             ConsoleSettingRow {
                 id: bitrateRow
                 objectName: "gameProfileBitrateRow"
+                desktop: profile.desktopPreferences
                 Layout.columnSpan: 2; Layout.fillWidth: true
                 KeyNavigation.backtab: profile.customFps ? customRate : frameRate
                 KeyNavigation.tab: resetBitrate.visible ? resetBitrate : hdr
-                labelItem: ConsoleText { text: qsTr("Video bitrate") }
+                labelItem: ConsoleText {
+                    text: profile.bitrateOverride === undefined ? qsTr("Video bitrate (global)") : qsTr("Video bitrate")
+                }
                 editor: VideoBitrateSlider {
                     id: bitrate
                     objectName: "gameProfileBitrate"
                     value: profile.effectiveBitrate
-                    valueText: profile.bitrateOverride === undefined ?
-                        qsTr("Global · %1 Mbps").arg(profile.effectiveBitrate / 1000) :
-                        qsTr("%1 Mbps").arg(profile.effectiveBitrate / 1000)
+                    valueText: qsTr("%1 Mbps").arg(profile.effectiveBitrate / 1000)
                     function openSettingsEditor(row) { bitrateEditor.openFor(row, bitrate, true) }
+                    onMoved: profile.bitrateOverride = value
                     onSettingsCommitted: function(newValue) { profile.bitrateOverride = newValue }
                 }
                 Keys.onSpacePressed: activateSetting()

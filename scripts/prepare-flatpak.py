@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import subprocess
 
+from linux_release_contract import CONTRACT, release_contract
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -48,12 +50,13 @@ def main():
                     staged.write_bytes(original.read_bytes())
                 patch["path"] = staged.name
 
+    contract = release_contract(args.source, args.version, checkout=checkout if args.local_source else path.parents[2])
+    (path.parent / CONTRACT).write_text(json.dumps(contract, sort_keys=True, indent=2) + "\n")
     source["commit"] = args.source
+    module["config-opts"].append(f"MOONLIGHT_PACKAGE_SOURCE={args.source}")
     version["commands"] = [f"echo {args.version} > app/version.txt"]
+    module["sources"].append({"type": "file", "path": CONTRACT})
     if args.nightly:
-        options = modules["SDL3"]["build-options"]["config-opts"]
-        if "-DSDL_WAYLAND=ON" not in options:
-            options.append("-DSDL_WAYLAND=ON")
         module['post-install'] = [
             'python3 -m unittest discover -s scripts/tests -p test_amdgpu_header_compat.py',
             'g++ -std=c++17 -fsyntax-only -Iapp/streaming scripts/linux-gpu-capability.cpp',
@@ -65,8 +68,11 @@ def main():
             'cd build/nightly-tests-present && qmake ../../tests/vrr/plvkpresentation.pro && make -j2 && ./tst_plvkpresentation',
             'cd build/nightly-tests-gpu && qmake ../../tests/vrr/gpuperformancehold.pro && make -j2 && ./tst_gpuperformancehold',
             'BUILD_JOBS=2 bash scripts/test-linux-integration.sh qmake',
-            'python3 scripts/verify-linux-features.py --root /app --qt-plugins "$(qmake -query QT_INSTALL_PLUGINS)"'
         ]
+    module.setdefault("post-install", []).extend([
+        'python3 scripts/verify-linux-features.py --root /app --qt-plugins "$(qmake -query QT_INSTALL_PLUGINS)"',
+        f'install -Dm644 {CONTRACT} /app/share/moonlight/{CONTRACT}',
+    ])
     path.write_text(json.dumps(manifest, indent=4) + "\n")
 
 

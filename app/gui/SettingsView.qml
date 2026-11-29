@@ -35,9 +35,7 @@ FocusScope {
     property var categoryNames: [qsTr("Video"), qsTr("Audio"), qsTr("Input & Controllers"), qsTr("Host"), qsTr("Interface"), qsTr("Diagnostics"), qsTr("Advanced"), qsTr("About")]
     property Item hoverRow
     function choosePresentation() {
-        desktopPreferences = !SystemProperties.isGamescopeSession && SystemProperties.hasDesktopEnvironment &&
-                (SdlGamepadKeyNavigation.connectedGamepads === 0 ||
-                 (SdlGamepadKeyNavigation.inputMethod !== "controller" && SdlGamepadKeyNavigation.inputMethod !== "touch"))
+        desktopPreferences = Style.useDesktopSettings(SystemProperties, SdlGamepadKeyNavigation)
     }
     function buildSearchCatalog() {
         // Sample the live controls in one pass before painting. Category is
@@ -2874,25 +2872,6 @@ FocusScope {
                         StreamingPreferences.rendererSelection = rendererListModel.get(currentIndex).val
                     }
                 }
-                }
-
-                ConsoleCheckBox {
-                    id: unlockBitrate
-                    width: parent.width
-                    text: qsTr("Unlock bitrate limit (Experimental)")
-                    font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
-
-                    checked: StreamingPreferences.unlockBitrate
-                    onCheckedChanged: {
-                        StreamingPreferences.unlockBitrate = checked
-                        StreamingPreferences.bitrateKbps = Math.min(StreamingPreferences.bitrateKbps, slider.to)
-
-                    }
-
-                    ToolTip.delay: 1000
-                    ToolTip.timeout: 5000
-                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                    ToolTip.text: qsTr("This unlocks extremely high video bitrates for use with Sunshine hosts. It should only be used when streaming over an Ethernet LAN connection.")
                 }
 
                 ConsoleCheckBox {

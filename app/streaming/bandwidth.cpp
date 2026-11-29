@@ -26,16 +26,18 @@ double BandwidthTracker::GetAverageMbps() {
     std::lock_guard<std::mutex> lock(mtx);
     auto now = steady_clock::now();
     auto ms = duration_cast<milliseconds>(now.time_since_epoch());
-    int currentIndex = (ms.count() / bucketIntervalMs) % bucketCount;
+    auto currentBucket = ms.count() / bucketIntervalMs;
+    auto currentStart = steady_clock::time_point(milliseconds(currentBucket * bucketIntervalMs));
+    int currentIndex = currentBucket % bucketCount;
     int maxBuckets = bucketCount / 4;
     size_t totalBytes = 0;
-    steady_clock::time_point oldestBucket = now;
+    steady_clock::time_point oldestBucket = currentStart;
 
     // Sum bytes from 25% most recent buckets as long as they are completed
-    for (int i = 0; i < maxBuckets; i++) {
+    for (int i = 1; i <= maxBuckets; i++) {
         int idx = (currentIndex - i + bucketCount) % bucketCount;
         const Bucket &bucket = buckets[idx];
-        if (isValid(bucket, now) && (now - bucket.start >= milliseconds(bucketIntervalMs))) {
+        if (bucket.start == currentStart - milliseconds(i * bucketIntervalMs)) {
             totalBytes += bucket.bytes;
             if (bucket.start < oldestBucket) {
                 oldestBucket = bucket.start;
@@ -43,7 +45,7 @@ double BandwidthTracker::GetAverageMbps() {
         }
     }
 
-    double elapsed = duration<double>(now - oldestBucket).count();
+    double elapsed = duration<double>(currentStart - oldestBucket).count();
     if (elapsed <= 0.0) {
         return 0.0;
     }

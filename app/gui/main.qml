@@ -540,6 +540,8 @@ ApplicationWindow {
     ErrorMessageDialog {
         id: streamSegueErrorDialog
         objectName: "streamError"
+        title: qsTr("Stream error")
+        preferredMessageWidth: 640
 
         property bool quitAfter: false
 

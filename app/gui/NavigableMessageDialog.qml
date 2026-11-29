@@ -8,6 +8,12 @@ NavigableDialog {
     id: dialog
     tabNavigation: false
 
+    property int preferredMessageWidth: 496
+    readonly property real overlayWidth: Overlay.overlay ? Overlay.overlay.width : 800
+    readonly property real overlayHeight: Overlay.overlay ? Overlay.overlay.height : 720
+    width: Math.min(Style.px(preferredMessageWidth, hostWindow) + leftPadding + rightPadding,
+                    overlayWidth - Style.px(32, hostWindow))
+
     property alias text: dialogLabel.dialogText
     property alias showSpinner: dialogSpinner.visible
     property alias imageSrc: dialogImage.source
@@ -71,18 +77,23 @@ NavigableDialog {
             id: messageScroll
             objectName: "messageScroll"
             Layout.fillWidth: true
-            Layout.preferredWidth: Math.max(240, Math.min(Style.px(496, dialog.hostWindow), (Overlay.overlay ? Overlay.overlay.width : 800) - 2 * dialog.padding))
+            Layout.minimumWidth: 0
             Layout.preferredHeight: Math.min(dialogLabel.implicitHeight, Math.max(0,
-                (Overlay.overlay ? Overlay.overlay.height : 720) - Style.px(48, dialog.hostWindow) -
+                dialog.overlayHeight - Style.px(48, dialog.hostWindow) -
                 dialog.implicitHeaderHeight - dialog.implicitFooterHeight - dialog.topPadding - dialog.bottomPadding))
             clip: true
+            // A fixed gutter keeps line wrapping stable when the scroll bar appears.
+            rightPadding: Style.px(16, dialog.hostWindow)
             contentWidth: availableWidth
+            contentHeight: dialogLabel.implicitHeight
             ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
             ConsoleText {
                 property string dialogText
                 id: dialogLabel
+                objectName: "dialogMessage"
                 width: messageScroll.availableWidth
+                lineHeight: 1.2
                 text: dialogText + ((helpText && (standardButtons & Dialog.Help)) ? (helpTextSeparator + helpText) : "")
                 wrapMode: Text.Wrap
                 activeFocusOnTab: implicitHeight > messageScroll.height

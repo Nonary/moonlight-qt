@@ -15,6 +15,12 @@ var warning = "#E5A63B"
 var error = "#F0616D"
 var typeSizes = { display: 40, title: 28, heading: 22, body: 20, secondary: 18, caption: 16 }
 
+function useDesktopSettings(system, navigation) {
+    return !system.isGamescopeSession && system.hasDesktopEnvironment &&
+            (navigation.connectedGamepads === 0 ||
+             (navigation.inputMethod !== "controller" && navigation.inputMethod !== "touch"))
+}
+
 function scale(width, height) { return Math.max(0.75, Math.min(3, Math.min(width / 1280, height / 720))) }
 function windowScale(window) { return window && window.compactDesktop ? 0.75 : window ? scale(window.width, window.height) : 1 }
 function px(value, window) { return Math.round(value * windowScale(window)) }

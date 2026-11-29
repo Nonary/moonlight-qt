@@ -93,6 +93,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          submodules: recursive
           fetch-depth: 0
       - uses: actions/download-artifact@v6
         with:
@@ -110,6 +112,13 @@ jobs:
         with:
           name: Moonlight-Flatpak-${{ needs.prepare.outputs.ci_version }}
           path: release-assets
+      - name: Verify exported Linux pair
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak ostree
+          python3 scripts/verify-linux-release-pair.py "$SOURCE_SHA" "$CI_VERSION" \
+            "release-assets/Moonlight-$CI_VERSION-x86_64.AppImage" \
+            "release-assets/Moonlight-$CI_VERSION-x86_64.flatpak" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Recheck remote history and verify exact assets
         run: |
           set -euo pipefail
