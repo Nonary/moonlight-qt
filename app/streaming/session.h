@@ -3,6 +3,8 @@
 #include <QSemaphore>
 #include <QQuickWindow>
 
+class QLocalSocket;
+
 #include <Limelight.h>
 #include <opus_multistream.h>
 #include "settings/streamingpreferences.h"
@@ -111,6 +113,7 @@ public:
     virtual ~Session();
 
     Q_INVOKABLE bool recoverDockVrr(QQuickWindow* window);
+    Q_INVOKABLE void cancelDockVrrRecovery();
     Q_INVOKABLE bool checkSteamPerformanceOverlay(QQuickWindow* window);
     Q_INVOKABLE bool initialize(QQuickWindow* qtWindow);
     Q_INVOKABLE void start();
@@ -148,7 +151,7 @@ public:
     void setShouldExit(bool quitHostApp = false);
 
 signals:
-    void dockVrrChecked(bool recovered, bool waitingForNetwork);
+    void dockVrrChecked();
     void stageStarting(QString stage);
 
     void stageFailed(QString stage, int errorCode, QString failingPorts);
@@ -293,7 +296,7 @@ private:
     StreamingPreferences* m_Preferences;
     const StreamingPreferences::StreamVideoSettings m_RequestedVideo;
     ClientPacingWarning m_ClientPacingWarning;
-    bool m_DockVrrUnavailable = false;
+    QLocalSocket* m_DockVrrSocket = nullptr;
     PresentationSettings m_PresentationSettings;
     std::unique_ptr<DiagnosticCapture> m_DiagnosticCapture;
 #ifdef HAVE_KWIN_SCANOUT_GUARD

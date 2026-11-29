@@ -19,12 +19,28 @@ Item {
     property bool isResume : false
     property bool quitAfter : false
     property bool quitting: false
-    Keys.onPressed: function(event) { event.accepted = quitting }
+    Keys.onPressed: function(event) {
+        if (dockVrrPending && (event.key === Qt.Key_Escape || event.key === Qt.Key_Back)) {
+            cancelDockPreflight()
+            event.accepted = true
+        } else {
+            event.accepted = quitting
+        }
+    }
     property bool launchUiVisible: true
     property bool spinnerReady: false
+    property bool dockVrrPending: false
     property string disconnectHint: ""
     property string launchWarningText: ""
     readonly property string warningText: quitting ? "" : launchWarningText
+
+    function cancelDockPreflight() {
+        if (!dockVrrPending) return
+        session.cancelDockVrrRecovery()
+        dockVrrPending = false
+        sessionFinished(0)
+        sessionReadyForDeletion()
+    }
 
     function finishLaunchPreflight(overlayOff) {
         if (!launchUiVisible || quitting || stackView.currentItem !== segue) return
@@ -137,6 +153,10 @@ Item {
     }
 
     StackView.onDeactivating: {
+        if (dockVrrPending && session) {
+            session.cancelDockVrrRecovery()
+            dockVrrPending = false
+        }
         startSessionTimer.stop()
         launchWarningText = ""
 
@@ -167,48 +187,17 @@ Item {
 
         // Kick off the stream
         spinnerTimer.start()
-        session.dockVrrChecked.connect(function(recovered, waitingForNetwork) {
-            if (recovered) {
-                streamLoader.active = true
-            } else {
-                dockRecoveryDialog.waitingForNetwork = waitingForNetwork
-                dockRecoveryDialog.open()
-            }
+        session.dockVrrChecked.connect(function() {
+            if (!dockVrrPending || stackView.currentItem !== segue) return
+            dockVrrPending = false
+            stageText = ""
+            streamLoader.active = true
         })
-        if (session.recoverDockVrr(window)) {
-            stageText = qsTr("Restoring dock VRR…")
+        dockVrrPending = session.recoverDockVrr(window)
+        if (dockVrrPending) {
+            stageText = qsTr("Checking dock VRR…")
         } else {
             streamLoader.active = true
-        }
-    }
-
-    Dialog {
-        id: dockRecoveryDialog
-        anchors.centerIn: parent
-        property bool waitingForNetwork: false
-        title: waitingForNetwork ? qsTr("Dock Ethernet is unavailable") : qsTr("Dock VRR is unavailable")
-        modal: true
-        width: Math.min(segue.width * 0.88, Style.px(640, window))
-        padding: Style.px(20, window)
-        standardButtons: Dialog.Yes | Dialog.No
-
-        background: Rectangle {
-            radius: Style.px(14, window)
-            color: Style.raised
-            border.color: Style.warning
-        }
-
-        contentItem: Label {
-            text: dockRecoveryDialog.waitingForNetwork ? qsTr("VRR is restored. Try streaming on the available network?") : qsTr("Start this stream at fixed refresh?")
-            font.pixelSize: Style.typeSize("body", window)
-            color: Style.text
-            textFormat: Text.PlainText
-            wrapMode: Text.Wrap
-        }
-        onAccepted: streamLoader.active = true
-        onRejected: {
-            sessionFinished(0)
-            sessionReadyForDeletion()
         }
     }
 
@@ -287,5 +276,16 @@ Item {
                                                            qsTr("Starting %1...").arg(segue.appName))
         disconnectHint: segue.quitting ? "" : segue.disconnectHint
         showSpinner: segue.spinnerReady
+    }
+
+    Button {
+        id: dockCancelButton
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: Style.px(36, window)
+        visible: segue.dockVrrPending && segue.spinnerReady
+        onVisibleChanged: if (visible) forceActiveFocus()
+        text: qsTr("Cancel")
+        onClicked: segue.cancelDockPreflight()
     }
 }

@@ -2,7 +2,7 @@
 Description=BenQ GR10 VRR preflight for Moonlight
 
 [Socket]
-ListenStream=/run/benq-gr10-vrr/preflight.sock
+ListenStream=/run/benq-gr10-vrr/preflight-v2.sock
 SocketUser=deck
 SocketMode=0600
 DirectoryMode=0755

@@ -68,10 +68,26 @@ VRR tests and includes the replay and trace decoder in the portable ZIP.
 
 ## BenQ GR10 dock recovery on Steam Deck
 
-Install the recovery helper once from a Desktop Mode terminal. For the nightly Flatpak:
+Install or update the recovery helper from a Desktop Mode terminal. The updated
+Moonlight and helper use a new socket protocol. If you previously installed the
+helper, rerun the installer from the updated package. For the nightly Flatpak:
 
 ```sh
 sudo bash "$(flatpak info --show-location com.moonlight_stream.Moonlight//master)/files/share/moonlight/gr10-vrr/install.sh"
 ```
 
-With the dock connected, open **Settings → Video**, enable VRR and select **Restart BenQ dock to restore VRR**. The current workaround recognizes the captured GR10/LG failure. It waits for the dock to reconnect before launching the stream. Clearing the checkbox disables automatic recovery.
+With the dock connected directly to the Deck, open **Settings → Video**, enable
+VRR and V-sync, and select **Restart BenQ dock to restore VRR**. Moonlight checks
+the selected external display before launching. The helper verifies that the
+output belongs to a directly attached GR10 and that the display supports VRR but
+the kernel currently reports it unavailable. It accepts any valid restored range.
+If the display's current EDID has lost its VRR advertisement, the helper can use
+a working range recorded on an earlier opted-in launch with the same display.
+
+The helper tries one reset per loss of capability. It verifies the display and
+any previously active USB Ethernet route after the dock reconnects. Cancel stops
+the launch and any pending recovery wait. If a reset command already reached the
+dock, the dock finishes restarting. If recovery is skipped or fails, Moonlight
+uses its standard presentation checks and attempts the stream. To see the reason
+and result, check the Moonlight log for `BenQ GR10 preflight` and the helper's
+journal for `GR10 DP-1`.

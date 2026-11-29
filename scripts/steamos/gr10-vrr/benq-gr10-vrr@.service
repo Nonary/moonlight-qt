@@ -6,4 +6,4 @@ ExecStart=/usr/bin/python3 -I /etc/benq-gr10-vrr/gr10-preflight.py preflight
 StandardInput=socket
 StandardOutput=socket
 StandardError=journal
-RuntimeMaxSec=70
+RuntimeMaxSec=37

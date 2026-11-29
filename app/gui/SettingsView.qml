@@ -1553,9 +1553,9 @@ FocusScope {
                         font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
                         checked: StreamingPreferences.benqGr10VrrRestart
                         onToggled: StreamingPreferences.benqGr10VrrRestart = checked
-                        description: qsTr("The BenQ GR10 can lose VRR after a display mode switch. If this happens, Moonlight restarts the dock before streaming. USB and Ethernet briefly disconnect.") +
+                        description: qsTr("When Moonlight detects a lost VRR range on the display connected through a supported BenQ GR10, it can restart the dock before streaming. USB and Ethernet briefly disconnect.") +
                                      (gr10Detector.dockState === SystemProperties.Gr10NeedsHelper ?
-                                          "\n\n" + qsTr("Install the SteamOS GR10 recovery helper to use this setting.") : "")
+                                          "\n\n" + qsTr("Install or update the SteamOS GR10 recovery helper to use this setting.") : "")
                     }
 
                     ConsoleCheckBox {

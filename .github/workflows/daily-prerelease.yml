@@ -16,7 +16,8 @@ permissions:
   contents: read
 concurrency:
   group: daily-prerelease
-  cancel-in-progress: false
+  cancel-in-progress: >-
+    ${{ github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci(release): Start early nightly') }}
 jobs:
   prepare:
     if: >-

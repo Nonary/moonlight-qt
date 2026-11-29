@@ -232,7 +232,17 @@ banner above the launch artwork in Gaming Mode. The launch UI waits up to
 as other stream launch warnings. The Gaming Mode Video settings can disable
 the warning and skip the probe on later launches.
 
-On SteamOS, a locally installed BenQ GR10 helper can restore a lost VRR range before Moonlight probes the presentation settings or contacts the host to launch. The Video settings show a restart checkbox when the GR10 USB controller is present. The preference defaults to off. Before requesting recovery, the client checks the saved opt-in, the connected dock and installed helper, the selected output, the VRR and V-sync preferences, and the known broken LG EDID. The helper verifies the dock, waits for the original display range and wired route, and reports its result over a local socket. A failed display recovery offers fixed-refresh playback for that session. The optional system trace records DRM ownership, connector state, VRR range and live DP AUX responses across compositor transitions.
+On SteamOS, the optional BenQ GR10 helper runs before Moonlight probes the
+presentation settings or asks the host to launch. The app checks the opt-in,
+VRR and V-sync preferences, selected output, and versioned helper socket. The
+privileged helper independently verifies the Deck, GR10 USB topology and the sole
+connected external DRM output. It uses connector VRR capability and range, plus
+current EDID VRR advertisement or a previously observed working range for that
+display. It does not use the CRTC's live VRR-enabled state. It issues a single
+bounded reset for verified loss and waits for a restored range on the same display
+and any prior USB Ethernet route. Recovery results are diagnostic; the normal
+presentation snapshot still owns VRR and FPS policy. The optional system trace
+records DRM ownership, connector state, range, and DP AUX EDID samples.
 
 `snapshotPresentationSettings()` resolves that request for the session:
 

@@ -2,9 +2,7 @@
 #include "streaming/input/steamcontroller/steamcontrollerhost.h"
 #include <QNetworkInterface>
 #ifdef Q_OS_LINUX
-#include <QCryptographicHash>
 #include <QFile>
-#include <QFileInfo>
 #include <QLocalSocket>
 #include <QScreen>
 #include <QTimer>
@@ -691,7 +689,6 @@ void Session::snapshotPresentationSettings(SDL_Window* window)
     if (requestedVrr && m_Preferences->enableVsync && m_Preferences->ultraLowLatencyVrr &&
             hasStrictRefreshRate) {
         m_PresentationSettings.ultraLowLatencyVrr =
-            !m_DockVrrUnavailable &&
             StreamUtils::supportsUltraLowLatencyVrr(window, strictRefreshRate, m_RequestedVideo.hdr);
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Ultra Low Latency VRR: %s, streaming at %d FPS",
@@ -750,7 +747,7 @@ void Session::snapshotPresentationSettings(SDL_Window* window)
                         m_StreamConfig.fps, strictRefreshRate);
         }
         if (hasStrictRefreshRate && m_PresentationSettings.effectiveVsync &&
-                hasAdaptiveHeadroom && hasAdaptiveDisplay && !m_DockVrrUnavailable) {
+                hasAdaptiveHeadroom && hasAdaptiveDisplay) {
             m_PresentationSettings.enableVrr = true;
             m_PresentationSettings.effectiveWindowMode = StreamingPreferences::WM_FULLSCREEN_DESKTOP;
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
@@ -786,52 +783,65 @@ bool Session::recoverDockVrr(QQuickWindow* window)
 {
 #ifdef Q_OS_LINUX
     if (!m_Preferences->enableVrr || !m_Preferences->enableVsync ||
-            !m_Preferences->benqGr10VrrRestart() || !window || !window->screen() ||
-            SystemProperties::benqGr10State() != SystemProperties::Gr10Ready) {
+            !m_Preferences->benqGr10VrrRestart() || !window || !window->screen() || m_DockVrrSocket) {
         return false;
     }
 
-    const QDir drm(QStringLiteral("/sys/class/drm"));
+    const auto dock = SystemProperties::benqGr10State();
+    if (dock != SystemProperties::Gr10Ready) {
+        qInfo() << "BenQ GR10 preflight skipped:"
+                << (dock == SystemProperties::Gr10Absent ? "supported controller not detected" :
+                                                           "current helper unavailable");
+        return false;
+    }
+
     const QString output = window->screen()->name();
     if (output != QStringLiteral("DP-1") && output != QStringLiteral("DP1")) {
-        // Gamescope and XWayland can give the physical output a virtual name.
-        // Only infer the target when DP-1 is the sole enabled DRM output.
+        // A Gamescope virtual screen cannot identify the physical connector.
+        // Only use it when DP-1 is the sole enabled output.
+        const auto desktop = qgetenv("XDG_CURRENT_DESKTOP").toLower().split(':');
+        const auto name = output.toUpper();
+        const bool namedOtherConnector = name.startsWith("EDP") || name.startsWith("LVDS") ||
+            name.startsWith("DP") || name.startsWith("HDMI") || name.startsWith("DSI");
+        if (!desktop.contains("gamescope") || namedOtherConnector) {
+            qInfo() << "BenQ GR10 preflight skipped: selected output" << output;
+            return false;
+        }
+
+        const QDir drm(QStringLiteral("/sys/class/drm"));
         QStringList enabled;
         for (const QString& name : drm.entryList({"card*-*"}, QDir::Dirs)) {
             QFile state(drm.filePath(name + "/enabled"));
-            if (state.open(QIODevice::ReadOnly) && state.readAll().trimmed() == "enabled") {
+            const auto status = state.open(QIODevice::ReadOnly) ? state.readAll().trimmed() : QByteArray();
+            if (status == "enabled") {
                 enabled.append(name);
+            } else if (status != "disabled") {
+                qInfo() << "BenQ GR10 preflight skipped: DRM output state unavailable" << name;
+                return false;
             }
         }
         if (enabled != QStringList{QStringLiteral("card0-DP-1")}) {
+            qInfo() << "BenQ GR10 preflight skipped: ambiguous Gamescope output" << enabled;
             return false;
         }
     }
-    QFile edid(drm.filePath(QStringLiteral("card0-DP-1/edid")));
-    if (!edid.open(QIODevice::ReadOnly) ||
-            QCryptographicHash::hash(edid.readAll(), QCryptographicHash::Sha256).toHex() !=
-            "11bcc6aec274a455e4a9d82a310fda84fa528106907b46df1af3c7f195242e50") {
-        return false;
-    }
 
-    qInfo() << "BenQ GR10 lost the LG VRR range before launch; requesting recovery";
     auto* socket = new QLocalSocket(this);
-    auto finish = [this, socket](const QByteArray& result) {
-        if (socket->property("finished").toBool()) {
+    m_DockVrrSocket = socket;
+    const auto finish = [this, socket](const QByteArray& result) {
+        if (m_DockVrrSocket != socket) {
             return;
         }
-        socket->setProperty("finished", true);
-        socket->deleteLater();
-        m_DockVrrUnavailable = result != "ok" && result != "network";
+        cancelDockVrrRecovery();
         qInfo() << "BenQ GR10 preflight result:" << result;
-        emit dockVrrChecked(result == "ok", result == "network");
+        emit dockVrrChecked();
     };
     connect(socket, &QLocalSocket::connected, socket, [socket]() {
-        socket->write("preflight DP-1\n");
+        socket->write("preflight-v2\n");
     });
     connect(socket, &QLocalSocket::readyRead, socket, [socket, finish]() {
         if (socket->canReadLine()) {
-            finish(socket->readLine().trimmed());
+            finish(socket->readLine(256).trimmed());
         }
     });
 #if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
@@ -839,15 +849,28 @@ bool Session::recoverDockVrr(QQuickWindow* window)
 #else
     auto dockErrorSignal = qOverload<QLocalSocket::LocalSocketError>(&QLocalSocket::error);
 #endif
-    connect(socket, dockErrorSignal, socket, [finish](auto) { finish("failed"); });
-    QTimer::singleShot(75000, socket, [finish]() { finish("failed"); });
-    QTimer::singleShot(0, socket, [socket]() {
-        socket->connectToServer(QString::fromLatin1(SystemProperties::Gr10RecoverySocket));
+    connect(socket, dockErrorSignal, socket, [finish](auto) { finish("helper connection closed"); });
+    QTimer::singleShot(38000, socket, [finish]() { finish("helper timeout"); });
+    QTimer::singleShot(0, socket, [this, socket]() {
+        if (m_DockVrrSocket == socket) {
+            socket->connectToServer(QString::fromLatin1(SystemProperties::Gr10RecoverySocket));
+        }
     });
     return true;
 #else
     Q_UNUSED(window);
     return false;
+#endif
+}
+
+void Session::cancelDockVrrRecovery()
+{
+#ifdef Q_OS_LINUX
+    if (auto* socket = m_DockVrrSocket) {
+        m_DockVrrSocket = nullptr;
+        socket->abort();
+        socket->deleteLater();
+    }
 #endif
 }
 
