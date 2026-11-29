@@ -12,7 +12,7 @@ args = parser.parse_args()
 root = args.root
 binary = root / 'usr/bin/moonlight' if (root / 'usr/bin/moonlight').exists() else root / 'bin/moonlight'
 payload = binary.read_bytes()
-assert b'Wayland presentation feedback enabled for adaptive buffering' in payload, 'Native feedback missing'
+assert b'Vulkan: Wayland presentation feedback enabled' in payload, 'Native feedback missing'
 assert b'GPU performance hold: unavailable in this build' not in payload, 'AMDGPU capability compiled out'
 assert b'does not support HDR10 (ST.2084 PQ)' in payload, 'Vulkan HDR negotiation code missing'
 plugin_roots = [root] + ([args.qt_plugins] if args.qt_plugins else [])
