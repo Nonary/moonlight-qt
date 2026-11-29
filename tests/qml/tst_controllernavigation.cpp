@@ -241,6 +241,12 @@ private slots:
             << QSize(1280, 800) << int(StreamingPreferences::UI_MAXIMIZED) << false << 2 << 2 << true << false << false;
         QTest::newRow("gamescope-borderless-resume")
             << QSize(1280, 800) << int(StreamingPreferences::UI_WINDOWED) << false << 2 << 2 << true << true << false;
+        QTest::newRow("gamescope-docked")
+            << QSize(3840, 2160) << int(StreamingPreferences::UI_WINDOWED) << false << 2 << 2 << true << false << false;
+        QTest::newRow("gamescope-no-art")
+            << QSize(1280, 720) << int(StreamingPreferences::UI_WINDOWED) << false << 5 << 0 << true << false << false;
+        QTest::newRow("gamescope-switch")
+            << QSize(1920, 1080) << int(StreamingPreferences::UI_WINDOWED) << false << 3 << 1 << true << false << false;
         QTest::newRow("gamescope-fullscreen-resume-late-artwork")
             << QSize(1280, 800) << int(StreamingPreferences::UI_FULLSCREEN) << false << 2 << 2 << true << false << true;
     }
@@ -310,7 +316,7 @@ private slots:
         auto* model = qobject_cast<ConsoleAppModel*>(page->property("appModel").value<QObject*>());
         QVERIFY(model);
         auto* session = new ConsoleSession(model);
-        session->reportSteamOverlayOff = qstrcmp(QTest::currentDataTag(), "deck") == 0 ||
+        session->reportSteamOverlayOff = gamescope || qstrcmp(QTest::currentDataTag(), "deck") == 0 ||
                                          qstrcmp(QTest::currentDataTag(), "docked-resume") == 0;
         model->launchSession = session;
         model->runningAppId = runningAppId;
@@ -343,12 +349,22 @@ private slots:
             auto* manager = lookup->property("manager").value<QObject*>();
             QVERIFY(manager);
             QTest::qWait(150);
+            if (large) {
+                auto* quitting = visualItem(root->contentItem(), "launchStatus");
+                QVERIFY(quitting);
+                QCOMPARE(quitting->property("text").toString(), QStringLiteral("Quitting…"));
+            }
+            snapshot("quit");
             QVERIFY(QMetaObject::invokeMethod(manager, "quitAppCompleted", Q_ARG(QVariant, QVariant())));
         }
         QTRY_VERIFY_WITH_TIMEOUT(session->started, 1500);
+        if (lateArt) {
+            model->artworkOverrides.insert(appId, initialArt);
+            model->refreshArtwork(appId);
+        }
         auto* steamWarning = root->findChild<QObject*>("steamOverlayWarning");
         QVERIFY(steamWarning);
-        QCOMPARE(steamWarning->property("visible").toBool(), session->reportSteamOverlayOff);
+        QCOMPARE(steamWarning->property("visible").toBool(), session->reportSteamOverlayOff && !large);
         QCOMPARE(steamWarning->property("modal").toBool(), false);
         QCOMPARE(steamWarning->property("focus").toBool(), false);
         QCOMPARE(QGuiApplication::focusWindow(), root);
@@ -391,6 +407,10 @@ private slots:
         QCOMPARE(view != nullptr, expectLargeLayout);
 
         if (expectLargeLayout) {
+            auto* warning = visualItem(view, "launchWarningBanner");
+            QVERIFY(warning);
+            QCOMPARE(warning->isVisible(), session->reportSteamOverlayOff);
+            QVERIFY(!warning->hasActiveFocus());
             auto* artwork = visualItem(view, "launchArtwork");
             auto* title = visualItem(view, "launchTitle");
             auto* status = visualItem(view, "launchStatus");
@@ -423,6 +443,8 @@ private slots:
             title->setProperty("text", QString(220, QChar('W')));
             emit session->stageStarting(QString("Negotiating a very long translated stage ").repeated(12));
             settleLayout(engine, root);
+            snapshot("long");
+            if (warning->isVisible()) QVERIFY(warning->mapToScene({0, warning->height()}).y() <= title->mapToScene({}).y());
             QVERIFY(title->mapToScene(QPointF(0, title->height())).y() < status->mapToScene({}).y());
             QVERIFY(status->mapToScene(QPointF(0, status->height())).y() < hint->mapToScene({}).y());
         }
@@ -445,7 +467,7 @@ private slots:
             QTRY_VERIFY(!root->isVisible());
             emit session->steamPerformanceOverlayOff();
             QTRY_VERIFY(!steamWarning->property("visible").toBool());
-            QVERIFY(!visualItem(root->contentItem(), "fullscreenLaunchView"));
+            QVERIFY(!visualItem(compact->parentItem(), "fullscreenLaunchView"));
             QVERIFY(!compact->isVisible());
             if (!gamescope && (runningAppId == appId || !expectLargeLayout)) {
                 emit session->quitStarting();
