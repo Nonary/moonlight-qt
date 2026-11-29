@@ -5,7 +5,7 @@
 #include <array>
 #include <deque>
 
-#if defined(MOONLIGHT_REQUIRE_VULKAN_PRESENT_TIMING) && !defined(VK_EXT_present_timing)
+#if defined(MOONLIGHT_FLATPAK_BUILD) && !defined(VK_EXT_present_timing)
 #error "Flatpak requires Vulkan headers with VK_EXT_present_timing"
 #endif
 

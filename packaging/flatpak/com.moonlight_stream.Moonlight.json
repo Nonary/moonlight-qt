@@ -221,7 +221,7 @@
                 "config-opts": [
                     "CONFIG+=disable-cuda",
                     "INCLUDEPATH+=/app/include",
-                    "DEFINES+=MOONLIGHT_REQUIRE_VULKAN_PRESENT_TIMING"
+                    "DEFINES+=MOONLIGHT_FLATPAK_BUILD"
                 ]
             },
             "sources": [

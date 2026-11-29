@@ -429,6 +429,21 @@ void configureSignalHandlers()
 
 int main(int argc, char *argv[])
 {
+#ifdef MOONLIGHT_FLATPAK_BUILD
+    const QByteArray savedPreload = qgetenv("MOONLIGHT_FLATPAK_SAVED_PRELOAD");
+    if (!savedPreload.isNull()) {
+        // The Gamescope launcher has already loaded the compatible C++ runtime.
+        // Restore the inherited setting before any subprocess can use it.
+        if (savedPreload.isEmpty()) {
+            qunsetenv("LD_PRELOAD");
+        }
+        else {
+            qputenv("LD_PRELOAD", savedPreload.mid(1));
+        }
+        qunsetenv("MOONLIGHT_FLATPAK_SAVED_PRELOAD");
+    }
+#endif
+
     if (argc == 2 && strcmp(argv[1], "--lz4-license") == 0) {
         QFile file(QStringLiteral(":/licenses/LZ4.txt"));
         if (!file.open(QIODevice::ReadOnly)) return 1;
