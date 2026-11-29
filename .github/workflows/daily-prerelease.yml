@@ -21,7 +21,7 @@ concurrency:
 jobs:
   prepare:
     if: >-
-      github.repository == 'Nonary/moonlight-qt' && github.ref == 'refs/heads/master' && vars.DAILY_RELEASE_SOURCE_BRANCH == 'master' && (github.event_name == 'workflow_dispatch' || (vars.DAILY_RELEASE_ENABLED == 'true' && (github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci(release): Start early nightly')))))
+      github.event_name != 'push' && github.repository == 'Nonary/moonlight-qt' && github.ref == 'refs/heads/master' && vars.DAILY_RELEASE_SOURCE_BRANCH == 'master' && (github.event_name == 'workflow_dispatch' || (vars.DAILY_RELEASE_ENABLED == 'true' && (github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci(release): Start early nightly')))))
     runs-on: ubuntu-latest
     outputs:
       should_release: ${{ steps.changes.outputs.should_release }}
