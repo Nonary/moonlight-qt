@@ -1297,13 +1297,16 @@ FocusScope {
                     id: calibrationAction
                     objectName: "pyrowaveCalibrationOpen"
                     text: qsTr("Calibrate PyroWave…")
-                    visible: SystemProperties.hasPyroWave && slider.pyroWave
+                    visible: SystemProperties.hasPyroWave &&
+                             StreamingPreferences.videoCodecConfig === StreamingPreferences.VCC_FORCE_PYROWAVE
                     enabled: !PyroWaveCalibrator.running
                     onClicked: calibrationDialog.open()
                 }
 
                 PyroWaveCalibrationDialog {
                     id: calibrationDialog
+                    // The popup overlay does not expose an attached Window in fullscreen.
+                    hostWindow: settingsShell.Window.window
                     onClosed: Qt.callLater(function() {
                         var row = calibrationAction.enabled ? calibrationAction : calibrationAction.disabledSettingsProxy
                         if (row && row.visible) settingsShell.focusRow(row)

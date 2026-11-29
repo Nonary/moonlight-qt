@@ -127,13 +127,14 @@ NavigableDialog {
         PyroWaveCalibrator.reset()
         decoder = false
         testedUuid = ""
+        selection.reset(StreamingPreferences.uiLastHostUuid)
         testedTarget = -1
         hostLost = false
         stopping = false
         fps = StreamingPreferences.fps
         target.currentIndex = 1
     }
-    onOpened: (host.enabled ? host : back).forceActiveFocus()
+    onOpened: (selection.hasDefault ? run : host.enabled ? host : back).forceActiveFocus()
     onAboutToHide: { details.close(); PyroWaveCalibrator.reset() }
 
     contentItem: ColumnLayout {
@@ -257,27 +258,34 @@ NavigableDialog {
             Keys.onRightPressed: (apply.enabled ? apply : run.enabled ? run : back).forceActiveFocus()
             Keys.onReturnPressed: if (apply.enabled) apply.forceActiveFocus()
             Keys.onSpacePressed: if (apply.enabled) apply.forceActiveFocus()
-            delegate: ConsoleButton {
+            // ListView focuses the current delegate. Keep keyboard and controller
+            // events on the row so the pointer button cannot consume confirm.
+            delegate: Item {
+                id: resultRow
                 width: formats.width
                 height: Style.px(54, dialog.hostWindow)
-                activeFocusOnTab: false
-                focusPolicy: Qt.NoFocus
-                enabled: !dialog.running
-                text: dialog.formatName(modelData)
-                selected: ListView.isCurrentItem
-                Accessible.description: resultText.text
-                onClicked: { formats.currentIndex = index; formats.forceActiveFocus() }
-                contentItem: RowLayout {
-                    ConsoleText { Layout.fillWidth: true; text: dialog.formatName(modelData); elide: Text.ElideRight }
-                    ConsoleText {
-                        id: resultText
-                        Layout.maximumWidth: formats.width * 0.55
-                        role: "secondary"
-                        elide: Text.ElideRight
-                        text: modelData.valid ? qsTr("%1 Mbps · %2").arg(modelData.bitrateKbps / 1000).arg(dialog.rating(modelData)) : dialog.rating(modelData)
+
+                ConsoleButton {
+                    anchors.fill: parent
+                    activeFocusOnTab: false
+                    focusPolicy: Qt.NoFocus
+                    enabled: !dialog.running
+                    text: dialog.formatName(modelData)
+                    selected: resultRow.ListView.isCurrentItem
+                    Accessible.description: resultText.text
+                    onClicked: { formats.currentIndex = index; formats.forceActiveFocus() }
+                    contentItem: RowLayout {
+                        ConsoleText { Layout.fillWidth: true; text: dialog.formatName(modelData); elide: Text.ElideRight }
+                        ConsoleText {
+                            id: resultText
+                            Layout.maximumWidth: formats.width * 0.55
+                            role: "secondary"
+                            elide: Text.ElideRight
+                            text: modelData.valid ? qsTr("%1 Mbps · %2").arg(modelData.bitrateKbps / 1000).arg(dialog.rating(modelData)) : dialog.rating(modelData)
+                        }
                     }
+                    ConsoleFocus { focused: formats.activeFocus && resultRow.ListView.isCurrentItem }
                 }
-                ConsoleFocus { focused: formats.activeFocus && parent.ListView.isCurrentItem }
             }
         }
         ConsoleText {
@@ -299,6 +307,7 @@ NavigableDialog {
         focus: true
         title: qsTr("Measurement details")
         parent: dialog.parent
+        hostWindow: dialog.hostWindow
         width: dialog.width
         height: Math.min(dialog.height, Style.px(510, dialog.hostWindow))
         standardButtons: Dialog.Close

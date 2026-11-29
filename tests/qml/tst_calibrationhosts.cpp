@@ -81,6 +81,35 @@ private slots:
         QCOMPARE(selection->property("currentIndex").toInt(), 0);
     }
 
+    void prefersLastPcUntilSelectionOrTest()
+    {
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl::fromLocalFile(CALIBRATION_HOST_SELECTION_PATH));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        std::unique_ptr<QObject> selection(component.create());
+        QVERIFY(selection);
+        QVERIFY(QMetaObject::invokeMethod(selection.get(), "reset", Q_ARG(QVariant, QStringLiteral("b"))));
+
+        QVERIFY(selection->setProperty("hosts", entries({{"a", "Alpha"}})));
+        QCOMPARE(selection->property("selectedUuid").toString(), QString("a"));
+        QVERIFY(selection->property("hasDefault").toBool());
+        QVERIFY(selection->setProperty("hosts", entries({{"a", "Alpha"}, {"c", "Gamma"}})));
+        QVERIFY(!selection->property("hasDefault").toBool());
+        QVERIFY(selection->setProperty("hosts", entries({{"a", "Alpha"}, {"b", "Beta"}})));
+        QCOMPARE(selection->property("selectedUuid").toString(), QString("b"));
+        QVERIFY(selection->property("hasDefault").toBool());
+
+        QVERIFY(QMetaObject::invokeMethod(selection.get(), "select", Q_ARG(QVariant, 0)));
+        QVERIFY(selection->setProperty("hosts", entries({{"b", "Beta"}, {"a", "Alpha"}})));
+        QCOMPARE(selection->property("selectedUuid").toString(), QString("a"));
+
+        QVERIFY(selection->setProperty("hosts", entries({{"a", "Alpha"}})));
+        QVERIFY(QMetaObject::invokeMethod(selection.get(), "reset", Q_ARG(QVariant, QStringLiteral("b"))));
+        QVERIFY(selection->setProperty("testedUuid", "a"));
+        QVERIFY(selection->setProperty("hosts", entries({{"a", "Alpha"}, {"b", "Beta"}})));
+        QCOMPARE(selection->property("selectedUuid").toString(), QString("a"));
+    }
+
     void testedHostLoss()
     {
         QQmlEngine engine;

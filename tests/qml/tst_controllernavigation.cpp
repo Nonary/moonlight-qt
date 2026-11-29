@@ -1553,24 +1553,43 @@ ApplicationWindow {
     }
     void pyrowaveCalibrationFromSettings_data() {
         QTest::addColumn<bool>("controller");
-        QTest::newRow("controller") << true;
-        QTest::newRow("desktop") << false;
+        QTest::addColumn<bool>("pyroWave");
+        QTest::newRow("controller-pyrowave") << true << true;
+        QTest::newRow("controller-hevc") << true << false;
+        QTest::newRow("desktop-pyrowave") << false << true;
+        QTest::newRow("desktop-hevc") << false << false;
     }
     void pyrowaveCalibrationFromSettings() {
         QFETCH(bool, controller);
-        QScopedValueRollback<StreamingPreferences::VideoCodecConfig> codec(prefs->videoCodecConfig, StreamingPreferences::VCC_FORCE_PYROWAVE);
-        QScopedValueRollback<int> width(prefs->width), height(prefs->height), bitrate(prefs->bitrateKbps, 435000);
+        QFETCH(bool, pyroWave);
+        QScopedValueRollback<StreamingPreferences::VideoCodecConfig> codec(
+            prefs->videoCodecConfig, pyroWave ? StreamingPreferences::VCC_FORCE_PYROWAVE :
+                                              StreamingPreferences::VCC_FORCE_HEVC);
+        QScopedValueRollback<int> width(prefs->width), height(prefs->height), bitrate(prefs->bitrateKbps, 125000);
         QScopedValueRollback<int> pace(prefs->pyroWavePaceMbps);
+        QScopedValueRollback<QString> lastPc(prefs->uiLastHostUuid, {});
         QScopedValueRollback<bool> automatic(prefs->autoAdjustBitrate, false), hdr(prefs->enableHdr), chroma(prefs->enableYUV444);
         QQmlApplicationEngine engine;
         engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
         engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
         engine.rootContext()->setContextProperty("runConfigChecks", false);
+        if (controller) {
+            QQmlComponent environment(&engine);
+            environment.setData(R"(
+                import QtQml
+                import SystemProperties 1.0
+                QtObject { Component.onCompleted: SystemProperties.isGamescopeSession = true }
+            )", QUrl());
+            std::unique_ptr<QObject> environmentSetup(environment.create());
+            QVERIFY2(environmentSetup, qPrintable(environment.errorString()));
+        }
         engine.load(QUrl("qrc:/gui/main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
         QVERIFY(root);
-        root->resize(960, 600);
+        const int widthOverride = qEnvironmentVariableIntValue("CONSOLE_CALIBRATION_WIDTH");
+        const int heightOverride = qEnvironmentVariableIntValue("CONSOLE_CALIBRATION_HEIGHT");
+        root->resize(widthOverride > 0 ? widthOverride : 960, heightOverride > 0 ? heightOverride : 600);
         root->requestActivate();
         QTRY_COMPARE(QGuiApplication::focusWindow(), root);
         navigation->notifyWindowFocus(true);
@@ -1600,6 +1619,11 @@ ApplicationWindow {
         auto* action = root->findChild<QQuickItem*>("pyrowaveCalibrationOpen");
         auto* page = root->findChild<QQuickItem*>("settingsCategories")->parentItem();
         QCOMPARE(page->property("desktopPreferences").toBool(), !controller);
+        if (!pyroWave) {
+            QVERIFY(!action->isVisible());
+            return;
+        }
+        QVERIFY(action->isVisible());
         if (controller) {
             press(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
             for (int i = 0; i < 24 && !action->hasActiveFocus(); ++i)
@@ -1624,15 +1648,29 @@ ApplicationWindow {
             }
         };
         capture("settings");
-        if (controller) press(SDL_CONTROLLER_BUTTON_A);
-        else click(action);
+        prefs->setProperty("uiLastHostUuid", QStringLiteral("host-two"));
+        if (controller) {
+            press(SDL_CONTROLLER_BUTTON_A);
+        } else {
+            // Search focuses the row before its deferred scroll into view.
+            QTRY_VERIFY(QRect(QPoint(), root->size()).contains(
+                action->mapToScene(action->boundingRect().center()).toPoint()));
+            click(action);
+        }
         auto* dialog = root->findChild<QObject*>("pyrowaveCalibrationDialog");
         QTRY_VERIFY(dialog && dialog->property("opened").toBool());
+        QCOMPARE(dialog->property("hostWindow").value<QObject*>(), root);
+        if (controller) {
+            const auto scale = qBound(0.75, qMin(root->width() / 1280.0, root->height() / 720.0), 3.0);
+            QCOMPARE(dialog->property("width").toInt(), qRound(780 * scale));
+            QCOMPARE(dialog->property("height").toInt(), qRound(440 * scale));
+        }
         capture("connection");
         auto* run = visualItem(root->contentItem(), "pyrowaveCalibrationRun");
         auto* host = visualItem(root->contentItem(), "pyrowaveCalibrationHost");
         QVERIFY(run && host);
-        QCOMPARE(host->property("currentText").toString(), "Gaming PC");
+        QCOMPARE(host->property("currentText").toString(), "Studio PC");
+        QTRY_VERIFY(run->hasActiveFocus());
         auto* target = visualItem(root->contentItem(), "pyrowaveCalibrationTarget");
         auto* next = visualItem(root->contentItem(), "pyrowaveCalibrationNext");
         auto* apply = visualItem(root->contentItem(), "pyrowaveCalibrationApply");
@@ -1653,9 +1691,9 @@ ApplicationWindow {
         QTRY_VERIFY(host->hasActiveFocus());
         // Change the host through the popup, preserving the UUID from the displayed row.
         QTest::keyClick(root, Qt::Key_Return);
-        QTest::keyClick(root, Qt::Key_Down);
+        QTest::keyClick(root, Qt::Key_Up);
         QTest::keyClick(root, Qt::Key_Return);
-        QTRY_COMPARE(host->property("currentText").toString(), "Studio PC");
+        QTRY_COMPARE(host->property("currentText").toString(), "Gaming PC");
         QTest::keyClick(root, Qt::Key_Tab);
         QTRY_VERIFY(target->hasActiveFocus());
         QTest::keyClick(root, Qt::Key_Tab);
@@ -1663,7 +1701,7 @@ ApplicationWindow {
         if (controller) press(SDL_CONTROLLER_BUTTON_A);
         else click(run);
         QTRY_VERIFY(service->property("running").toBool());
-        QCOMPARE(service->property("requestedHost").toString(), "host-two");
+        QCOMPARE(service->property("requestedHost").toString(), "host-one");
         QCOMPARE(service->property("requestedFps").toInt(), prefs->fps);
         QCOMPARE(service->property("requestedTarget").toInt(), 1); // Recommended
         QVERIFY(service->property("displayWidth").toInt() > 0 && service->property("displayHeight").toInt() > 0);
@@ -1682,7 +1720,7 @@ ApplicationWindow {
         QTRY_VERIFY(service->property("running").toBool());
         press(SDL_CONTROLLER_BUTTON_A); // stop
         QTRY_VERIFY(!service->property("running").toBool() && !next->isEnabled());
-        QCOMPARE(prefs->bitrateKbps, 435000);
+        QCOMPARE(prefs->bitrateKbps, 125000);
         QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, run->mapToScene(run->boundingRect().center()).toPoint());
         QTRY_VERIFY(service->property("running").toBool());
         QVERIFY(QMetaObject::invokeMethod(service, "finishBandwidth", Q_ARG(QVariant, true)));
@@ -1696,7 +1734,7 @@ ApplicationWindow {
         QTRY_VERIFY(!service->property("running").toBool());
         results->setProperty("currentIndex", 1);
         QVERIFY(!apply->isEnabled());
-        QCOMPARE(prefs->bitrateKbps, 435000);
+        QCOMPARE(prefs->bitrateKbps, 125000);
         auto* back = visualItem(root->contentItem(), "pyrowaveCalibrationBack");
         QVERIFY(back);
         click(back);
@@ -1709,6 +1747,13 @@ ApplicationWindow {
         QVERIFY(QMetaObject::invokeMethod(service, "finishDecoder"));
         QTRY_VERIFY(results->hasActiveFocus());
         QCOMPARE(results->property("currentIndex").toInt(), 1);
+        auto* selectedResult = results->property("currentItem").value<QQuickItem*>();
+        QVERIFY(selectedResult);
+        QVERIFY(results->height() >= 2 * selectedResult->height());
+        const auto resultsBottom = results->mapToScene(QPointF(0, results->height())).y();
+        QVERIFY(resultsBottom <= apply->mapToScene(QPointF()).y());
+        QVERIFY(QRect(QPoint(), root->size()).contains(
+            apply->mapToScene(apply->boundingRect().center()).toPoint()));
         capture("results");
         auto* detailsButton = visualItem(root->contentItem(), "pyrowaveCalibrationDetails");
         QVERIFY(detailsButton);
@@ -1719,15 +1764,19 @@ ApplicationWindow {
         QTRY_VERIFY(!detailDialog->property("visible").toBool());
         QTRY_VERIFY(detailsButton->hasActiveFocus());
         results->forceActiveFocus();
-        QTest::keyClick(root, Qt::Key_Up);
+        if (controller) press(SDL_CONTROLLER_BUTTON_DPAD_UP);
+        else QTest::keyClick(root, Qt::Key_Up);
         QTRY_COMPARE(results->property("currentIndex").toInt(), 0);
         QVERIFY(!apply->isEnabled());
-        QCOMPARE(prefs->bitrateKbps, 435000);
-        QTest::keyClick(root, Qt::Key_Down);
+        QCOMPARE(prefs->bitrateKbps, 125000);
+        if (controller) press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        else QTest::keyClick(root, Qt::Key_Down);
         QTRY_VERIFY(apply->isEnabled());
-        QTest::keyClick(root, Qt::Key_Right);
+        if (controller) press(SDL_CONTROLLER_BUTTON_A);
+        else QTest::keyClick(root, Qt::Key_Right);
         QTRY_VERIFY(apply->hasActiveFocus());
-        QTest::keyClick(root, Qt::Key_Return);
+        if (controller) press(SDL_CONTROLLER_BUTTON_A);
+        else QTest::keyClick(root, Qt::Key_Return);
         QTRY_VERIFY(!dialog->property("visible").toBool());
         QTRY_VERIFY(action->hasActiveFocus());
         QCOMPARE(prefs->bitrateKbps, 312501);
