@@ -2279,7 +2279,7 @@ ApplicationWindow {
         QTRY_VERIFY(settings->property("helpDialogOnly").toBool());
         QVERIFY(QMetaObject::invokeMethod(settings, "optionsAction"));
         QTRY_VERIFY(dialog->property("visible").toBool());
-        QVERIFY(dialog->property("text").toString().contains("Install the SteamOS GR10 recovery helper"));
+        QVERIFY(dialog->property("text").toString().contains("Install or update the SteamOS GR10 recovery helper"));
     }
 
     void settingsCategoriesAndFocus() {
