@@ -53,15 +53,17 @@ Item {
             Accessible.ignored: true
         }
 
-        Column {
+        Item {
             id: details
+            readonly property real spacing: Math.round(22 * launchView.uiScale)
             anchors.left: poster.right
             anchors.leftMargin: launchView.hasArtwork ? parent.width * 0.045 : 0
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            spacing: Math.round(22 * launchView.uiScale)
+            height: titleLabel.height + spacing + progress.height
 
             Text {
+                id: titleLabel
                 objectName: "launchTitle"
                 width: parent.width
                 text: launchView.title
@@ -85,6 +87,8 @@ Item {
                 height: Math.max(indicatorSize, statusLabel.implicitHeight)
                 anchors.left: parent.left
                 anchors.leftMargin: launchView.hasArtwork ? 0 : (parent.width - width) / 2
+                anchors.top: titleLabel.bottom
+                anchors.topMargin: details.spacing
 
                 BusyIndicator {
                     id: spinner

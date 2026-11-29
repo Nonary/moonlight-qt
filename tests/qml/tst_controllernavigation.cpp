@@ -1670,7 +1670,13 @@ ApplicationWindow {
             settleLayout(engine, root);
         };
         const auto click = [&](QQuickItem* item) {
-            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, item->mapToScene(item->boundingRect().center()).toPoint());
+            settleLayout(engine, root);
+#if QT_VERSION < QT_VERSION_CHECK(6, 3, 0)
+            // Qt 6.2 needs a rendered frame to polish the popup footer.
+            root->grabWindow();
+#endif
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                              item->mapToScene(item->boundingRect().center()).toPoint());
         };
         if (controller) {
             press(SDL_CONTROLLER_BUTTON_START);
@@ -1819,7 +1825,8 @@ ApplicationWindow {
         QCOMPARE(results->property("currentIndex").toInt(), 1);
         auto* selectedResult = results->property("currentItem").value<QQuickItem*>();
         QVERIFY(selectedResult);
-        QVERIFY(results->height() >= 2 * selectedResult->height());
+        const auto minimumResultsHeight = 2 * selectedResult->height() + results->property("spacing").toReal();
+        QTRY_VERIFY(results->height() >= minimumResultsHeight);
         const auto resultsBottom = results->mapToScene(QPointF(0, results->height())).y();
         QVERIFY(resultsBottom <= apply->mapToScene(QPointF()).y());
         QVERIFY(QRect(QPoint(), root->size()).contains(
