@@ -5,8 +5,8 @@
 #include <array>
 #include <deque>
 
-#if defined(MOONLIGHT_FLATPAK_BUILD) && !defined(VK_EXT_present_timing)
-#error "Flatpak requires Vulkan headers with VK_EXT_present_timing"
+#if (defined(MOONLIGHT_FLATPAK_BUILD) || defined(APP_IMAGE)) && !defined(VK_EXT_present_timing)
+#error "Packaged Linux builds require Vulkan headers with VK_EXT_present_timing"
 #endif
 
 // Add timing to libplacebo's existing swapchain and queue operations.

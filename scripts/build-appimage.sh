@@ -67,7 +67,12 @@ popd
 
 export QML_SOURCES_PATHS=$SOURCE_ROOT/app/gui
 export QMAKE=qmake6
-export EXTRA_PLATFORM_PLUGINS='libqwayland-egl.so;libqwayland-generic.so'
+qt_plugins=$(qmake6 -query QT_INSTALL_PLUGINS)
+if [ -f "$qt_plugins/platforms/libqwayland.so" ]; then
+  export EXTRA_PLATFORM_PLUGINS='libqwayland.so'
+else
+  export EXTRA_PLATFORM_PLUGINS='libqwayland-egl.so;libqwayland-generic.so'
+fi
 export EXTRA_QT_MODULES='waylandclient;waylandcompositor'
 
 echo Creating AppImage
@@ -77,11 +82,13 @@ host_libraries=(--exclude-library='libwayland-*.so*' --exclude-library='libEGL*.
 # when the main deployer excludes them. Remove only host ABI libraries in this
 # known staging directory, then maintain exclusions during final AppDir scanning.
 $LINUXDEPLOY --appdir $DEPLOY_FOLDER \
-  --library=/usr/local/lib/libSDL3.so.0 \
+  --custom-apprun="$SOURCE_ROOT/app/deploy/linux/appimage/AppRun" \
+  --library="$(pkg-config --variable=libdir sdl2)/libSDL3.so.0" \
   "${host_libraries[@]}" --plugin qt || fail "linuxdeploy Qt staging failed!"
 find "$DEPLOY_FOLDER/usr/lib" -maxdepth 1 \
   \( -name 'libwayland-*.so*' -o -name 'libEGL*.so*' -o -name 'libGLX_mesa.so*' \) -delete
 VERSION=$VERSION $LINUXDEPLOY --appdir $DEPLOY_FOLDER \
+  --custom-apprun="$SOURCE_ROOT/app/deploy/linux/appimage/AppRun" \
   "${host_libraries[@]}" --output appimage || fail "linuxdeploy AppImage creation failed!"
 popd
 

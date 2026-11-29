@@ -65,6 +65,21 @@ jobs:
           echo "DEP_ROOT=$PWD/dep_root" >> "${GITHUB_ENV}"
           echo "$PWD/dep_root/bin" >> "${GITHUB_PATH}"
 
+      # Match the headers used by the Deck-validated local AppImage. The SDK
+      # above supplies the loader/tools, but its headers predate present timing.
+      - name: Checkout Vulkan headers with present timing
+        uses: actions/checkout@v5
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: 6802bb4733b63ed5efd3adb308a6c885ef180ea1 # v1.4.363
+          path: deps/Vulkan-Headers
+
+      - name: Install matching Vulkan headers
+        run: |
+          sudo mkdir -p /usr/local/include
+          sudo cp -a deps/Vulkan-Headers/include/vulkan deps/Vulkan-Headers/include/vk_video /usr/local/include/
+          printf '#include <vulkan/vulkan.h>\n#ifndef VK_EXT_present_timing\n#error Vulkan present timing headers are required\n#endif\n' | cc -E -x c - >/dev/null
+
       - name: Detect build resources and dependency ABI
         id: toolchain
         run: |
