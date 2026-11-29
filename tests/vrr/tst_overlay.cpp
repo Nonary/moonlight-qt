@@ -866,6 +866,9 @@ int main(int argc, char** argv)
     const auto graph = testTimingGraph();
     {
         OverlayManager manager;
+        auto* font = TTF_OpenFont("ModeSeven.ttf", 20);
+        assert(font && TTF_GlyphIsProvided(font, 0xB1));
+        TTF_CloseFont(font);
         manager.setStatusMessage(StatusSource::Network, "network loss");
         manager.setStatusMessage(StatusSource::ClientPacing, "client pacing");
         assert(manager.getOverlayText(OverlayStatusUpdate) == "network loss\n\nclient pacing");
@@ -942,8 +945,8 @@ int main(int argc, char** argv)
         replacement.awaitText("latest");
         assert(!manager.isTimingGraphEnabled());
         manager.setTimingGraphState(true);
-        manager.updateOverlayText(OverlayDebug, "Live timing graph\nIncoming smoothness: 99.8%", graph);
-        replacement.awaitText("Live timing graph\nIncoming smoothness: 99.8%");
+        manager.updateOverlayText(OverlayDebug, "Live timing graph\nHost pacing: 99.8%", graph);
+        replacement.awaitText("Live timing graph\nHost pacing: 99.8%");
         {
             std::lock_guard<std::mutex> guard(replacement.lock);
             assert(replacement.height > TimingGraphLayout::Height);
@@ -1063,18 +1066,13 @@ int main(int argc, char** argv)
                     "Frames dropped by client pacing: 0.00%\n"
                     "Average network latency: 2 ms (variance: 1 ms)\n"
                     "Average decoding time: 3.85 ms (waiting for the decoder 0.02 ms)\n"
-                    + PerformanceStats::formatClientTiming(11503, 8010, 1285, 1) +
-                    "Incoming smoothness: 94.00%\n";
-                PerformanceStats::Snapshot summary;
-                summary.vrr = summary.adaptive = true; summary.bufferUs = 5700;
-                summary.smoothingUs = 1250;
-                summary.targetPpm = 999500; summary.toleranceUs = 500;
-                summary.nowUs = 5000000; summary.input.samples = summary.input.recentEligible = 22000;
-                summary.input.recentMissed = 11; summary.input.targetUs = 5420; summary.input.windowUs = 300000000;
-                summary.input.tailUncertain = false;
-                summary.input.reportingWindowUs=10000000;summary.input.reportingEligible=1100;
-                summary.input.reportingAbsorbed=20;summary.input.reportingMissed=2;
+                    "Frame receive time: 4.70 ms\n"
+                    "Frame queue / render: 8.01 / 1.28 ms\n"
+                    "Host pacing: 94.00%\n";
                 auto coherent = adaptiveGraph(6959, true, true);
+                coherent.intervalPolicy = coherent.clientTimingValid = true;
+                coherent.clientTimingPercent = 99.53;
+                coherent.toleranceUs = 500;
                 Vrr13::PresentTiming matchedDisplay;
                 BufferHitchHistory stageHistory;
                 uint64_t displayTime = 1000000 + 18 * 9091 + 10000;
@@ -1086,15 +1084,15 @@ int main(int argc, char** argv)
                     point.networkReadyUs = point.sourceTimeUs + 500;
                     point.decoderOutputUs = point.sourceTimeUs + 8000;
                     point.decoderReadyUs = point.sourceTimeUs + 9000;
-                    point.bufferUs = summary.bufferUs; point.extraDelayUs = summary.smoothingUs;
-                    point.inputTargetUs = summary.input.targetUs;
-                    point.toleranceUs = point.inputToleranceUs = summary.toleranceUs;
+                    point.bufferUs = 5700; point.extraDelayUs = 1250;
+                    point.inputTargetUs = 5420;
+                    point.toleranceUs = point.inputToleranceUs = coherent.toleranceUs;
                     point.inputVrrHeadroomUs = 760;
-                    point.inputProbabilityPpm = summary.targetPpm; point.inputWindowUs = summary.input.windowUs;
-                    point.inputCoverageWindowUs = summary.input.reportingWindowUs;
-                    point.inputSamples = summary.input.reportingEligible;
-                    point.inputAbsorbed = summary.input.reportingAbsorbed;
-                    point.inputMissed = summary.input.reportingMissed;
+                    point.inputProbabilityPpm = 999500; point.inputWindowUs = 300000000;
+                    point.inputCoverageWindowUs = 10000000;
+                    point.inputSamples = 1100;
+                    point.inputAbsorbed = 20;
+                    point.inputMissed = 2;
                     // Actual synthetic display identities drive both the plot
                     // and the summary observer; neither uses input coverage.
                     if (i >= 19) {
@@ -1104,16 +1102,24 @@ int main(int argc, char** argv)
                         point.displayUs = displayTime;
                         matchedDisplay.observe({i + 1, point.submissionUs, displayTime, point.targetUs,
                             i == 120 ? uint64_t(1) : uint64_t(0), point.submissionUs + 1500},
-                            {summary.toleranceUs, 8333, 9091, 0});
+                            {coherent.toleranceUs, 8333, 9091, 0});
                     }
                     stageHistory.record(point);
                 }
-                summary.present = matchedDisplay.stats();
+                coherent.present = matchedDisplay.stats();
                 // 0.501 ms display-added steps count; within uncertainty they do not.
-                assert(summary.present.misses == 4);
-                summary.nowUs = coherent.points.back().submissionUs + 1500;
-                coherent.hitches = stageHistory.snapshot(summary.nowUs);
-                const auto text = moonlight + PerformanceStats::formatVrr(summary) + (graphOnly ? " " : "");
+                assert(coherent.present.misses == 4);
+                coherent.nowUs = coherent.points.back().submissionUs + 1500;
+                coherent.hitches = stageHistory.snapshot(coherent.nowUs);
+                CaptureLatencyStats capture;
+                capture.valid = true;
+                capture.displayKind = Vrr13::PresentationTimeKind::DisplayEvent;
+                capture.medianUs = 24500;
+                capture.p95Us = 26600;
+                capture.uncertaintyUs = 401;
+                const auto text = moonlight +
+                    PerformanceStats::formatVrr(5700, 1250, 98.25, 999500) +
+                    PerformanceStats::formatGlassToGlass(capture) + (graphOnly ? " " : "");
                 const auto name = std::string(fourK ? "4k" : "deck") + (graphOnly ? "-graph" : "-stats-graph");
                 if (!previewFolder.isEmpty()) qputenv("MOONLIGHT_OVERLAY_TEST_PREVIEW", qPrintable(previewFolder + "/" + QString::fromStdString(name) + ".bmp"));
                 manager.setOutputSize(width, height);
@@ -1123,11 +1129,10 @@ int main(int argc, char** argv)
                 std::lock_guard<std::mutex> guard(replacement.lock);
                 assert(replacement.width <= width && replacement.height <= height);
                 if (!graphOnly) assert(replacement.bottomTransparent && replacement.statsInk > 0 && replacement.statsShadow > 0);
-                assert(replacement.height >= (fourK ? 704 : TimingGraphLayout::Height));
-                if (graphOnly) assert(replacement.height == (fourK ? 705 : TimingGraphLayout::Height));
-                else assert(replacement.height > (fourK ? 705 : TimingGraphLayout::Height));
-                std::cout << "Readability " << name << ": " << replacement.width << "x" << replacement.height
-                          << " fits " << width << "x" << height << "\n";
+                const int baseHeight = TimingGraphLayout::Height + TimingGraphLayout::DiagnosticsHeight;
+                const int graphHeight = fourK ? int(std::lround(baseHeight * 1.3)) : baseHeight;
+                if (graphOnly) assert(replacement.height == graphHeight);
+                else assert(replacement.height > graphHeight);
             }
         }
         qunsetenv("MOONLIGHT_OVERLAY_TEST_PREVIEW");

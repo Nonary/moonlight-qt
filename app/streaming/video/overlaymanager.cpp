@@ -98,15 +98,16 @@ SDL_Surface* composeTimingGraph(TTF_Font* font, SDL_Surface* text, const TimingG
 
     const int textWidth = text ? text->w : 0, textHeight = text ? text->h : 0;
     const int width = std::max(textWidth, S(Layout::Width)), height = S(Layout::Height);
-    auto surface = SDL_CreateRGBSurfaceWithFormat(0, width, textHeight + height, 32, SDL_PIXELFORMAT_ARGB8888);
+    const int graphHeight = snapshot.intervalPolicy ? S(Layout::Height + Layout::DiagnosticsHeight) : height;
+    auto surface = SDL_CreateRGBSurfaceWithFormat(0, width, textHeight + graphHeight, 32, SDL_PIXELFORMAT_ARGB8888);
     if (!surface) return text;
     SDL_FillRect(surface, nullptr, 0);
     if (text) {
-        SDL_Rect textPosition{0, height, text->w, text->h};
+        SDL_Rect textPosition{0, graphHeight, text->w, text->h};
         SDL_BlitSurface(text, nullptr, surface, &textPosition);
         SDL_FreeSurface(text);
     }
-    SDL_Rect background{0, 0, S(Layout::Width), height};
+    SDL_Rect background{0, 0, S(Layout::Width), graphHeight};
     SDL_FillRect(surface, &background, SDL_MapRGBA(surface->format, 8, 12, 18, 235));
 
     const SDL_Color planColor{190, 198, 210, 255}, submitColor{65, 215, 250, 255};
@@ -374,6 +375,33 @@ SDL_Surface* composeTimingGraph(TTF_Font* font, SDL_Surface* text, const TimingG
     else label(adaptiveInput ? "Red X at or above hitch threshold. Gray: GPU/queue." :
           "Red X: a client timing interval stretched beyond tolerance.", left, height - S(40), labelColor);
     label("Extra = smoothing/recovery; total = buffer + extra.", left, height - S(20), labelColor);
+
+    if (snapshot.intervalPolicy) {
+        if (snapshot.clientTimingValid) {
+            std::snprintf(caption, sizeof(caption), "Client timing (CPU): %.2f%% | Tolerance: %.2f ms",
+                          snapshot.clientTimingPercent, snapshot.toleranceUs / 1000.0);
+        }
+        else {
+            std::snprintf(caption, sizeof(caption), "Client timing (CPU): collecting");
+        }
+        label(caption, left, height, submitColor);
+
+        const auto& present = snapshot.present;
+        const auto fresh = [nowUs = snapshot.nowUs](uint64_t atUs) {
+            return atUs && nowUs >= atUs && nowUs - atUs <= 1000000;
+        };
+        if (present.intervals && fresh(present.lastObservedUs)) {
+            std::snprintf(caption, sizeof(caption),
+                          "Present timing issues (30s): %.2f%% | %llu hitches | max +%.1f ms",
+                          present.issuePercent(),
+                          static_cast<unsigned long long>(present.hitches), present.worstAddedUs / 1000.0);
+        }
+        else {
+            std::snprintf(caption, sizeof(caption), "Present timing issues (30s): %s",
+                          fresh(present.lastPausedUs) ? "paused below VRR range" : "N/A");
+        }
+        label(caption, left, height + S(20), displayColor);
+    }
     return surface;
 }
 

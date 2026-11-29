@@ -110,13 +110,12 @@ negotiates separate capture-start metadata and
 the client maps the host monotonic clock into the presentation clock using
 periodic four-timestamp probes. Capture timing is requested by default
 when the host advertises v1 and uses encrypted ENet control.
-`MOONLIGHT_CAPTURE_TIMING=0` opts a launch out. The final **End-to-End Latency
+`MOONLIGHT_CAPTURE_TIMING=0` opts a launch out. The **Glass to Glass Latency
 (estimate)** row prioritizes same-frame platform-reported presentation,
 followed by a frame-matched and clock-correlated Gamescope scanout prediction.
-With only a successful native submission, the row shows end-to-end as
-unavailable and labels the separate **Capture-to-submit (estimate)** value.
-The numbers are median and p95. Coverage counts the submissions with a usable
-event for that endpoint, and timing uncertainty includes cross-clock alignment.
+The three values are median, p95, and timing uncertainty (±). The row requires
+display evidence for these three values. Without display feedback it shows
+the stage estimate through Present return when stage data is available.
 
 Common-c requests up to four initial probes at intervals of at least 200 ms
 and probes at intervals of at least 500 ms afterward. Only one encrypted
@@ -420,11 +419,17 @@ queue/pacing      = client processing - rendering - explicitDecodeSyncWait
 Check validity and ordering before subtracting. Post-decode includes queueing,
 GPU dependencies, rendering/preparation, scheduler delays, deliberate pacing,
 and native submission behavior. It is not simply the configured playout delay.
-The performance overlay retains frame queue delay and rendering
-time, without a separate client-processing row. These use the current queue/pacing
-and rendering quantities for successfully presented frames, with one shared frame count.
-Queue/pacing excludes the explicit worker GPU decode wait. In advanced tracing,
-the two components plus the separate GPU decode synchronization line partition client processing.
+The performance overlay shows frame queue and rendering time side by side.
+Queue/pacing excludes explicit GPU decode wait, which is included in the total.
+The Glass to Glass fallback adds host-reported processing, half the latest control RTT,
+mean frame reassembly, mean decode (including any deliberate pre-decode hold),
+and mean decoder-output-to-Present-return time. It requires host processing
+and RTT data. These stage averages use their own frame populations. Actual
+pacing waits are in the measured spans. The overlay's VRR buffer value combines
+the applied buffer and extra delay without adding them again to latency.
+The next row shows the controller's pacing score and goal. The frame graph
+shows the individual buffer components, client timing and present timing issues.
+Session logs retain their detailed breakdown.
 Queue/pacing includes queue residence, target waits and other time outside
 preparation, presentation and explicit decode synchronization. “Client processing
 delay” ends when the presentation call returns. It does not include unmeasured
@@ -2137,7 +2142,7 @@ display evidence for visible smoothness. Fixed-admission replay can
 become saturated where the live worker would shed frames, invalidating its
 latency result. Use matched live A/B evidence for visible behavior.
 
-Incoming smoothness measures the regularity of adjacent host RTP timestamps.
+**Host pacing** measures the regularity of adjacent host RTP timestamps.
 For each interval, the mean of the two preceding intervals and the mean of
 the two following intervals estimate the local source cadence. The error is
 the distance outside the range of those estimates, allowing a sustained rate

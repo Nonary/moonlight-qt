@@ -101,14 +101,23 @@ static void checkOverlay(FFmpegVideoDecoder& decoder, VIDEO_STATS& stats, bool d
     char output[4096];
     decoder.stringifyVideoStats(stats, output, sizeof(output), detailed);
     const std::string text(output);
-    const std::string label("End-to-End Latency (estimate): ");
+    const std::string label("Glass to Glass Latency (estimate): ");
     assert(!text.empty() && text.back() == '\n');
     const auto lastStart = text.rfind('\n', text.size() - 2);
     assert(lastStart != std::string::npos);
     assert(text.compare(lastStart + 1, label.size(), label) == 0);
     assert(text.find(label) == lastStart + 1);
-    assert(text.substr(lastStart + 1 + label.size()).find(endpoint) == 0);
-    assert(text.find("Incoming smoothness: ") < lastStart);
+    assert(text.substr(lastStart + 1 + label.size()) == endpoint);
+    assert(text.find("Host pacing: ") < lastStart);
+    if (!detailed) {
+        assert(text.find("Client timing") == std::string::npos);
+        assert(text.find("Present timing issues") == std::string::npos);
+        assert(text.find("post-output client") == std::string::npos);
+        assert(text.find("Total Latency:") == std::string::npos);
+        if (stats.vrrTelemetryActive) {
+            assert(text.find("VRR buffer: 6.95 ms\nPacing score: 98.25% | Goal: 99.00%\n") < lastStart);
+        }
+    }
     if (stats.vrrTelemetryActive) {
         assert(text.find(detailed ? "GPU wait within rendering: " : "VRR buffer: ") < lastStart);
     }
@@ -198,14 +207,30 @@ int main()
     telemetry.m_CaptureHistory = std::make_shared<CapturePresentationHistory>(readCaptureClock);
 
     VIDEO_STATS stats{};
+    stats.receivedFrames = stats.totalFrames = 2;
+    stats.decodedFrames = stats.renderedFrames = 1;
+    stats.totalHostProcessingLatency = 36;
+    stats.framesWithHostProcessingLatency = 2;
+    stats.lastRtt = 3;
+    stats.totalReassemblyTimeUs = 9400;
+    stats.totalDecodeTimeUs = 3850;
+    stats.totalDecodeHoldTimeUs = 1250;
+    stats.totalClientProcessingTimeUs = 4950;
+    stats.totalQueuePacingTimeUs = 2800;
+    stats.totalRenderingTimeUs = 1000;
+    stats.vrrAppliedBufferUs = 5700;
+    stats.vrrAppliedSmoothingUs = 1250;
     stats.vrrTelemetryActive = true;
     stats.vrrStateSequence = 1;
     stats.vrrPresentedFrames = 1;
     stats.vrrReadiness.samples = 1;
     stats.vrrReadiness.intervalPolicy = true;
+    stats.vrrReadiness.interval.evaluatedUs = 100000;
+    stats.vrrReadiness.interval.failedUs = 1750;
+    stats.vrrReadiness.interval.weightedLossUs = 1750;
     stats.vrrOnTimeTargetPerMillion = 990000;
     for (const bool detailed : {false, true}) {
-        checkOverlay(decoder, stats, detailed, "unavailable");
+        checkOverlay(decoder, stats, detailed, "18.05 ms (to Present)\n");
     }
 
     LiGetMicroseconds();
@@ -219,7 +244,7 @@ int main()
     telemetry.recordCapturePresentation(submit, now - 24000, 0);
     for (const bool detailed : {false, true}) {
         checkOverlay(decoder, stats, detailed,
-                     "unavailable | Capture-to-submit (estimate) 6.0 / 6.0 ms (median / p95, timing ±0.3 ms)");
+                     "18.05 ms (to Present)\n");
     }
 
     Overlay::TimingGraphInput display;
@@ -229,44 +254,44 @@ int main()
     using Vrr13::PresentationTimeKind;
     telemetry.recordCapturePresentation(display, 0, 50, PresentationTimeKind::DisplayEstimate);
     for (const bool detailed : {false, true}) {
-        checkOverlay(decoder, stats, detailed, "11.0 / 11.0 ms (Gamescope predicted scanout,");
+        checkOverlay(decoder, stats, detailed, "11.0 / 11.0 / \xC2\xB1" "0.3 ms\n");
     }
 
     display.displayUs = now - 12000;
     telemetry.recordCapturePresentation(display, 0, 50, PresentationTimeKind::DisplayEvent);
     for (const bool detailed : {false, true}) {
-        checkOverlay(decoder, stats, detailed, "12.0 / 12.0 ms (platform-reported presentation,");
+        checkOverlay(decoder, stats, detailed, "12.0 / 12.0 / \xC2\xB1" "0.3 ms\n");
     }
 
     clockReady = false;
-    checkOverlay(decoder, stats, true, "unavailable");
+    checkOverlay(decoder, stats, true, "18.05 ms (to Present)\n");
     clockReady = true;
-    checkOverlay(decoder, stats, true, "unavailable\n");
+    checkOverlay(decoder, stats, true, "18.05 ms (to Present)\n");
 
     VIDEO_STATS fixed{};
-    checkOverlay(decoder, fixed, false, "unavailable\n");
-    checkOverlay(decoder, fixed, true, "unavailable\n");
+    checkOverlay(decoder, fixed, false, "N/A\n");
+    checkOverlay(decoder, fixed, true, "N/A\n");
     telemetry.recordCapturePresentation(submit, now - 24000, 0);
     telemetry.recordCapturePresentation(display, 0, 50, PresentationTimeKind::DisplayEvent);
-    checkOverlay(decoder, fixed, false, "12.0 / 12.0 ms (platform-reported presentation,");
-    checkOverlay(decoder, fixed, true, "12.0 / 12.0 ms (platform-reported presentation,");
+    checkOverlay(decoder, fixed, false, "12.0 / 12.0 / \xC2\xB1" "0.3 ms\n");
+    checkOverlay(decoder, fixed, true, "12.0 / 12.0 / \xC2\xB1" "0.3 ms\n");
 
     const auto epoch = telemetry.m_CaptureHistory->epoch();
     telemetry.resetCaptureLatency();
     telemetry.m_CaptureHistory->record(submit, now - 24000, 0,
         PresentationTimeKind::Unavailable, epoch); // An old Metal callback after an output change.
-    checkOverlay(decoder, fixed, false, "unavailable\n");
+    checkOverlay(decoder, fixed, false, "N/A\n");
     telemetry.recordCapturePresentation(submit, now - 24000, 0);
     clockOffsetUs = 7000;
     submit.submissionId = 2;
     submit.submissionUs = now - 10000;
     telemetry.recordCapturePresentation(submit, now - 22000, 0);
-    checkOverlay(decoder, fixed, false, "unavailable | Capture-to-submit (estimate) 5.0 / 5.0 ms");
+    checkOverlay(decoder, fixed, false, "N/A\n");
 
     setenv("MOONLIGHT_CAPTURE_TIMING", "0", 1);
-    checkOverlay(decoder, stats, false, "disabled");
-    checkOverlay(decoder, stats, true, "disabled");
-    checkOverlay(decoder, fixed, false, "disabled");
-    checkOverlay(decoder, fixed, true, "disabled");
+    checkOverlay(decoder, stats, false, "18.05 ms (to Present)\n");
+    checkOverlay(decoder, stats, true, "18.05 ms (to Present)\n");
+    checkOverlay(decoder, fixed, false, "N/A\n");
+    checkOverlay(decoder, fixed, true, "N/A\n");
     std::cout << "Production video stats: exact final row and all endpoints passed (compact and advanced)\n";
 }

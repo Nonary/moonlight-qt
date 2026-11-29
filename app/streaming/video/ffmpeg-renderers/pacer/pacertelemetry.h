@@ -226,6 +226,14 @@ public:
         points.points.reserve(Overlay::TimingGraphHistory::Capacity); // Allocate before locking.
         QMutexLocker lock(&m_Lock);
         m_TimingGraph.copyTo(points, atUs);
+        const auto& readiness = m_Snapshot.vrrReadiness;
+        const auto& interval = readiness.interval;
+        points.intervalPolicy = readiness.intervalPolicy;
+        points.clientTimingValid = interval.clientEvaluatedUs != 0;
+        points.clientTimingPercent = interval.clientQualityPercent();
+        points.toleranceUs = interval.toleranceUs;
+        points.nowUs = atUs;
+        points.present = interval.present;
         return points;
     }
     PacerTelemetrySnapshot snapshot() const

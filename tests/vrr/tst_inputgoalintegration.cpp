@@ -3,7 +3,6 @@
 #include "../../app/streaming/video/ffmpeg-renderers/pacer/vrr/inputlayercadence.h"
 #include "../../app/streaming/video/ffmpeg-renderers/pacer/vrr/inputcoveragehistory.h"
 #include "../../app/streaming/video/ffmpeg-renderers/pacer/vrr/extrabufferslew.h"
-#include "../../app/streaming/video/performancestats.h"
 #ifdef INPUT_PERCENTILE_CONTROLLER_TEST
 #include "vrrproductionsession.h"
 #endif
@@ -92,10 +91,6 @@ void testContinuousCoverage() {
     history.report(stats);
     check(stats.recentEligible==2 && stats.recentMissed==1 && stats.recentAbsorbed==1,
           "coverage retains actual outcomes and ignores invalid or stale callbacks");
-    PerformanceStats::Snapshot overlay;
-    overlay.vrr=overlay.adaptive=true;overlay.targetPpm=995000;overlay.input=stats;
-    check(PerformanceStats::formatVrr(overlay).find("Input coverage: 50.00%")!=std::string::npos,
-          "input coverage survives an empty layer without inventing successes or a coverage target");
     history.advance(11000000,10000000);history.report(stats);
     check(stats.recentEligible==1 && stats.recentMissed==0 && stats.recentAbsorbed==1,
           "outcomes expire individually at the selected trailing window");

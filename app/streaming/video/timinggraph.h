@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "ffmpeg-renderers/pacer/vrr/presenttiming.h"
+
 // Observation-only, bounded history. Frame delivery never allocates or draws.
 // The owner supplies synchronization; snapshots/drawing happen off the pacer.
 namespace Overlay {
@@ -81,6 +83,11 @@ struct BufferHitchStats {
 struct TimingGraphSnapshot {
     TimingGraphPoints points;
     BufferHitchStats hitches;
+    bool intervalPolicy = false;
+    bool clientTimingValid = false;
+    double clientTimingPercent = 0;
+    uint64_t toleranceUs = 0, nowUs = 0;
+    Vrr13::PresentTiming::Stats present;
 };
 
 // Three aligned lanes of raw frame intervals: planned (target) cadence, client
@@ -94,6 +101,7 @@ struct TimingGraphLayout {
     static constexpr int Width = 800, Left = 76, RightMargin = 14;
     static constexpr int LaneTop = 32, LaneSpacing = 78, PlotOffset = 24, PlotHeight = 46;
     static constexpr int Height = LaneTop + (Lanes + 1) * LaneSpacing + 198;
+    static constexpr int DiagnosticsHeight = 40;
     static constexpr double RadiusUs = 2000.0;
     // Deviations this small are not noticeable at typical VRR rates; they are
     // drawn on the reference line so only noticeable disturbances stand out.
