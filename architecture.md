@@ -1726,6 +1726,11 @@ The shipped SteamOS 3.10.1 Gamescope layer exposes these on its Xwayland-bypass
 route. Plasma Wayland with Mesa requires the FIFO and commit-timing protocols.
 KWin 6.8.2 requires `KWIN_WAYLAND_SUPPORT_COMMIT_TIMING_V1=1` in the compositor
 environment. The extension and surface features are queried at runtime.
+The Flatpak pins the same Vulkan headers as its libplacebo build and checks
+the shipped renderer for scheduled FIFO. Its x86-64 launcher tests whether the
+host Gamescope layer loads inside the sandbox. If it needs the host C++ runtime
+and that runtime is compatible, the launcher preloads just that library for the
+Moonlight process.
 
 The Vulkan dispatch bridge adds present IDs and absolute targets to libplacebo's
 existing swapchain operations and keeps its render-complete semaphore. The

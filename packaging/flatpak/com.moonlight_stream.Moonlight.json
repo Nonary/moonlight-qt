@@ -197,18 +197,17 @@
             ]
         },
         {
-            "name": "gamescope-wsi",
+            "name": "vulkan-headers",
             "buildsystem": "simple",
             "build-commands": [
-                "install -Dm755 VkLayer_FROG_gamescope_wsi.x86_64.json /app/share/vulkan/implicit_layer.d/VkLayer_FROG_gamescope_wsi.x86_64.json"
-            ],
-            "only-arches": [
-                "x86_64"
+                "install -d /app/include",
+                "cp -R include/vulkan include/vk_video /app/include/"
             ],
             "sources": [
                 {
-                    "type": "file",
-                    "path": "VkLayer_FROG_gamescope_wsi.x86_64.json"
+                    "type": "archive",
+                    "url": "https://codeload.github.com/KhronosGroup/Vulkan-Headers/tar.gz/74d8a6cb930c68ef617b202c3ff3c59d919e086b",
+                    "sha256": "75967a8288ff16044a86d1af462b96d2e75c435937efb75f2bb4102ab0382f29"
                 }
             ]
         },
@@ -220,7 +219,9 @@
             ],
             "build-options": {
                 "config-opts": [
-                    "CONFIG+=disable-cuda"
+                    "CONFIG+=disable-cuda",
+                    "INCLUDEPATH+=/app/include",
+                    "DEFINES+=MOONLIGHT_REQUIRE_VULKAN_PRESENT_TIMING"
                 ]
             },
             "sources": [
@@ -235,6 +236,34 @@
                     "commands": [
                         "echo 6.1.0-vrr13 > app/version.txt"
                     ]
+                }
+            ]
+        },
+        {
+            "name": "gamescope-wsi",
+            "buildsystem": "simple",
+            "build-commands": [
+                "install -Dm755 VkLayer_FROG_gamescope_wsi.x86_64.json /app/share/vulkan/implicit_layer.d/VkLayer_FROG_gamescope_wsi.x86_64.json",
+                "install -d /app/libexec",
+                "cc $CFLAGS $LDFLAGS probe-gamescope-wsi.c -o /app/libexec/probe-gamescope-wsi -ldl",
+                "mv /app/bin/moonlight /app/libexec/moonlight",
+                "install -m755 moonlight-gamescope-launcher.sh /app/bin/moonlight"
+            ],
+            "only-arches": [
+                "x86_64"
+            ],
+            "sources": [
+                {
+                    "type": "file",
+                    "path": "VkLayer_FROG_gamescope_wsi.x86_64.json"
+                },
+                {
+                    "type": "file",
+                    "path": "probe-gamescope-wsi.c"
+                },
+                {
+                    "type": "file",
+                    "path": "moonlight-gamescope-launcher.sh"
                 }
             ]
         }
