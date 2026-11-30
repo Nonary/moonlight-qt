@@ -41,6 +41,7 @@ struct VrrSessionConfig {
     bool vrr18IntervalFeedback = false;
     bool presentAtSourceDeadline = false;
     bool allowTearing = true;
+    bool cacheStartupReserve = false;
     std::string calibrationKey;
     std::string calibrationPath;
 };

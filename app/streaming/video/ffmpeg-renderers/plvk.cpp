@@ -1267,7 +1267,11 @@ VrrCompositorCadence PlVkRenderer::compositorCadence() const
 bool PlVkRenderer::canPrepareBeforeFrameAdmission() const
 {
 #ifdef Q_OS_LINUX
-    return m_PrepareDuringGamescopePresent && m_DeferredTemplateValid &&
+    // Desktop Wayland can render into the deferred target while the preceding
+    // FIFO commit waits for paint. Swapchain acquire still requires admission.
+    const bool waylandFifo = m_UltraLowLatencyVrr &&
+        compositorCadence() == VrrCompositorCadence::WaylandFrameCallback;
+    return (waylandFifo || m_PrepareDuringGamescopePresent) && m_DeferredTemplateValid &&
         !m_VrrWindowChangePending.load();
 #else
     return false;

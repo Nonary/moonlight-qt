@@ -3742,7 +3742,7 @@ void testReconnectPreservesCompletedTraces()
     qputenv("MOONLIGHT_VRR_TRACE", "");
 }
 
-void testDeepTraceRequestsNativeObservationsWithoutChangingMode()
+void testDeepTraceRequestsNativeObservationsWithoutChangingMode(bool cacheStartupReserve)
 {
     resetFakeClock();
     QTemporaryDir traceDirectory;
@@ -3765,6 +3765,7 @@ void testDeepTraceRequestsNativeObservationsWithoutChangingMode()
     cachedConfig.timingOptions = {750, 9725, 30, 1500};
     cachedConfig.calibrationPath = traceDirectory.filePath("profile.json").toStdString();
     cachedConfig.calibrationKey = "replay-test";
+    cachedConfig.cacheStartupReserve = cacheStartupReserve;
     Vrr13::Reserve cachedHistory(20);
     for (int i = 0; i < 256; ++i)
         cachedHistory.observe(4000000, 8000000, Vrr13::Reserve::Second + int64_t(i) * 16667000);
@@ -3804,9 +3805,11 @@ void testDeepTraceRequestsNativeObservationsWithoutChangingMode()
     const QList<QByteArray> columns = header.split(',');
     const QList<QByteArray> fields = row.split(',');
     expect(columns.size() == fields.size(), "diagnostic columns must align with every value");
-    expect(fields.value(columns.indexOf("param_playout_delay_start_seed_valid")) == "1" &&
-           fields.value(columns.indexOf("param_playout_delay_start_seed_us")).toULongLong() == startupSeedUs,
-           "trace must retain the loaded warm startup seed used by the controller");
+    expect(fields.value(columns.indexOf("param_playout_delay_start_seed_valid")) ==
+               (cacheStartupReserve ? "1" : "0") &&
+           fields.value(columns.indexOf("param_playout_delay_start_seed_us")).toULongLong() ==
+               (cacheStartupReserve ? startupSeedUs : 0),
+           "the controller must use the saved startup reserve only when caching is enabled");
     expect(columns.contains("lost_packets") && fields.value(columns.indexOf("lost_packets")) == "12",
            "trace must preserve packet loss so replay can reproduce buffer eligibility");
     expect(columns.contains("decoder_output_us") &&
@@ -4725,7 +4728,12 @@ int main()
     runNamed("testDxgiGuardWithoutAlignmentTrace()", [&] { testDxgiGuardWithoutAlignmentTrace(); });
     runNamed("testMetalFailedPreparationFeedback()", [&] { testMetalFailedPreparationFeedback(); });
     runNamed("testReconnectPreservesCompletedTraces()", [&] { testReconnectPreservesCompletedTraces(); });
-    runNamed("testDeepTraceRequestsNativeObservationsWithoutChangingMode()", [&] { testDeepTraceRequestsNativeObservationsWithoutChangingMode(); });
+    runNamed("testDeepTraceRequestsNativeObservationsWithoutChangingMode (warm start)", [&] {
+        testDeepTraceRequestsNativeObservationsWithoutChangingMode(true);
+    });
+    runNamed("testDeepTraceRequestsNativeObservationsWithoutChangingMode (cold start)", [&] {
+        testDeepTraceRequestsNativeObservationsWithoutChangingMode(false);
+    });
     if(qEnvironmentVariable("MOONLIGHT_VRR_TEST_SKIP_RESERVATION")!="1")
         testTrajectoryReadySuccessorReservation();
     runNamed("testFixedReserveReplacementRequiresReadySuccessor()", [&] { testFixedReserveReplacementRequiresReadySuccessor(); });

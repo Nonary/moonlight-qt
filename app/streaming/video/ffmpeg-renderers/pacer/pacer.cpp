@@ -1,5 +1,6 @@
 #include "pacer.h"
 #include "path.h"
+#include "utils.h"
 #include "vrrpacingworker.h"
 #include "streaming/streamutils.h"
 
@@ -190,6 +191,7 @@ bool Pacer::initialize(SDL_Window* window, int streamFps, bool vsync, bool nativ
     config.presentAtSourceDeadline = !vsync && !presenter->alwaysSynchronizesAdaptivePresent();
     config.smoothFrameTiming = framePacing;
     if (!calibrationKey.isEmpty()) {
+        config.cacheStartupReserve = m_NativePresentation && WMUtils::allowsGamescopeStartupReserveCache();
         const QString display = QString::fromUtf8(SDL_GetDisplayName(SDL_GetWindowDisplayIndex(window)));
         config.calibrationKey = (calibrationKey + QStringLiteral("|display=%1|stream=%2|refresh=%3|native=%4")
             .arg(display).arg(streamFps).arg(config.displayRefreshHz).arg(m_NativePresentation)).toStdString();

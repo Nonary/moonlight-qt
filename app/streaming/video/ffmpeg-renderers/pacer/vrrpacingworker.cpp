@@ -189,9 +189,11 @@ VrrPacingWorker::~VrrPacingWorker()
         Vrr13::saveProfile(QString::fromStdString(m_Config.calibrationPath),
                           QString::fromStdString(m_Config.calibrationKey),
                           m_TimingController->playoutHistory());
-        if (const auto seed = m_TimingController->startDelayForCache(m_SettledDelaySamples)) {
-            if (!Vrr13::saveStartDelay(startDelayPath(), QString::fromStdString(m_Config.calibrationKey), *seed))
-                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "VRR startup reserve could not be saved");
+        if (m_Config.cacheStartupReserve) {
+            if (const auto seed = m_TimingController->startDelayForCache(m_SettledDelaySamples)) {
+                if (!Vrr13::saveStartDelay(startDelayPath(), QString::fromStdString(m_Config.calibrationKey), *seed))
+                    SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "VRR startup reserve could not be saved");
+            }
         }
     }
 }
@@ -209,9 +211,11 @@ bool VrrPacingWorker::start()
                               QString::fromStdString(m_Config.calibrationKey), prior)) {
             m_CalibrationLoaded = m_TimingController->loadPlayoutHistory(prior.profile());
         }
-        if (const auto seed = Vrr13::loadStartDelay(startDelayPath(), QString::fromStdString(m_Config.calibrationKey))) {
-            m_StartDelaySeedUs = *seed;
-            m_TimingController->seedPlayoutDelayStart(*seed);
+        if (m_Config.cacheStartupReserve) {
+            if (const auto seed = Vrr13::loadStartDelay(startDelayPath(), QString::fromStdString(m_Config.calibrationKey))) {
+                m_StartDelaySeedUs = *seed;
+                m_TimingController->seedPlayoutDelayStart(*seed);
+            }
         }
     }
     m_InitialPlayoutProfile = encodeVrrPlayoutProfile(m_TimingController->playoutHistory());
@@ -1577,7 +1581,7 @@ void VrrPacingWorker::noteSettledDelay(uint64_t nowUs, uint64_t delayUs)
                     m_TraceParameters.playoutDelayStartSeedValid ? "cache" : "cold",
                     static_cast<unsigned long long>(delayUs));
     }
-    if (nowUs - m_FirstDecisionUs < kSettledDelayWarmupUs ||
+    if (!m_Config.cacheStartupReserve || nowUs - m_FirstDecisionUs < kSettledDelayWarmupUs ||
             (m_LastSettledDelaySampleUs && nowUs - m_LastSettledDelaySampleUs < 1000000) ||
             m_SettledDelaySamples.size() >= 36000) {
         return;

@@ -6,6 +6,7 @@
 #include "SDL_compat.h"
 
 #ifdef HAS_X11
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #endif
 
@@ -56,6 +57,53 @@ bool WMUtils::isRunningX11()
     return !!(val & VALUE_TRUE);
 #else
     return false;
+#endif
+}
+
+bool WMUtils::allowsGamescopeStartupReserveCache()
+{
+#ifdef Q_OS_LINUX
+    const auto xwayland = qgetenv("GAMESCOPE_XWAYLAND_DISPLAY");
+    if (xwayland.isEmpty() && qEnvironmentVariableIsEmpty("GAMESCOPE_WAYLAND_DISPLAY") &&
+        !isGamescopeDesktop()) {
+        return true;
+    }
+
+#ifdef HAS_X11
+    Display* display = XOpenDisplay(xwayland.isEmpty() ? nullptr : xwayland.constData());
+    if (!display) {
+        return false;
+    }
+
+    const auto propertyIsOn = [display](const char* name) {
+        const Atom property = XInternAtom(display, name, True);
+        if (property == None) {
+            return false;
+        }
+
+        Atom type = None;
+        int format = 0;
+        unsigned long items = 0;
+        unsigned long remaining = 0;
+        unsigned char* value = nullptr;
+        const int status = XGetWindowProperty(display, DefaultRootWindow(display), property,
+            0, 1, False, XA_CARDINAL, &type, &format, &items, &remaining, &value);
+        const bool on = status == Success && type == XA_CARDINAL && format == 32 &&
+            items == 1 && remaining == 0 && value && *reinterpret_cast<const unsigned long*>(value) == 1;
+        if (value) {
+            XFree(value);
+        }
+        return on;
+    };
+    // Actual scanout feedback can still be false while a new window is starting.
+    const bool vrrEnabled = propertyIsOn("GAMESCOPE_VRR_ENABLED") && propertyIsOn("GAMESCOPE_VRR_CAPABLE");
+    XCloseDisplay(display);
+    return vrrEnabled;
+#else
+    return false;
+#endif
+#else
+    return true;
 #endif
 }
 

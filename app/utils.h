@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QList>
 #include <QString>
 
 #define THROW_BAD_ALLOC_IF_NULL(x) \
@@ -7,6 +8,7 @@
 
 namespace WMUtils {
     bool isRunningX11();
+    bool allowsGamescopeStartupReserveCache();
     bool isRunningNvidiaProprietaryDriverX11();
     bool supportsDesktopGLWithEGL();
     bool isRunningWayland();

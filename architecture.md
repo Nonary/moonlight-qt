@@ -921,8 +921,11 @@ presenter also allows for exposed source displacement and the selected
 tolerance before replacing a frame just over one refresh late. Preparation,
 submission and display spacing can still add latency at zero reserve. The
 startup cache and replay parameters distinguish a saved zero
-from a missing seed, which uses the cold-start estimate. Older recordings use
-their recorded lower bound and retain their original startup behavior.
+from a missing seed, which uses the cold-start estimate. Fixed-renderer sessions
+and Gamescope sessions without confirmed VRR support and enablement use that
+cold-start estimate and adapt during playback. A Wayland sandbox may hide the
+Gamescope XWayland properties. Separate calibration history can still load.
+Older recordings use their recorded lower bound and retain their original startup behavior.
 
 Revision 14 budgets voluntary changes to the applied reserve on each eligible
 frame. The controller compares its planned handoff with the preceding
@@ -1020,9 +1023,9 @@ For an uncalibrated latch-capable session requesting the display's refresh
 rate, the initial reserve spends the selected goal's one-second loss allowance
 on one possible delivery stretch. For period P, tolerance T and stretch x,
 the modeled loss is (P+x) × max(0,x−T)/P microseconds. Stricter goals retain
-more initial protection. A measured startup seed takes precedence, including
-a saved zero. Historical replay uses the startup and release rules recorded
-in the session.
+more initial protection. Where startup reserve caching is enabled, a measured
+startup seed takes precedence, including a saved zero. Historical replay uses
+the startup and release rules recorded in the session.
 
 The Client timing score and its one-second mean require timely complete-frame
 arrival at both ends of an interval. The controller compares compressed-frame
@@ -1748,9 +1751,11 @@ a prepared frame with continuous RTP timing can wait for its buffered source
 deadline. The worker deducts the previous call's time to enqueue. The controller's
 buffer remains effective when the source slows below the display refresh rate.
 Late frames proceed immediately.
-Wayland's frame-callback path submits as soon as the image is ready.
-It waits for the compositor's admission signal before claiming the newest
-decoded frame, so a frame can be replaced while the slot is occupied.
+Wayland's frame-callback path submits as soon as the image is ready and
+the compositor admits it. At full refresh, qualified Ultra Low Latency can
+claim and prepare one frame in an offscreen target while the previous commit
+waits for paint. Swapchain acquisition and submission still wait for admission.
+Without a valid offscreen target, admission precedes frame selection.
 Gamescope uses a zero target and still tracks the present ID. Mesa Wayland uses
 an immediately eligible timestamp because a zero target would make Mesa
 extrapolate the refresh timing.
