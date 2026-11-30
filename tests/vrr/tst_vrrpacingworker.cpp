@@ -1531,6 +1531,50 @@ void testCompositorAdmissionKeepsDecodedFrameReplaceable()
         expect(lifetime.releases.load() == 1, "worker must release each decoded frame exactly once");
 }
 
+void testSoftwareSmoothingFollowsNativeCadenceOwnership()
+{
+    class Backend : public NativeScheduledPresenter {
+    public:
+        VrrCompositorCadence cadence = VrrCompositorCadence::Disabled;
+
+        VrrCompositorCadence compositorCadence() const override { return cadence; }
+    };
+    struct Case {
+        VrrCompositorCadence cadence;
+        uint64_t expectedSmoothing;
+    };
+    for (const Case& test : {Case{VrrCompositorCadence::WaylandFrameCallback, VrrSmoothingOff},
+                             Case{VrrCompositorCadence::GamescopeFifo, VrrSmoothingNativeToleranceBounded},
+                             Case{VrrCompositorCadence::Disabled, VrrSmoothingNativeToleranceBounded}}) {
+        resetFakeClock();
+        QTemporaryDir directory;
+        expect(directory.isValid(), "cadence ownership fixture must create a trace directory");
+        const auto path = directory.filePath("cadence-ownership.vrrtrace");
+        const auto previousTrace = qgetenv("MOONLIGHT_VRR_TRACE");
+        qputenv("MOONLIGHT_VRR_TRACE", QFile::encodeName(path));
+        Backend backend;
+        backend.cadence = test.cadence;
+        auto config = enabledConfig();
+        config.streamRateHz = 120;
+        config.smoothFrameTiming = true;
+        PacerTelemetry telemetry;
+        TrackedFrameLifetime lifetime;
+        {
+            VrrPacingWorker worker(&backend, config, &telemetry);
+            expect(worker.start(), "cadence ownership fixture must start");
+            worker.submit(frame(1, lifetime));
+            expect(backend.waitForPresentCount(1), "cadence ownership fixture must present");
+        }
+        qputenv("MOONLIGHT_VRR_TRACE", previousTrace);
+        const auto lines = readExpandedTrace(path).split('\n');
+        const auto index = lines.value(0).split(',').indexOf("param_smoothing_mode");
+        bool valid = false;
+        const auto recorded = lines.value(1).split(',').value(index).toULongLong(&valid);
+        expect(valid && recorded == test.expectedSmoothing,
+            "only the Wayland compositor-paced path should suppress unused software smoothing");
+    }
+}
+
 void testGamescopePacesEarlySubmissions(int streamRateHz)
 {
     class Backend : public NativeScheduledPresenter {
@@ -4705,6 +4749,9 @@ int main()
     runNamed("testGamescopePacesEarlySubmissions(120)", [] { testGamescopePacesEarlySubmissions(120); });
     runNamed("testGamescopePacesEarlySubmissions(116)", [] { testGamescopePacesEarlySubmissions(116); });
     runNamed("testCompositorAdmissionKeepsDecodedFrameReplaceable()", testCompositorAdmissionKeepsDecodedFrameReplaceable);
+    runNamed("testSoftwareSmoothingFollowsNativeCadenceOwnership()", [&] {
+        testSoftwareSmoothingFollowsNativeCadenceOwnership();
+    });
     runNamed("testTelemetrySnapshotsRemainCumulative()", [&] { testTelemetrySnapshotsRemainCumulative(); });
     runNamed("testSuspendDiscardAndFreshFrame()", [&] { testSuspendDiscardAndFreshFrame(); });
     runNamed("testCancelledPreparedFenceTrace()", [&] { testCancelledPreparedFenceTrace(); });

@@ -1,6 +1,7 @@
 #include "wayland.h"
 
 #include <SDL_syswm.h>
+#include <cerrno>
 #include <cstring>
 #include <poll.h>
 #include <time.h>
@@ -214,6 +215,19 @@ bool WaylandFeedback::poll(Feedback& result)
     if (m_Completed.empty()) return false;
     result = m_Completed.front(); m_Completed.pop_front();
     return true;
+}
+
+bool WaylandFeedback::waitForEvents(unsigned timeoutUs) const
+{
+    if (!m_Display || !m_Queue) return false;
+    const timespec timeout{time_t(timeoutUs / 1000000), long(timeoutUs % 1000000) * 1000};
+    pollfd fd{wl_display_get_fd(m_Display), POLLIN, 0};
+    // Do not arm a Wayland read across the wait. SDL owns the same connection
+    // and must be able to read and dispatch independently.
+    const int result = ppoll(&fd, 1, &timeout, nullptr);
+    return result == 0 || (result > 0 && (fd.revents & POLLIN) &&
+                           !(fd.revents & (POLLERR | POLLHUP | POLLNVAL))) ||
+           (result < 0 && errno == EINTR);
 }
 
 bool WaylandFeedback::pollPainted(uint64_t& id, Ns& observed)

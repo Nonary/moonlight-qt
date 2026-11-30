@@ -1662,6 +1662,13 @@ bool PlVkRenderer::waitForScheduledPresentSlot()
             std::this_thread::sleep_for(std::chrono::microseconds(std::min(sleepUs, giveUpUs - nowUs)));
         }
         else {
+#ifdef HAS_WAYLAND
+            const auto waitUs = std::min<uint64_t>(1000, giveUpUs - nowUs);
+            if (m_WaylandFullRefreshPresent && m_PresentationFeedback &&
+                    m_PresentationFeedback->waitForEvents(unsigned(waitUs))) {
+                continue;
+            }
+#endif
             SDL_Delay(1);
         }
     }

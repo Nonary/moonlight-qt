@@ -33,6 +33,10 @@ public:
     void clear();
     bool poll(Feedback& result);
     bool pollPainted(uint64_t& id, Ns& observed);
+    // Bounded readability hint. SDL may read the shared display first, so
+    // always check our private event queue after this wait. Returns false
+    // when the caller should fall back to a timer.
+    bool waitForEvents(unsigned timeoutUs) const;
 private:
     struct Pending {
         WaylandFeedback* owner;

@@ -134,6 +134,10 @@ int main()
         assert(!collector.poll(result) && server.commits == 0);
         assert(!collector.pollPainted(paintedId, paintObserved));
         wl_surface_commit(surface);
+        assert(wl_display_flush(display) >= 0);
+        const auto beforeWait = LiGetMicroseconds();
+        assert(collector.waitForEvents(1000000));
+        assert(LiGetMicroseconds() - beforeWait < 1000000);
         result = receive();
         assert(collector.pollPainted(paintedId, paintObserved) && paintedId == 41);
         assert(paintObserved > 0 && paintObserved <= result.observed);

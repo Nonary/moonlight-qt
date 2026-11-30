@@ -1756,6 +1756,11 @@ the compositor admits it. At full refresh, qualified Ultra Low Latency can
 claim and prepare one frame in an offscreen target while the previous commit
 waits for paint. Swapchain acquisition and submission still wait for admission.
 Without a valid offscreen target, admission precedes frame selection.
+The compositor-paced Wayland controller omits software phase retiming
+because this path commits for the next available repaint. Its adaptive input
+buffer and native feedback remain active. Socket readability can wake a
+bounded admission wait early. SDL may consume the socket first, so the
+renderer still checks its private queue after the timeout.
 Gamescope uses a zero target and still tracks the present ID. Mesa Wayland uses
 an immediately eligible timestamp because a zero target would make Mesa
 extrapolate the refresh timing.
