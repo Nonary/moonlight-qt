@@ -2823,7 +2823,7 @@ ApplicationWindow {
         QVERIFY(!root->activeFocusItem()->property("settingsLabel").toString().isEmpty());
         QQuickItem* vsyncSetting = nullptr;
         for (auto* item : root->findChildren<QQuickItem*>())
-            if (item->isVisible() && item->property("settingsLabel").toString() == "Allow Tearing") { vsyncSetting = item; break; }
+            if (item->isVisible() && item->property("settingsLabel").toString() == "V-Sync") { vsyncSetting = item; break; }
         QVERIFY(vsyncSetting);
         vsyncSetting->forceActiveFocus();
         auto* vsyncRow=root->activeFocusItem();

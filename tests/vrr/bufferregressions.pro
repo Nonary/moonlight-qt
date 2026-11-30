@@ -61,4 +61,5 @@ HEADERS += \
     $$PWD/../../app/streaming/video/ffmpeg-renderers/pacer/vrr/receivedriftclock.h \
     $$PWD/../../app/streaming/video/ffmpeg-renderers/pacer/vrr/rollingquantile.h \
     $$PWD/../../app/streaming/video/ffmpeg-renderers/pacer/vrr/sourcegapsmoothing.h \
+    $$PWD/../../app/streaming/video/ffmpeg-renderers/pacer/vrr/refreshslots.h \
     $$PWD/../../app/streaming/video/ffmpeg-renderers/pacer/vrr/vrrtimingcontroller.h

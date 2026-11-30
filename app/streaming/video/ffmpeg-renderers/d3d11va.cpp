@@ -765,8 +765,13 @@ bool D3D11VARenderer::initialize(PDECODER_PARAMETERS params)
     BOOL supportsTearing = FALSE;
     const bool preferTearing = !params->enableVsync && SUCCEEDED(m_Factory->CheckFeatureSupport(
         DXGI_FEATURE_PRESENT_ALLOW_TEARING, &supportsTearing, sizeof(supportsTearing))) && supportsTearing;
-    m_CompositionRequested = DxgiWaitable::compositionRequested(params->enableVrr, params->ultraLowLatencyVrr,
-        preferTearing, qgetenv("MOONLIGHT_VRR_COMPOSITION").constData()) && D3D11CompositionPresenter::runtimeSupported();
+    const QByteArray compositionOverride = qgetenv("MOONLIGHT_VRR_COMPOSITION");
+    m_CompositionRequested = (params->enableVrr && params->vrrDisplay && params->enableVsync ?
+        DxgiWaitable::vrrCompositionRequested(params->frameRate, params->vrrDisplayRefreshHz,
+                                              compositionOverride.constData()) :
+        DxgiWaitable::compositionRequested(params->enableVrr, params->ultraLowLatencyVrr,
+                                           preferTearing, compositionOverride.constData())) &&
+        D3D11CompositionPresenter::runtimeSupported();
 
     // First try the adapter corresponding to the display where our window resides.
     // This will let us avoid a copy if the display GPU has the required decoder.
@@ -3418,7 +3423,9 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
     // neither missing statistics nor a CPU spacing floor proves blank.
     // Never spin for blank or disable this guard after observation failures.
     const bool latchedPresentation = D3D11PresentPolicy::latch(
-        request.latchedPresentation, m_VrrSyncFlips || m_DecoderParams.enableVsync, request.flipProtectionWindowUs,
+        request.latchedPresentation,
+        m_VrrSyncFlips || (m_DecoderParams.enableVsync && !m_DecoderParams.vrrDisplay),
+        request.flipProtectionWindowUs,
         [&]() -> D3D11PresentPolicy::FlipObservation {
             D3D11PresentPolicy::FlipObservation observation;
             feedback.flipProtectionChecked = true;

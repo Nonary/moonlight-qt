@@ -349,7 +349,10 @@ bool vrrCaptureDefaultsControllerFieldToZero(const QString& name)
            name == QStringLiteral("playout_interval_release_tau_us") ||
            name == QStringLiteral("playout_interval_taper_hold_us") ||
            name == QStringLiteral("playout_reseed_nominal_target") ||
-           name == QStringLiteral("playout_delay_start_seed_valid");
+           name == QStringLiteral("playout_delay_start_seed_valid") ||
+           // Captures before fixed refresh shared the buffer were VRR or
+           // tearing sessions; their refresh-slot policy is off.
+           name == QStringLiteral("fixed_refresh_slots");
 }
 
 QStringList vrrReplayParameterNames()
@@ -652,6 +655,9 @@ bool validateVrrTimingParameters(const VrrTimingParameters& value,
     }
     if (value.playoutOffsetSendSpanNormalization > 1) {
         return fail("playout_offset_send_span_normalization must be 0 or 1");
+    }
+    if (value.fixedRefreshSlots > 3) {
+        return fail("fixed_refresh_slots must be in 0..3");
     }
     if (value.preparationInitialSampleExcluded > 2) {
         return fail("preparation_initial_sample_excluded must be in 0..2");

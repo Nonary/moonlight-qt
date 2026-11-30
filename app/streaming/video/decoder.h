@@ -95,6 +95,9 @@ typedef struct _DECODER_PARAMETERS {
     bool enableVsync;
     // The current output and renderer may qualify for native adaptive presentation.
     bool enableVrr;
+    // The VRR setting with V-Sync: the display follows each submission. When
+    // false with V-Sync, presentation is synchronized to fixed refreshes.
+    bool vrrDisplay = false;
     bool ultraLowLatencyVrr = false;
     // Select the VRR-capable renderer without activating VRR presentation.
     // Used by the startup probe so negotiated color policy matches playback.

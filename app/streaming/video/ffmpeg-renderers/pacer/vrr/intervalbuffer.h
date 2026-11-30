@@ -122,6 +122,8 @@ public:
         bool initialCalibrationComplete = false;
         uint64_t calibrationCoverageUs = 0, calibrationSamples = 0;
         bool inputPercentileEnabled = false;
+        // Fixed refresh: intervals are scored on the refresh each frame shows on.
+        bool refreshQuantized = false;
         InputGoalBuffer::Stats inputPercentile;
         Update update;
         uint64_t lastGrowthAtUs = 0, lastGrowthUs = 0;

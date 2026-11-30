@@ -789,7 +789,8 @@ public:
         return supported;
     }}
 
-    bool alwaysSynchronizesAdaptivePresent() const override { return true; }
+    // VRR flips each drawable as presented; fixed refresh waits for a refresh.
+    bool alwaysSynchronizesAdaptivePresent() const override { return !m_VrrDisplay; }
 
     bool canLatchAdaptivePresent() const override
     {
@@ -1054,7 +1055,9 @@ public:
         m_Window = params->window;
         m_VrrEnabled = params->enableVrr && params->enableVsync && !params->testOnly;
         m_FixedVsyncEnabled = params->enableVsync;
-        m_UseMinimumDuration = params->ultraLowLatencyVrr;
+        m_VrrDisplay = params->vrrDisplay && params->enableVsync;
+        // VRR presents after the panel's minimum interval, as it always has.
+        m_UseMinimumDuration = m_VrrDisplay || params->ultraLowLatencyVrr;
         m_DisplayTiming = queryMacDisplayTiming(m_Window);
         m_FrameRateRange = CAFrameRateRangeMake(params->frameRate, params->frameRate, params->frameRate);
 
@@ -1406,6 +1409,7 @@ private:
     bool m_VrrEnabled;
     bool m_VrrSuspended;
     bool m_UseMinimumDuration = false;
+    bool m_VrrDisplay = false;
     bool m_FixedVsyncEnabled;
     bool m_RendererFailed;
     QString m_CalibrationIdentity;

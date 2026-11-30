@@ -112,18 +112,31 @@ uint64_t intervalQualityToleranceUs(const VrrTimingParameters& parameters)
 std::string vrrCalibrationPolicy(const VrrTimingParameters& parameters)
 {
     std::string result;
+    // Fields added after a policy shipped stay out of the identity while
+    // they hold their default, so earlier VRR calibration remains valid.
 #define VRR_CALIBRATION_PARAMETER(type, jsonName, memberName, defaultValue) \
-    result += "\n" #jsonName "="; \
-    result += std::to_string(parameters.memberName);
+    if (std::string(#jsonName) != "fixed_refresh_slots" || parameters.memberName != defaultValue) { \
+        result += "\n" #jsonName "="; \
+        result += std::to_string(parameters.memberName); \
+    }
     VRR_TIMING_PARAMETER_FIELDS(VRR_CALIBRATION_PARAMETER)
 #undef VRR_CALIBRATION_PARAMETER
     return result;
 }
 
 VrrTimingParameters vrrTimingParametersForSession(
-    const VrrSessionConfig& config, bool nativeSynchronizedPresentation,
+    const VrrSessionConfig& sessionConfig, bool nativeSynchronizedPresentation,
     bool nativeScheduledPresentation, bool allowUnlatchedTearing)
 {
+    // A fixed-refresh compositor shows each frame on a whole refresh and
+    // absorbs any timing inside the refresh window. Source-cadence retiming
+    // there cannot smooth what reaches the screen; it only costs a refresh
+    // when it moves a frame past the compositor's cutoff. Frame Pacing is
+    // one frame per refresh instead, and the playout buffer is whole
+    // refreshes of lead (RefreshSlots). VRR keeps its own policy unchanged.
+    const bool fixedRefresh = sessionConfig.fixedRefresh && nativeSynchronizedPresentation;
+    VrrSessionConfig config = sessionConfig;
+    if (fixedRefresh) config.smoothFrameTiming = false;
     // Present on a tracked source cadence plus a learned delay. The readiness
     // reserve, its per-frame slewing, and every phase re-anchor are off on this
     // path: they each moved the target between frames the source had spaced
@@ -405,6 +418,14 @@ VrrTimingParameters vrrTimingParametersForSession(
         parameters.playoutSmoothingReserveReleaseUsPerSecond = 0;
         parameters.playoutSmoothingResetSlewUs = 0;
     }
+    if (fixedRefresh) {
+        parameters.fixedRefreshSlots = nativeScheduledPresentation ? 2 :
+            sessionConfig.smoothFrameTiming ? 1 : 3;
+        // Replacement sheds phase measured against sub-refresh targets. The
+        // refresh plan releases whole refreshes of lead itself.
+        parameters.playoutCeilingPhaseReplacement = 0;
+        parameters.playoutCatchupPerMille = 0;
+    }
     return parameters;
 }
 
@@ -451,7 +472,23 @@ void VrrTimingController::reset()
     m_ReadinessFloorUpdatedUs = 0;
     m_CleanSpacingFrames = 0;
     m_PhaseErrorFrames = 0;
+    configureRefreshSlots();
+    m_RefreshSlots.resetGrid();
+    m_FixedRefreshSubmissions = {};
+    m_FixedRefreshSubmissionNext = 0;
+    m_FixedRefreshLastDisplayUs = 0;
+    m_FixedRefreshLastDisplayId = 0;
     clearTimeline(false);
+}
+
+void VrrTimingController::configureRefreshSlots()
+{
+    Vrr13::RefreshSlots::Config refreshConfig;
+    refreshConfig.periodUs = m_Parameters.fixedRefreshSlots != 0 ? m_DisplayPeriodUs : 0;
+    refreshConfig.targetPerMillion = m_Parameters.playoutOnTimeTargetPerMillion;
+    refreshConfig.windowUs = std::max<uint64_t>(m_Parameters.playoutReadinessWindowUs, 1000000);
+    refreshConfig.framePacing = m_Parameters.fixedRefreshSlots == 1;
+    m_RefreshSlots.configure(refreshConfig);
 }
 
 void VrrTimingController::rebase()
@@ -462,6 +499,8 @@ void VrrTimingController::rebase()
 
 void VrrTimingController::clearTimeline(bool retainLearnedBudgets)
 {
+    m_RefreshSlots.breakSequence();
+    m_FixedRefreshIntendedValid = false;
     const uint64_t previousReadinessDemandUs = m_ReadinessDemandUs;
     const uint64_t previousAppliedReadinessReserveUs =
         m_AppliedReadinessReserveUs;
@@ -1762,6 +1801,36 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
     else {
         resetCadenceSmoothing();
     }
+    if (m_Parameters.fixedRefreshSlots != 0) {
+        // Score against the source cadence rounded to whole refreshes.
+        m_Pending.fixedRefreshSourceIntervalUs = timestampPlayout && !rebased && !reseedPhase &&
+            cadence.eligible && !cadence.phaseDiscontinuity && !cadence.sourceRateChanged &&
+            cadence.frameDelta == 1 ? cadence.intervalUs : 0;
+        if (m_Parameters.fixedRefreshWorkerPaced()) {
+            // The frame goes to the compositor as soon as it is ready, held
+            // only until its predecessor's refresh with Frame Pacing. Its
+            // deadline is the cutoff of the refresh it is planned on.
+            const auto plan = m_RefreshSlots.plan(readyTargetUs, decision.sourceTimeUs, nowUs);
+            decision.trajectory.resyncRecommended = plan.valid &&
+                plan.release != Vrr13::RefreshSlots::Release::None;
+            decision.replacementWaitUs = 0;
+            if (plan.valid) {
+                decision.targetUs = std::max(plan.holdUntilUs, nowUs);
+                decision.originalTargetUs = plan.cutoffUs;
+                decision.requestedPhaseTargetUs = decision.targetUs;
+                decision.renderStartUs = std::min(decision.renderStartUs, nowUs);
+                decision.playoutDelayUs = plan.standingUs;
+                decision.presentationFloorPushUs = 0;
+                decision.recoveryAddedUs = 0;
+                decision.originalScanoutUs = plan.refreshUs;
+                decision.predictedScanoutUs = plan.refreshUs;
+                decision.latchedPresentation = true;
+                if (decision.trajectory.resyncRecommended)
+                    decision.replacementWaitUs = std::max<uint64_t>(1, plan.replacementWaitUs);
+                m_Pending.smoothness.intended = plan.cutoffUs;
+            }
+        }
+    }
     return decision;
 }
 
@@ -2684,10 +2753,40 @@ void VrrTimingController::noteSubmission(bool submitted, bool cancelled,
         const bool taperRelease = m_Parameters.playoutIntervalReleaseTauUs && belowCeiling;
         const uint64_t intervalHoldUs = taperRelease && m_Parameters.playoutIntervalTaperHoldUs ?
             m_Parameters.playoutIntervalTaperHoldUs : m_Parameters.playoutMeanMissHoldUs;
+        uint64_t intervalIntendedUs = m_Pending.intervalIntendedUs;
+        uint64_t intervalSubmittedUs = submissionUs;
+        bool intervalSampleValid = true;
+        if (m_Parameters.fixedRefreshSlots != 0) {
+            // Fixed refresh: score the refresh each frame shows on against the
+            // source cadence rounded to refreshes. Handoff timing inside a
+            // refresh window is absorbed by the compositor and costs nothing.
+            const bool presented = submitted && !cancelled;
+            const uint64_t shownUs = m_Parameters.fixedRefreshWorkerPaced() ?
+                m_RefreshSlots.observeSubmission(presented, enqueueUs, ready,
+                    enqueueUs ? enqueueUs : m_Pending.inputObservationUs) :
+                presented ? m_RefreshSlots.observeUnplanned(enqueueUs) : 0;
+            if (shownUs) {
+                const uint64_t periodUs = m_RefreshSlots.periodUs();
+                const uint64_t sourceUs = m_Pending.fixedRefreshSourceIntervalUs;
+                const uint64_t steps = sourceUs ? std::max<uint64_t>(1, (sourceUs + periodUs / 2) / periodUs) : 0;
+                m_FixedRefreshIntendedUs = steps && m_FixedRefreshIntendedValid ?
+                    saturatingAdd(m_FixedRefreshIntendedUs, steps * periodUs) : shownUs;
+                m_FixedRefreshIntendedValid = true;
+                intervalIntendedUs = m_FixedRefreshIntendedUs;
+                intervalSubmittedUs = shownUs;
+            }
+            else {
+                // Before the refresh grid is known there is no visible
+                // outcome to score; CPU handoff spacing is not one.
+                m_FixedRefreshIntendedValid = false;
+                intervalSampleValid = false;
+            }
+        }
         {
-            m_IntervalBuffer.observe({m_Pending.smoothness.frame, m_Pending.intervalIntendedUs,
-                submissionUs, deadline, ready, p.applied,
-                submitted && !cancelled && m_Pending.intervalValid && m_Pending.hasPreparationDuration,
+            m_IntervalBuffer.observe({m_Pending.smoothness.frame, intervalIntendedUs,
+                intervalSubmittedUs, deadline, ready, p.applied,
+                submitted && !cancelled && m_Pending.intervalValid && m_Pending.hasPreparationDuration &&
+                    intervalSampleValid,
                 p.eligible,
                 serialServiceUs, p.decoderQueue, m_Pending.intervalSpacingFloorUs,
                 m_Pending.smoothedRtpSlotUs,
@@ -2903,8 +3002,43 @@ const Vrr13::SmoothnessFeedback& VrrTimingController::activeSmoothnessFeedback(u
         m_SubmissionSmoothness : m_NativeSmoothness;
 }
 
+void VrrTimingController::noteFixedRefreshPresentation(const Vrr13::PresentationObservation& observation)
+{
+    if (observation.submitted && observation.idValid) {
+        m_FixedRefreshSubmissions[m_FixedRefreshSubmissionNext++ % m_FixedRefreshSubmissions.size()] =
+            {observation.id, observation.submission, 0};
+    }
+    if (!observation.sampleValid || !observation.sampleTime || observation.uncertainty > 500) return;
+    const auto kind = observation.timeKind;
+    if (kind != Vrr13::PresentationTimeKind::DisplayEvent &&
+            kind != Vrr13::PresentationTimeKind::DisplayEstimate &&
+            kind != Vrr13::PresentationTimeKind::RefreshReference) return;
+    // Every report is a refresh instant on the display's grid.
+    m_RefreshSlots.observeRefresh(observation.sampleTime);
+    // A refresh reference is not tied to one of our frames. A frame's own
+    // report also bounds the compositor's cutoff.
+    if (kind == Vrr13::PresentationTimeKind::RefreshReference || !observation.sampleId ||
+            (m_FixedRefreshLastDisplayId && observation.sampleId <= m_FixedRefreshLastDisplayId)) return;
+    // Whether the refresh before this one showed the predecessor decides
+    // between a missed cutoff and a queued frame; unknown is neither.
+    uint64_t predecessorDisplayUs = 0;
+    for (const auto& submission : m_FixedRefreshSubmissions) {
+        if (submission.id + 1 == observation.sampleId) predecessorDisplayUs = submission.displayUs;
+    }
+    for (auto& submission : m_FixedRefreshSubmissions) {
+        if (submission.id == observation.sampleId && submission.submissionUs) {
+            submission.displayUs = observation.sampleTime;
+            m_RefreshSlots.observePresented(submission.submissionUs, observation.sampleTime, predecessorDisplayUs);
+            break;
+        }
+    }
+    m_FixedRefreshLastDisplayId = observation.sampleId;
+    m_FixedRefreshLastDisplayUs = observation.sampleTime;
+}
+
 void VrrTimingController::notePresentation(const Vrr13::PresentationObservation& observation)
 {
+    if (m_Parameters.fixedRefreshSlots != 0) noteFixedRefreshPresentation(observation);
     // Production retains native cadence as diagnostic evidence. schedule()
     // ignores this model's lead/floor; buffer growth uses client submission
     // intervals with readiness attribution, independently of display feedback.
@@ -3795,6 +3929,9 @@ uint64_t VrrTimingController::latencyFixDelayLimitUs() const
 
 uint64_t VrrTimingController::playoutDelayCapUs() const
 {
+    // Fixed refresh buffers in whole refreshes (RefreshSlots). A sub-refresh
+    // delay is either absorbed by the compositor or costs a whole refresh.
+    if (m_Parameters.fixedRefreshSlots != 0) return 0;
     if (m_Parameters.playoutDelayCapSourcePeriodPerMille != 0) {
         const uint64_t capPeriodUs =
             m_Parameters.playoutDelayCapUsesObservedPeriod != 0 ?

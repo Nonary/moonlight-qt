@@ -125,14 +125,9 @@ VrrPacingWorker::VrrPacingWorker(IVrrFramePresenter* presenter,
     m_CompositorCadence(m_NativeScheduledPresentation ? presenter->compositorCadence() : VrrCompositorCadence::Disabled),
     m_TimingController(std::make_unique<VrrTimingController>(
         m_Config, m_CanLatchPresentation, [&] {
-            auto timingConfig = m_Config;
-            if (m_CompositorCadence == VrrCompositorCadence::WaylandFrameCallback) {
-                // This path commits for the next repaint as soon as the image and
-                // slot are ready. Do not feed an unused software retiming into
-                // the adaptive buffer's readiness model and interval score.
-                timingConfig.smoothFrameTiming = false;
-            }
-            auto parameters = vrrTimingParametersForSession(timingConfig,
+            // Fixed refresh disables source retiming in the session policy
+            // (the compositor paces it); VRR keeps its smoothing preference.
+            auto parameters = vrrTimingParametersForSession(m_Config,
                 m_NativeSynchronizedPresentation, m_NativeScheduledPresentation);
             if (m_NativeScheduledPresentation && presenter->keepsNewestQueuedFrame()) {
                 parameters.playoutQueueFrames = 1;

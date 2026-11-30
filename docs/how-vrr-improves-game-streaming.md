@@ -114,7 +114,7 @@ The tolerance deadline is the scheduled presentation time plus the configured la
 
 ### Display synchronization
 
-Moonlight uses the adaptive buffer on fixed-refresh and VRR displays. With **Allow Tearing** off, the presenter synchronizes frames with the display. With it on, a supported renderer can show a due frame during the current scanout. Parts of two frames may be visible in one refresh.
+Moonlight uses the adaptive buffer on fixed-refresh and VRR displays. With **V-Sync** on and **VRR** enabled, frames are presented as they arrive and the display follows them. With V-Sync on a fixed-refresh display, each frame is placed on a whole refresh: timing inside a refresh is left to the compositor, and the buffer holds a whole refresh of lead only while frames need it. With V-Sync off, a supported renderer can show a due frame during the current scanout. Parts of two frames may be visible in one refresh.
 
 The **VRR** setting changes the maximum FPS preset. A 120 Hz display switches between 120 and 116 FPS, and a 144 Hz display switches between 144 and 138 FPS. Explicit frame rates are preserved. **Ultra Low Latency** requests native low-latency presentation when the active renderer and output support it.
 

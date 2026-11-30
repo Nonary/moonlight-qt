@@ -313,7 +313,8 @@ bool Session::chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
                             bool enableVrr, bool preferVrrRenderer, int vrrDisplayRefreshHz,
                             bool smoothVrrFrameTiming,
                             bool gamescopeMailbox, int vrrLatencyMode, bool gamescopeRepaint,
-                            VrrTimingOptions vrrTimingOptions, bool ultraLowLatencyVrr)
+                            VrrTimingOptions vrrTimingOptions, bool ultraLowLatencyVrr,
+                            bool vrrDisplay)
 {
     DECODER_PARAMETERS params = {};
 
@@ -330,6 +331,7 @@ bool Session::chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
     params.window = window;
     params.enableVsync = enableVsync;
     params.enableVrr = enableVrr;
+    params.vrrDisplay = enableVrr && vrrDisplay;
     params.ultraLowLatencyVrr = ultraLowLatencyVrr;
     // Playback already sets enableVrr; the probe uses preferVrrRenderer alone so
     // it can match that renderer/color policy without starting VRR presentation.
@@ -706,6 +708,12 @@ void Session::qualifyPresentation(SDL_Window* window, int refresh)
         settings.effectiveWindowMode != StreamingPreferences::WM_WINDOWED;
     settings.preferNativePresenter = settings.preferNativePresenter && fullscreen && timing.supportsVariableRefresh();
 #endif
+    // The VRR setting describes the display. With V-Sync and refresh headroom
+    // the session presents for variable refresh exactly as VRR sessions did
+    // before fixed refresh shared the adaptive buffer. Anything else with
+    // V-Sync presents on fixed refreshes.
+    settings.vrrDisplay = m_Preferences->enableVrr && settings.effectiveVsync &&
+        settings.preferNativePresenter;
     // The playback renderer qualifies the actual device and swapchain during initialization.
     settings.ultraLowLatencyVrr = settings.preferNativePresenter && settings.requestLowLatency &&
         (window == m_Window || StreamUtils::supportsUltraLowLatencyVrr(window, refresh, m_RequestedVideo.hdr));
@@ -871,6 +879,14 @@ bool Session::initialize(QQuickWindow* qtWindow)
         // https://github.com/moonlight-stream/moonlight-qt/issues/1218
         SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, shouldUseFullScreenSpaces ? "1" : "0");
     }
+
+    // SDL caches this hint when its Cocoa video driver starts. Adaptive-Sync
+    // presentation needs native fullscreen, including on an external display;
+    // the saved window preference or notch override must not select the older
+    // borderless path for a requested VRR session.
+    if (m_Preferences->enableVrr && m_Preferences->enableVsync) {
+        SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "1");
+    }
 #endif
 
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
@@ -934,6 +950,19 @@ bool Session::initialize(QQuickWindow* qtWindow)
         }
     }
     qualifyPresentation(testWindow, refresh);
+    if (m_PresentationSettings.vrrDisplay) {
+        // VRR uses adaptive presentation in borderless fullscreen. The saved
+        // window mode is never overwritten and applies to other sessions.
+        m_PresentationSettings.effectiveWindowMode = StreamingPreferences::WM_FULLSCREEN_DESKTOP;
+        m_IsFullScreen = true;
+    }
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Presentation: V-Sync %s, %s, %d FPS at %d Hz, Frame Pacing %s",
+                m_PresentationSettings.effectiveVsync ? "on" : "off",
+                m_PresentationSettings.vrrDisplay ? "variable refresh" :
+                    m_PresentationSettings.effectiveVsync ? "fixed refresh" : "tearing allowed",
+                m_StreamConfig.fps, refresh,
+                m_PresentationSettings.smoothVrrFrameTiming ? "on" : "off");
 
 #ifndef STEAM_LINK
     // Opt-in to all encryption features if we detect that the platform
@@ -1158,7 +1187,12 @@ bool Session::initialize(QQuickWindow* qtWindow)
         m_SupportedVideoFormats.deprioritizeByMask(~VIDEO_FORMAT_MASK_10BIT);
     }
 
-    switch (m_PresentationSettings.effectiveWindowMode)
+    if (m_PresentationSettings.vrrDisplay) {
+        // Do not overwrite the saved mode, but always create a VRR session's
+        // streaming window in the compatible borderless mode.
+        m_FullScreenFlag = SDL_WINDOW_FULLSCREEN_DESKTOP;
+    }
+    else switch (m_PresentationSettings.effectiveWindowMode)
     {
     default:
         // Normally we'd default to fullscreen desktop when starting in windowed
@@ -1195,7 +1229,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
     // HACK: Using a full-screen window breaks mouse capture on the Pi's LXDE
     // GUI environment. Force the session to use windowed mode (which won't
     // really matter anyway because the MMAL renderer always draws full-screen).
-    if (qgetenv("DESKTOP_SESSION") == "LXDE-pi") {
+    if (!m_PresentationSettings.vrrDisplay && qgetenv("DESKTOP_SESSION") == "LXDE-pi") {
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Forcing windowed mode on LXDE-Pi");
         m_FullScreenFlag = 0;
@@ -2266,7 +2300,8 @@ void Session::start()
             {"requested_fps", m_StreamConfig.fps},
             {"bitrate_kbps", m_StreamConfig.bitrate},
             {"below_refresh_preset", m_Preferences->enableVrr},
-            {"allow_tearing", !m_PresentationSettings.effectiveVsync},
+            {"vsync", m_PresentationSettings.effectiveVsync},
+            {"vrr_display", m_PresentationSettings.vrrDisplay},
             {"vrr_qualified", m_PresentationSettings.hostAdaptiveHint},
             {"display_refresh_hz", m_PresentationSettings.refreshRate},
             {"latency_mode", m_PresentationSettings.vrrLatencyMode},
@@ -2807,7 +2842,8 @@ void Session::exec()
                                m_PresentationSettings.vrrLatencyMode,
                                m_PresentationSettings.gamescopeRepaint,
                                m_PresentationSettings.vrrTimingOptions,
-                               m_PresentationSettings.preferNativePresenter && m_PresentationSettings.ultraLowLatencyVrr)) {
+                               m_PresentationSettings.preferNativePresenter && m_PresentationSettings.ultraLowLatencyVrr,
+                               m_PresentationSettings.vrrDisplay)) {
                 SDL_UnlockMutex(m_DecoderLock);
                 SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                              "Failed to recreate decoder after reset");

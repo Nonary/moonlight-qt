@@ -334,6 +334,7 @@ void VrrReplayConfigTest::reseedNominalTargetPolicy()
     VrrTimingParameters historical;
     QCOMPARE(historical.playoutReseedNominalTarget, uint64_t(0));
     QVERIFY(vrrCaptureDefaultsControllerFieldToZero("playout_reseed_nominal_target"));
+    QVERIFY(vrrCaptureDefaultsControllerFieldToZero("fixed_refresh_slots"));
     QVERIFY(!vrrCaptureDefaultsControllerFieldToZero("playout_offset_reseed_frames"));
 
     const auto current = vrrTimingParametersForSession(VrrSessionConfig{}, false, false);

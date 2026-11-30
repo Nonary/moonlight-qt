@@ -1416,7 +1416,11 @@ FocusScope {
                         model = createModel()
                         currentIndex = 0
 
-                        var savedWm = StreamingPreferences.windowMode
+                        // VRR sessions use borderless presentation, but the
+                        // saved window-mode preference is never overwritten.
+                        var savedWm = vrrForced ?
+                                          StreamingPreferences.WM_FULLSCREEN_DESKTOP :
+                                          StreamingPreferences.windowMode
                         for (var i = 0; i < model.count; i++) {
                              var thisWm = model.get(i).val;
                              if (savedWm === thisWm) {
@@ -1425,6 +1429,8 @@ FocusScope {
                              }
                         }
 
+                        // VRR skips activation to preserve the saved mode, but
+                        // the disabled control still needs its text measured.
                         recalculateWidth()
                     }
 
@@ -1434,8 +1440,10 @@ FocusScope {
                     }
 
                     id: windowModeComboBox
+                    property bool vrrForced: StreamingPreferences.enableVsync && StreamingPreferences.enableVrr
+                    onVrrForcedChanged: reinitialize()
                     visible: SystemProperties.hasDesktopEnvironment
-                    enabled: !SystemProperties.rendererAlwaysFullScreen
+                    enabled: !SystemProperties.rendererAlwaysFullScreen && !vrrForced
                     hoverEnabled: true
                     textRole: "text"
                     onActivated: {
@@ -1445,7 +1453,10 @@ FocusScope {
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
                     ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                    ToolTip.text: qsTr("Fullscreen generally provides the best performance, but borderless windowed may work better with features like macOS Spaces, Alt+Tab, screenshot tools, on-screen overlays, etc.")
+                    ToolTip.text: vrrForced ?
+                                      qsTr("Borderless windowed mode is required for active VRR streaming. Your saved display mode will be restored for non-VRR sessions.")
+                                    :
+                                      qsTr("Fullscreen generally provides the best performance, but borderless windowed may work better with features like macOS Spaces, Alt+Tab, screenshot tools, on-screen overlays, etc.")
                 }
                 }
 
@@ -1457,13 +1468,13 @@ FocusScope {
                         width: parent.width
                         id: vsyncCheck
                         hoverEnabled: true
-                        text: qsTr("Allow Tearing")
+                        text: qsTr("V-Sync")
                         font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
-                        checked: !StreamingPreferences.enableVsync
-                        onToggled: StreamingPreferences.enableVsync = !checked
+                        checked: StreamingPreferences.enableVsync
+                        onToggled: StreamingPreferences.enableVsync = checked
                         ToolTip.delay: 1000
                         ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                        ToolTip.text: qsTr("Allow a ready frame to appear during scanout when waiting for the next refresh would add latency.")
+                        ToolTip.text: qsTr("Disabling V-Sync allows sub-frame rendering latency, but it can display visible tearing")
                     }
 
                     ConsoleCheckBox {
@@ -1476,7 +1487,8 @@ FocusScope {
                         onToggled: StreamingPreferences.smoothVrrFrameTiming = checked
                         ToolTip.delay: 1000
                         ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                        ToolTip.text: qsTr("Smooth small variations in host frame timing. Turning this off follows host timestamps. The buffer still adapts to network and decode timing.")
+                        ToolTip.text: qsTr("With VRR, smooths small variations in host frame timing. On a fixed-refresh display, shows one frame per refresh and keeps a refresh of buffer only while frames need it; timing inside a refresh is left to the compositor.") + "\n\n" +
+                                      qsTr("Off follows host timestamps with VRR and hands each frame to the compositor as soon as it is ready on fixed refresh.")
                     }
 
                     ConsoleCheckBox {
@@ -1492,7 +1504,7 @@ FocusScope {
                         }
                         ToolTip.delay: 1000
                         ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                        ToolTip.text: qsTr("Use a below-refresh maximum frame rate, such as 116 FPS at 120 Hz. Custom rates are preserved.")
+                        ToolTip.text: qsTr("For a VRR display. With V-Sync, frames are presented as they arrive in borderless fullscreen, and the maximum frame rate becomes the below-refresh preset, such as 116 FPS at 120 Hz. Custom rates are preserved.")
                     }
 
                     Timer {
@@ -1528,7 +1540,7 @@ FocusScope {
                         onToggled: StreamingPreferences.ultraLowLatencyVrr = checked
                         ToolTip.delay: 1000
                         ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                        ToolTip.text: qsTr("Use native low-latency presentation where supported. Allow Tearing takes priority on outputs that can show a due frame sooner.")
+                        ToolTip.text: qsTr("Use native low-latency presentation where supported. With V-Sync off, tearing presentation takes priority on outputs that can show a due frame sooner.")
                     }
                 }
 

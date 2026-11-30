@@ -1,10 +1,17 @@
 # Streaming and VRR architecture
 
-Source baseline: shared frame pacing on top of `e77ff437`. Every Moonlight-owned
-decoded frame enters the adaptive input buffer. Fixed and variable refresh use
-the same controller. Frame Pacing enables source cadence smoothing. Allow
-Tearing applies at presentation, and the VRR preference selects the maximum
-FPS preset. Ultra Low Latency requests a qualified native presenter independently.
+Source baseline: shared frame pacing on top of `e77ff437`, with fixed-refresh
+refresh slots (`fix/fixed-refresh-slots`, 2026-11-30). Every Moonlight-owned
+decoded frame enters the adaptive buffer through one controller. V-Sync and
+the VRR setting decide how it meets the display. With V-Sync and the VRR
+setting on a display with refresh headroom, the session presents for variable
+refresh exactly as `e77ff437` did: same presenter selection, latch and
+synchronization classification, borderless window, calibration identity and
+startup reserve. With V-Sync on any other display, presentation is on fixed
+refreshes and the controller plans whole refreshes (section 9.1). V-Sync off
+presents at the buffered source deadline. The VRR setting also selects the
+below-refresh maximum FPS preset. Ultra Low Latency requests a qualified native
+presenter independently.
 The original Valve Steam Link SLVideo decoder owns its own external presentation.
 The opt-in Windows Composition gap refresh uses first-packet RTP timing and
 verified independent-flip feedback as described in section 10.4.
@@ -184,10 +191,11 @@ the live path records and which parts replay holds fixed.
 ### 3.1 Preferences are not proof of an active mode
 
 `StreamingPreferences` persists ordinary settings through `QSettings`.
-Allow Tearing defaults off and stores the inverse of the existing V-sync
-preference. Frame Pacing defaults on. The saved `smoothvrrframetiming` value
-takes precedence over a legacy `framepacing` setting. Turning smoothing off
-still leaves the adaptive buffer and its selected timing profile active.
+V-Sync defaults on. Frame Pacing defaults on. The saved `smoothvrrframetiming`
+value takes precedence over a legacy `framepacing` setting. With VRR, Frame
+Pacing smooths source cadence; on fixed refresh it keeps one frame per refresh
+(section 9.1). The adaptive buffer and its selected timing profile stay active
+either way. `--allow-tearing` remains a command-line alias of `--no-vsync`.
 
 Enabling the VRR preference replaces the maximum-refresh FPS preset with the
 existing below-refresh recommendation, such as 116 FPS at 120 Hz or 138 FPS at
@@ -196,6 +204,11 @@ values, per-game overrides and command-line FPS requests stay at the selected
 rate. Older settings without a preset marker infer the maximum from the saved
 rate and refresh preference. Automatic bitrate adjustment follows a changed
 maximum preset. The native presenter and Ultra Low Latency qualify separately.
+With V-Sync, the VRR setting also states that the display follows each
+submission: `PresentationSettings::vrrDisplay` requires it, V-Sync and a stream
+at or below the display refresh (and on macOS a variable-refresh screen). Such
+a session is created borderless, as before; the saved window mode is untouched
+and the window-mode setting shows it as locked.
 
 GUI launches snapshot resolution, frame rate, bitrate, and HDR for the selected
 host and game. Each unset field inherits its global preference. CLI launches
@@ -227,7 +240,7 @@ access, not debugfs or a separate service, and skips recovery if permissions or
 identity checks fail. Cancellation stops pending work; it cannot undo a reset
 already sent. Recovery results do not alter the normal presentation policy.
 
-The session snapshots window mode, tearing permission, smoothing, timing profile
+The session snapshots window mode, V-Sync, smoothing, timing profile
 and Ultra Low Latency. `qualifyPresentation()` reads the window's display
 refresh at launch and on decoder recreation. A stream at or below a known
 refresh can use a native adaptive presenter. Window mode and the negotiated
@@ -922,8 +935,9 @@ presenter also allows for exposed source displacement and the selected
 tolerance before replacing a frame just over one refresh late. Preparation,
 submission and display spacing can still add latency at zero reserve. The
 startup cache and replay parameters distinguish a saved zero
-from a missing seed, which uses the cold-start estimate. Fixed-renderer sessions
-and Gamescope sessions without confirmed VRR support and enablement use that
+from a missing seed, which uses the cold-start estimate. Only VRR display
+sessions use the startup cache. Fixed-refresh sessions, buffered renderers and
+Gamescope sessions without confirmed VRR support and enablement use that
 cold-start estimate and adapt during playback. A Wayland sandbox may hide the
 Gamescope XWayland properties. Separate calibration history can still load.
 Older recordings use their recorded lower bound and retain their original startup behavior.
@@ -1203,6 +1217,70 @@ reaches 99.98% at 3.5 ms. How far a real client's buffer sits above vrr18's is
 set by its own tail. None of this is a live or optical measurement, and no
 capture from the reporting client was available to replay.
 
+### 9.1 Fixed refresh: refresh slots
+
+A fixed-refresh compositor latches a frame at a cutoff before each refresh and
+shows it on that refresh. Submission timing inside one refresh window never
+reaches the screen, and crossing a cutoff costs a whole refresh. The VRR
+buffer's sub-refresh delay and source retiming therefore cannot smooth what is
+shown; they only add latency when they push a frame past a cutoff, and scoring
+CPU handoff spacing penalizes timing the compositor absorbs. With V-Sync on a
+display that is not a VRR display (`VrrSessionConfig::fixedRefresh`) and a
+synchronized presenter, `vrrTimingParametersForSession()` sets
+`fixed_refresh_slots` and turns off source retiming, catch-up and ceiling
+replacement. `playoutDelayCapUs()` is zero, so the interval buffer adds no
+sub-refresh delay.
+
+`Vrr13::RefreshSlots` (`refreshslots.h`) learns the refresh grid from every
+display report the presenter supplies (Wayland presentation events, Gamescope
+scanout estimates, DXGI refresh references), refining the period from the
+residuals. It bounds the compositor cutoff by the shortest lead that made its
+refresh and the longest that missed one with the previous refresh empty;
+reports are matched to their present IDs, and the prior is 2 ms. Until the grid
+is valid the frame is handed over as soon as it is ready and not scored.
+
+Worker-paced presenters (`fixed_refresh_slots` 1 or 3: Mailbox, Gamescope FIFO,
+DXGI flip, buffered FIFO) receive a refresh plan:
+
+- The frame's earliest refresh is the first whose cutoff follows its expected
+  readiness. Rendering starts immediately; nothing is retimed within a refresh.
+- With Frame Pacing (1), consecutive source frames keep consecutive refreshes
+  (the source interval rounded to refreshes). A frame waits only until its
+  predecessor's refresh, so a mailbox never replaces it and a FIFO never queues
+  two. Without Frame Pacing (3) the frame goes to the compositor when ready.
+- A late frame lands on a later refresh. The frames after it then carry a whole
+  refresh of standing lead. That lead is kept while frames that needed it, the
+  handoff after any hold included, exceed half the timing target's allowance
+  over the score history; otherwise one frame is dropped for its successor,
+  which takes that refresh. A late frame whose successor can make its refresh
+  is likewise dropped instead of creating lead, as a mailbox would. No release
+  happens within two seconds of a frame that needed lead or before two seconds
+  of evidence, so a phase near a cutoff does not trade one refresh for
+  repeated misses.
+- The decision's original target is the planned refresh's cutoff, so HUD
+  lateness means a frame missed its refresh. Its playout delay reports the
+  standing lead, which also extends the stale-frame horizon.
+
+Compositor-paced and natively scheduled presenters (`fixed_refresh_slots` 2,
+Ultra Low Latency FIFO) keep their admission pacing; only scoring changes.
+In every mode the interval score compares the refresh each frame lands on with
+the source interval rounded to refreshes, so the pacing and client-timing
+scores count repeats and skips, not handoff jitter. The HUD labels this score
+"refresh slots". Dropped frames are reported separately, as on VRR.
+
+Evidence (`tests/vrr/tst_fixedrefresh.cpp`, 120 FPS on fixed 120 Hz, mailbox and
+FIFO, three profiles, eight display phases, a compositor cutoff 1.8 ms before
+each refresh): against the unified buffer that ran fixed refresh before this
+change, refresh slots with Frame Pacing showed no disturbances in any clean,
+handoff-jitter, delivery-jitter, bunched or slow-preparation input, scored
+99.98-100% where the unified buffer scored 90-95% under jitter the screen did
+not show, and used less latency wherever the unified buffer was also free of
+disturbances (FIFO Smooth clean: 11.9 versus 20.2 ms). A 4 ms late frame every
+5 s costs Balanced and Low Latency one disturbance each at base latency,
+inside their allowance; Smooth keeps a refresh of lead. 200 ppm source drift
+costs one or two disturbances per slipped refresh. These are simulations
+of a compositor model, not live or optical measurements.
+
 ## 10. Windows D3D11 mechanics and native synchronization
 
 ### 10.1 Eligibility and GPU synchronization
@@ -1312,7 +1390,8 @@ measurement of total GPU execution time.
 
 ### 10.2 Native Present parameters and telemetry
 
-The synchronized DXGI path uses `Present(1, 0)`. With Allow Tearing and a
+The synchronized DXGI path uses `Present(1, 0)`. A VRR display session flips
+without the fixed-refresh latch, as before. With V-Sync off and a
 qualified tearing flip chain, DXGI uses `Present(0, DXGI_PRESENT_ALLOW_TEARING)`
 at the buffered source deadline. The ordinary buffered D3D11 draw path also
 uses the requested interval and the flags supported by its chain. The native
@@ -1392,10 +1471,12 @@ for that claim.
 
 ### 10.4 Composition presentation and display timing
 
-Windows D3D11 uses Composition when Ultra Low Latency is selected and the
-surface supports the presentation manager and independent flip. This applies at
-full and below-refresh rates. Allow Tearing takes precedence when DXGI can
-present immediately. `MOONLIGHT_VRR_COMPOSITION=0` keeps the DXGI path for
+A VRR display session uses Composition for a stream below the display refresh,
+as it did before fixed refresh shared the buffer (`MOONLIGHT_VRR_COMPOSITION=1`
+forces it). Otherwise Windows D3D11 uses Composition when Ultra Low Latency is
+selected and the surface supports the presentation manager and independent
+flip, at full and below-refresh rates. V-Sync off takes precedence when DXGI
+can present immediately. `MOONLIGHT_VRR_COMPOSITION=0` keeps the DXGI path for
 diagnostics. Startup logs identify the selected presenter and any setup fallback.
 
 The renderer checks the actual OS version using `RtlGetVersion` (including
@@ -1700,10 +1781,14 @@ physical VRR, GPU state changes or calibration quality. Matched Deck runtime
 validation remains required; backend/present-mode calibration caches are preserved
 and must not be cross-seeded from Immediate into Mailbox.
 
-Linux prefers the Vulkan frontend for an eligible display. With Allow Tearing,
-the surface first tries Immediate and then FIFO Relaxed. For synchronized
-presentation, desktop surfaces prefer Mailbox when available. Gamescope can
-use Mailbox or its compatible FIFO path. An unsupported native route still
+Linux prefers the Vulkan frontend for an eligible display. A VRR display with
+V-Sync keeps the selection it had before fixed refresh shared the buffer:
+Immediate first on Gamescope and X11/KMSDRM, Mailbox on desktop Wayland, then
+Gamescope's Mailbox experiment or WSI FIFO. Such a presenter is synchronized
+only when natively scheduled. With V-Sync off, the surface first tries
+Immediate and then FIFO Relaxed. For fixed-refresh V-Sync, desktop surfaces
+prefer Mailbox when available, Gamescope uses Mailbox or its compatible FIFO
+path, and every latching mode is treated as synchronized. An unsupported native route still
 uses the shared buffer with the ordinary Vulkan swapchain.
 
 Ultra Low Latency probes a timed FIFO swapchain on Gamescope WSI or desktop
@@ -1757,8 +1842,10 @@ the compositor admits it. At full refresh, qualified Ultra Low Latency can
 claim and prepare one frame in an offscreen target while the previous commit
 waits for paint. Swapchain acquisition and submission still wait for admission.
 Without a valid offscreen target, admission precedes frame selection.
-The compositor-paced Wayland controller omits software phase retiming
-because this path commits for the next available repaint. Its adaptive input
+On fixed refresh the compositor-paced Wayland controller omits software phase
+retiming because this path commits for the next available repaint (section
+9.1); a VRR display keeps its smoothing preference, and the offscreen
+preparation and socket wake apply only to fixed refresh. Its adaptive input
 buffer and native feedback remain active. Socket readability can wake a
 bounded admission wait early. SDL may consume the socket first, so the
 renderer still checks its private queue after the timeout.

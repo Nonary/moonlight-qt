@@ -1539,13 +1539,20 @@ void testSoftwareSmoothingFollowsNativeCadenceOwnership()
 
         VrrCompositorCadence compositorCadence() const override { return cadence; }
     };
+    // A VRR display keeps its smoothing whatever paces the commits, as it did
+    // before fixed refresh shared the buffer. Fixed refresh never retimes:
+    // the compositor owns cadence and scoring is refresh-quantized.
     struct Case {
         VrrCompositorCadence cadence;
+        bool fixedRefresh;
         uint64_t expectedSmoothing;
+        uint64_t expectedSlots;
     };
-    for (const Case& test : {Case{VrrCompositorCadence::WaylandFrameCallback, VrrSmoothingOff},
-                             Case{VrrCompositorCadence::GamescopeFifo, VrrSmoothingNativeToleranceBounded},
-                             Case{VrrCompositorCadence::Disabled, VrrSmoothingNativeToleranceBounded}}) {
+    for (const Case& test : {Case{VrrCompositorCadence::WaylandFrameCallback, false, VrrSmoothingNativeToleranceBounded, 0},
+                             Case{VrrCompositorCadence::GamescopeFifo, false, VrrSmoothingNativeToleranceBounded, 0},
+                             Case{VrrCompositorCadence::Disabled, false, VrrSmoothingNativeToleranceBounded, 0},
+                             Case{VrrCompositorCadence::WaylandFrameCallback, true, VrrSmoothingOff, 2},
+                             Case{VrrCompositorCadence::GamescopeFifo, true, VrrSmoothingOff, 2}}) {
         resetFakeClock();
         QTemporaryDir directory;
         expect(directory.isValid(), "cadence ownership fixture must create a trace directory");
@@ -1557,6 +1564,7 @@ void testSoftwareSmoothingFollowsNativeCadenceOwnership()
         auto config = enabledConfig();
         config.streamRateHz = 120;
         config.smoothFrameTiming = true;
+        config.fixedRefresh = test.fixedRefresh;
         PacerTelemetry telemetry;
         TrackedFrameLifetime lifetime;
         {
@@ -1571,7 +1579,11 @@ void testSoftwareSmoothingFollowsNativeCadenceOwnership()
         bool valid = false;
         const auto recorded = lines.value(1).split(',').value(index).toULongLong(&valid);
         expect(valid && recorded == test.expectedSmoothing,
-            "only the Wayland compositor-paced path should suppress unused software smoothing");
+            "only fixed refresh should suppress software smoothing, whatever paces the commits");
+        const auto slotsIndex = lines.value(0).split(',').indexOf("param_fixed_refresh_slots");
+        const auto refreshSlots = lines.value(1).split(',').value(slotsIndex).toULongLong(&valid);
+        expect(slotsIndex >= 0 && valid && refreshSlots == test.expectedSlots,
+            "a natively scheduled fixed-refresh presenter scores on refresh slots without a worker plan");
     }
 }
 

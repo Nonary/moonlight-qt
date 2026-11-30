@@ -353,8 +353,8 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     parser.addFlagOption("1440", "2560x1440 resolution");
     parser.addFlagOption("4K", "3840x2160 resolution");
     parser.addValueOption("resolution", "custom <width>x<height> resolution");
-    parser.addToggleOption("vsync", "V-Sync (inverse of allow-tearing)");
-    parser.addToggleOption("allow-tearing", "allow tearing during scanout");
+    parser.addToggleOption("vsync", "V-Sync");
+    parser.addToggleOption("allow-tearing", "V-Sync off (same as --no-vsync)");
     parser.addToggleOption("vrr", "below-refresh maximum FPS preset");
     parser.addToggleOption("vrr-smooth-frame-timing", "VRR frame timing smoothing");
     parser.addValueOption("fps", "FPS");

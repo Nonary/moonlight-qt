@@ -167,8 +167,9 @@ void Pacer::renderOnMainThread()
 
 bool Pacer::initialize(SDL_Window* window, int streamFps, bool vsync, bool nativePresentation,
                        int displayHz, bool framePacing, const QString& calibrationKey,
-                       int latencyMode, VrrTimingOptions timingOptions)
+                       int latencyMode, VrrTimingOptions timingOptions, bool vrrDisplay)
 {
+    vrrDisplay = vrrDisplay && vsync;
     auto presenter = nativePresentation ? m_Renderer->getVrrFramePresenter() : nullptr;
     if (presenter) {
         const auto reason = presenter->checkSupport();
@@ -187,20 +188,32 @@ bool Pacer::initialize(SDL_Window* window, int streamFps, bool vsync, bool nativ
     config.timingOptions = timingOptions.resolved(latencyMode);
     config.streamRateHz = streamFps;
     config.displayRefreshHz = displayHz > 0 ? displayHz : StreamUtils::getDisplayRefreshRate(window);
-    config.allowTearing = !vsync;
+    // A VRR display keeps the session identity, calibration and startup
+    // reserve it had before fixed refresh shared the adaptive buffer. With
+    // V-Sync on any other display, presentation lands on fixed refreshes.
+    config.fixedRefresh = vsync && !vrrDisplay;
+    config.allowTearing = vrrDisplay || !vsync;
     config.presentAtSourceDeadline = !vsync && !presenter->alwaysSynchronizesAdaptivePresent();
     config.smoothFrameTiming = framePacing;
     if (!calibrationKey.isEmpty()) {
-        config.cacheStartupReserve = m_NativePresentation && WMUtils::allowsGamescopeStartupReserveCache();
+        // A saved reserve describes a settled VRR schedule. Fixed refresh
+        // starts cold and adapts to this stream's frame delivery.
+        config.cacheStartupReserve = vrrDisplay && m_NativePresentation &&
+            WMUtils::allowsGamescopeStartupReserveCache();
         const QString display = QString::fromUtf8(SDL_GetDisplayName(SDL_GetWindowDisplayIndex(window)));
-        config.calibrationKey = (calibrationKey + QStringLiteral("|display=%1|stream=%2|refresh=%3|native=%4")
-            .arg(display).arg(streamFps).arg(config.displayRefreshHz).arg(m_NativePresentation)).toStdString();
+        config.calibrationKey = (vrrDisplay ?
+            calibrationKey + QStringLiteral("|display=%1|stream=%2|refresh=%3")
+                .arg(display).arg(streamFps).arg(config.displayRefreshHz) :
+            calibrationKey + QStringLiteral("|display=%1|stream=%2|refresh=%3|native=%4")
+                .arg(display).arg(streamFps).arg(config.displayRefreshHz).arg(m_NativePresentation)).toStdString();
         config.calibrationPath = Path::getCacheFileInfo("vrr13-calibration.json").absoluteFilePath().toStdString();
     }
     m_Worker = std::make_unique<VrrPacingWorker>(presenter, config, &m_Telemetry);
-    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Adaptive buffer: %d FPS, %d Hz, %s presenter, tearing %s, smoothing %s",
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Adaptive buffer: %d FPS, %d Hz, %s presenter, V-Sync %s, %s, Frame Pacing %s",
                 streamFps, config.displayRefreshHz, m_NativePresentation ? "native" : "buffered",
-                vsync ? "disabled" : "allowed", framePacing ? "on" : "off");
+                vsync ? "on" : "off",
+                vrrDisplay ? "variable refresh" : vsync ? "fixed refresh (whole-refresh buffer)" : "tearing allowed",
+                framePacing ? "on" : "off");
     return m_Worker->start();
 }
 

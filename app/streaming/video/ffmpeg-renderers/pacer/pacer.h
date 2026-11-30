@@ -23,7 +23,7 @@ public:
     void shutdown();
     bool initialize(SDL_Window* window, int streamFps, bool vsync, bool nativePresentation,
                     int displayHz, bool framePacing, const QString& calibrationKey,
-                    int latencyMode, VrrTimingOptions timingOptions);
+                    int latencyMode, VrrTimingOptions timingOptions, bool vrrDisplay = false);
     bool usesNativePresentation() const { return m_NativePresentation; }
     void renderOnMainThread();
     void notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info);

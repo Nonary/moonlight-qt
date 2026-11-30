@@ -1080,6 +1080,7 @@ void PlVkRenderer::selectLegacyPresentMode(PDECODER_PARAMETERS params)
 void PlVkRenderer::selectPresentationMode(PDECODER_PARAMETERS params)
 {
     m_AllowTearing = !params->enableVsync;
+    m_VrrDisplay = params->vrrDisplay && params->enableVsync;
     m_VrrRequested = params->enableVrr;
     m_UltraLowLatencyVrr = false;
     m_VrrSuspended = false;
@@ -1154,7 +1155,7 @@ void PlVkRenderer::selectPresentationMode(PDECODER_PARAMETERS params)
         return isPresentModeSupportedByPhysicalDevice(m_Vulkan->phys_device, candidate);
     };
     const auto mode = selectPlVkVrrPresentMode(surface, gamescopeWsi, params->gamescopeMailbox,
-        m_AllowTearing, supportsMode);
+        m_AllowTearing, m_VrrDisplay, supportsMode);
     if (mode) {
         m_VkPresentMode = *mode;
         m_VrrFallbackReason = VrrFallbackReason::NoFallback;
@@ -1234,9 +1235,11 @@ bool PlVkRenderer::createSwapchain(int depth)
 bool PlVkRenderer::canLatchAdaptivePresent() const
 {
 #ifdef Q_OS_LINUX
+    // FIFO latches every present on fixed refresh. On a VRR display the
+    // Gamescope FIFO path is paced by Moonlight and is not a latch.
     return m_VrrRequested && m_VrrFallbackReason == VrrFallbackReason::NoFallback &&
         (supportsScheduledPresentation() ||
-         m_VrrAdaptivePresentMode == VK_PRESENT_MODE_FIFO_KHR ||
+         (!m_VrrDisplay && m_VrrAdaptivePresentMode == VK_PRESENT_MODE_FIFO_KHR) ||
          plVkPersistentPresentModeProvidesLatchProtection(m_VrrAdaptivePresentMode));
 #else
     return false;
@@ -1269,7 +1272,7 @@ bool PlVkRenderer::canPrepareBeforeFrameAdmission() const
 #ifdef Q_OS_LINUX
     // Desktop Wayland can render into the deferred target while the preceding
     // FIFO commit waits for paint. Swapchain acquire still requires admission.
-    const bool waylandFifo = m_UltraLowLatencyVrr &&
+    const bool waylandFifo = m_UltraLowLatencyVrr && !m_VrrDisplay &&
         compositorCadence() == VrrCompositorCadence::WaylandFrameCallback;
     return (waylandFifo || m_PrepareDuringGamescopePresent) && m_DeferredTemplateValid &&
         !m_VrrWindowChangePending.load();
@@ -1664,7 +1667,7 @@ bool PlVkRenderer::waitForScheduledPresentSlot()
         else {
 #ifdef HAS_WAYLAND
             const auto waitUs = std::min<uint64_t>(1000, giveUpUs - nowUs);
-            if (m_WaylandFullRefreshPresent && m_PresentationFeedback &&
+            if (m_WaylandFullRefreshPresent && !m_VrrDisplay && m_PresentationFeedback &&
                     m_PresentationFeedback->waitForEvents(unsigned(waitUs))) {
                 continue;
             }
@@ -1771,10 +1774,14 @@ bool PlVkRenderer::probeNativePresentation(bool allowTearing, bool)
 #else
     if (!m_Vulkan || !m_VkSurface) return false;
     const char* driver = SDL_GetCurrentVideoDriver();
-    return selectPlVkVrrPresentMode(classifyPresentationSurface(driver), isGamescopeWsiPresentation(driver),
-        false, allowTearing, [this](VkPresentModeKHR mode) {
-            return isPresentModeSupportedByPhysicalDevice(m_Vulkan->phys_device, mode);
-        }).has_value();
+    const auto supported = [this](VkPresentModeKHR mode) {
+        return isPresentModeSupportedByPhysicalDevice(m_Vulkan->phys_device, mode);
+    };
+    const auto surface = classifyPresentationSurface(driver);
+    const bool wsi = isGamescopeWsiPresentation(driver);
+    // The probe precedes the session's refresh decision; either policy qualifies.
+    return selectPlVkVrrPresentMode(surface, wsi, false, allowTearing, false, supported).has_value() ||
+        selectPlVkVrrPresentMode(surface, wsi, false, allowTearing, true, supported).has_value();
 #endif
 }
 

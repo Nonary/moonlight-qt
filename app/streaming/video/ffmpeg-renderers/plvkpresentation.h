@@ -51,8 +51,24 @@ constexpr bool plVkQualifiesUltraLowLatency(bool timedSwapchain, bool gamescopeW
 template<typename SupportsMode>
 std::optional<VkPresentModeKHR> selectPlVkVrrPresentMode(
     PlVkVrrSurface surface, bool gamescopeWsi, bool gamescopeMailbox,
-    bool allowTearing, SupportsMode supportsMode)
+    bool allowTearing, bool vrrDisplay, SupportsMode supportsMode)
 {
+    if (vrrDisplay && !allowTearing) {
+        // Variable refresh follows each submission, so Immediate is preferred
+        // wherever the surface offers it. This is the VRR selection that
+        // predates fixed refresh sharing the adaptive buffer.
+        if (surface == PlVkVrrSurface::Wayland) {
+            if (supportsMode(VK_PRESENT_MODE_MAILBOX_KHR)) return VK_PRESENT_MODE_MAILBOX_KHR;
+        }
+        else if (surface == PlVkVrrSurface::Immediate || surface == PlVkVrrSurface::Gamescope) {
+            if (supportsMode(VK_PRESENT_MODE_IMMEDIATE_KHR)) return VK_PRESENT_MODE_IMMEDIATE_KHR;
+            if (surface == PlVkVrrSurface::Gamescope) {
+                if (gamescopeMailbox && supportsMode(VK_PRESENT_MODE_MAILBOX_KHR)) return VK_PRESENT_MODE_MAILBOX_KHR;
+                if (gamescopeWsi) return VK_PRESENT_MODE_FIFO_KHR;
+            }
+        }
+        return std::nullopt;
+    }
     if (allowTearing && surface != PlVkVrrSurface::Unsupported) {
         if (supportsMode(VK_PRESENT_MODE_IMMEDIATE_KHR)) return VK_PRESENT_MODE_IMMEDIATE_KHR;
         if (supportsMode(VK_PRESENT_MODE_FIFO_RELAXED_KHR)) return VK_PRESENT_MODE_FIFO_RELAXED_KHR;

@@ -39,7 +39,11 @@ public:
     // DXGI can switch to interval one; composition always provides native
     // presentation ordering. Both can honor a protected slot without a CPU floor.
     virtual bool canLatchAdaptivePresent() const override { return true; }
-    bool alwaysSynchronizesAdaptivePresent() const override { return m_CompositionPresenter.active() || m_DecoderParams.enableVsync; }
+    // A VRR display flips each frame as it is presented; fixed refresh with
+    // V-Sync waits for a refresh.
+    bool alwaysSynchronizesAdaptivePresent() const override {
+        return m_CompositionPresenter.active() || (m_DecoderParams.enableVsync && !m_DecoderParams.vrrDisplay);
+    }
     bool supportsScheduledPresentation() const override { return m_CompositionPresenter.active(); }
     bool probeNativePresentation(bool, bool borderless) override;
     bool supportsUltraLowLatencyVrr() const override { return m_CompositionPresenter.active(); }

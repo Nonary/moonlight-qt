@@ -80,13 +80,19 @@ public:
 #ifdef Q_OS_LINUX
     static bool supportsUltraLowLatencyOnWindow(SDL_Window* window, int refreshHz, bool hdr);
 #endif
-    bool alwaysSynchronizesAdaptivePresent() const override { return canLatchAdaptivePresent(); }
+    // A VRR display is synchronized only by a native scheduler. On fixed
+    // refresh every latching swapchain mode waits for a refresh.
+    bool alwaysSynchronizesAdaptivePresent() const override {
+        return m_VrrDisplay ? supportsScheduledPresentation() : canLatchAdaptivePresent();
+    }
     bool supportsScheduledPresentation() const override;
     VrrCompositorCadence compositorCadence() const override;
     bool waitForFrameAdmission() override;
     void collectCaptureEstimate(VrrPresentFeedback& feedback) override;
     bool canPrepareBeforeFrameAdmission() const override;
-    bool keepsNewestQueuedFrame() const override { return canLatchAdaptivePresent(); }
+    bool keepsNewestQueuedFrame() const override {
+        return m_VrrDisplay ? supportsScheduledPresentation() : canLatchAdaptivePresent();
+    }
     virtual uint64_t waitForDecode(AVFrame* frame) override;
     std::shared_ptr<VrrPreparedFrame> queueFramePreparation(AVFrame*, uint64_t) override;
     VrrPrepareResult activatePreparedFrame(const std::shared_ptr<VrrPreparedFrame>&,
@@ -263,6 +269,8 @@ private:
     // the main thread only mark the atomic resize flag; the worker then safely
     // abandons a prepared image before resizing the swapchain.
     bool m_AllowTearing = false;
+    // The session presents to a variable-refresh display (VRR setting with V-Sync).
+    bool m_VrrDisplay = false;
     bool m_VrrRequested = false;
     bool m_UltraLowLatencyVrr = false;
     bool m_VrrSuspended = false;

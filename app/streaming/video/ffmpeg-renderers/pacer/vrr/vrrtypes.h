@@ -40,6 +40,9 @@ struct VrrSessionConfig {
     uint64_t experimentalInputPercentilePpm = 0;
     bool vrr18IntervalFeedback = false;
     bool presentAtSourceDeadline = false;
+    // V-Sync on a display that is not in variable refresh. A synchronized
+    // presenter then shows each frame on a whole refresh; see RefreshSlots.
+    bool fixedRefresh = false;
     bool allowTearing = true;
     bool cacheStartupReserve = false;
     std::string calibrationKey;

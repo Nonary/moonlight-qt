@@ -690,7 +690,8 @@ bool FFmpegVideoDecoder::completeInitialization(const AVCodec* decoder, enum AVP
                                      .arg(params->width).arg(params->height).arg(params->videoFormat)
                                      .arg(m_FrontendRenderer->getCalibrationIdentity())
                                      .arg(decoder != nullptr ? decoder->name : "pyrowave"),
-                                 params->vrrLatencyMode, params->vrrTimingOptions)) {
+                                 params->vrrLatencyMode, params->vrrTimingOptions,
+                                 params->vrrDisplay)) {
             return false;
         }
     }
@@ -1670,11 +1671,11 @@ void FFmpegVideoDecoder::stringifyVideoStatsBody(VIDEO_STATS& stats, char* outpu
                 else snprintf(presentTiming, sizeof(presentTiming), "unavailable");
                 ret = snprintf(&output[offset], length - offset,
                     "Pacing score: %s / %.2f%% target\n"
-                    "Client timing (CPU submissions): %s | Scored time: %.1fs / %s history\n"
+                    "Client timing (%s): %s | Scored time: %.1fs / %s history\n"
                     "Timing error (1s avg): %s | Allowed: %.2f ms | Drops (30s): %llu\n"
                     "Present timing issues (30s): %s\n",
                     score, stats.vrrOnTimeTargetPerMillion / 10000.0,
-                    clientScore, interval.clientEvaluatedUs / 1000000.0, scoreWindow, average,
+                    interval.refreshQuantized ? "refresh slots" : "CPU submissions", clientScore, interval.clientEvaluatedUs / 1000000.0, scoreWindow, average,
                     interval.toleranceUs / 1000.0,
                     static_cast<unsigned long long>(readiness.dropped), presentTiming);
                 if (ret < 0 || ret >= length - offset) { SDL_assert(false); return; }

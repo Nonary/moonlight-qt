@@ -296,6 +296,20 @@ completion maps and sizes the same however late the worker collects the
 frame, and `tst_vrrpacingworker` that it reaches the controller and the
 `decode_completion_exact` trace column.
 
+## Fixed-refresh contracts
+
+`tst_fixedrefresh` drives the production controller through a fixed-refresh
+compositor model: a cutoff before each refresh, mailbox (newest wins) or FIFO
+(oldest first) latching, and presentation reports fed back by present ID as
+the Vulkan presenter does. It compares refresh slots (Frame Pacing on and off)
+with the unified buffer that ran fixed refresh before them, over eight display
+phases, three profiles and clean, handoff-jitter, delivery-jitter, late,
+bunched, slow-preparation and source-drift inputs. A disturbance is a shown
+interval that differs from the source interval rounded to refreshes, or a
+dropped frame. Contracts: Frame Pacing never spends latency without removing
+disturbances, stays within the profile's allowance, and absorbed timing costs
+neither score nor a refresh. It also checks grid learning from refresh reports.
+
 ## Capture and exact replay
 
 The worker writes schema-6 captures as compressed `.vrrtrace` files or CSV.

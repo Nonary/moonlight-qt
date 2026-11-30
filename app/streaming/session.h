@@ -231,7 +231,8 @@ private:
                        bool smoothVrrFrameTiming = true,
                        bool gamescopeMailbox = false, int vrrLatencyMode = 0,
                        bool gamescopeRepaint = false,
-                       VrrTimingOptions vrrTimingOptions = {}, bool ultraLowLatencyVrr = false);
+                       VrrTimingOptions vrrTimingOptions = {}, bool ultraLowLatencyVrr = false,
+                       bool vrrDisplay = false);
 
     static
     void clStageStarting(int stage);
@@ -291,6 +292,9 @@ private:
         bool requestLowLatency = false;
         bool hostAdaptiveHint = false;
         bool preferNativePresenter = false;
+        // VRR setting with V-Sync and refresh headroom: the display follows
+        // each submission. Otherwise V-Sync presents on fixed refreshes.
+        bool vrrDisplay = false;
         bool ultraLowLatencyVrr = false;
         int vrrLatencyMode = 0;
         VrrTimingOptions vrrTimingOptions;
