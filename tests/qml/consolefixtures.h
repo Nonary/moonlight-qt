@@ -30,7 +30,7 @@ signals:
     void quitStarting();
     void sessionFinished(int portTestResult);
     void readyForDeletion();
-    void dockVrrChecked(bool recovered, bool waitingForNetwork);
+    void dockVrrChecked(const QString& result);
 };
 
 class ConsoleHostModel : public QAbstractListModel {

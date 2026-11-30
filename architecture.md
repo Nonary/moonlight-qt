@@ -214,17 +214,18 @@ banner above the launch artwork in Gaming Mode. The launch UI waits up to
 as other stream launch warnings. The Gaming Mode Video settings can disable
 the warning and skip the probe on later launches.
 
-On SteamOS, the optional BenQ GR10 helper runs before Moonlight probes the
-presentation settings or asks the host to launch. The app checks the opt-in,
-selected output, and versioned helper socket. The
-privileged helper independently verifies the Deck, GR10 USB topology and the sole
-connected external DRM output. It uses connector VRR capability and range, plus
-current EDID VRR advertisement or a previously observed working range for that
-display. It does not use the CRTC's live VRR-enabled state. It issues a single
-bounded reset for verified loss and waits for a restored range on the same display
-and any prior USB Ethernet route. Recovery results are diagnostic; the normal
-presentation snapshot still owns VRR and FPS policy. The optional system trace
-records DRM ownership, connector state, range, and DP AUX EDID samples.
+On SteamOS, optional BenQ GR10 recovery runs inside Moonlight before the
+presentation snapshot and host launch. An asynchronous worker checks the selected
+output, the Steam Deck and supported GR10 USB topology, the sole external DRM
+connector and its VRR capability. The user opt-in asserts that the attached
+display supports VRR, so a first launch can recover even if its current EDID
+has already lost the VRR advertisement. The worker verifies the controller
+firmware before sending a single reset,
+then waits for the same dock and display to reappear and the connector capability
+and any previous USB Ethernet route to return. It uses ordinary user USB and DRM
+access, not debugfs or a separate service, and skips recovery if permissions or
+identity checks fail. Cancellation stops pending work; it cannot undo a reset
+already sent. Recovery results do not alter the normal presentation policy.
 
 The session snapshots window mode, tearing permission, smoothing, timing profile
 and Ultra Low Latency. `qualifyPresentation()` reads the window's display

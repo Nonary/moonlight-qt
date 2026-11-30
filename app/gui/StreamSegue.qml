@@ -187,8 +187,13 @@ Item {
 
         // Kick off the stream
         spinnerTimer.start()
-        session.dockVrrChecked.connect(function() {
+        session.dockVrrChecked.connect(function(result) {
             if (!dockVrrPending || stackView.currentItem !== segue) return
+            if (result === "skipped usb-access-denied") {
+                launchWarningText = qsTr("Moonlight could not access the BenQ dock. Check the current user's USB device permissions.")
+            } else if (result.indexOf("failed ") === 0 || result.indexOf("skipped ") === 0) {
+                launchWarningText = qsTr("Moonlight could not restore dock VRR. Check the dock connection and Moonlight log for details.")
+            }
             dockVrrPending = false
             stageText = ""
             streamLoader.active = true

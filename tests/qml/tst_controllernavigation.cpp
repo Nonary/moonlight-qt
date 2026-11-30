@@ -2261,7 +2261,7 @@ import "." as Views
 ApplicationWindow {
     visible: true; width: 1280; height: 800
     property bool pollingActive: false
-    Component.onCompleted: SystemProperties.mockGr10State = SystemProperties.Gr10NeedsHelper
+    Component.onCompleted: SystemProperties.mockGr10State = SystemProperties.Gr10Unavailable
     Item { id: stackView; property bool focusViewAfterDialog: false }
     Views.SettingsView { objectName: "dockSettings"; anchors.fill: parent }
 }
@@ -2280,7 +2280,7 @@ ApplicationWindow {
         QTRY_VERIFY(settings->property("helpDialogOnly").toBool());
         QVERIFY(QMetaObject::invokeMethod(settings, "optionsAction"));
         QTRY_VERIFY(dialog->property("visible").toBool());
-        QVERIFY(dialog->property("text").toString().contains("Install or update the SteamOS GR10 recovery helper"));
+        QVERIFY(dialog->property("text").toString().contains("Moonlight cannot access this dock directly"));
     }
 
     void settingsCategoriesAndFocus() {

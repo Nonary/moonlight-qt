@@ -1514,9 +1514,9 @@ FocusScope {
                         font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
                         checked: StreamingPreferences.benqGr10VrrRestart
                         onToggled: StreamingPreferences.benqGr10VrrRestart = checked
-                        description: qsTr("When Moonlight detects a lost VRR range on the display connected through a supported BenQ GR10, it can restart the dock before streaming. USB and Ethernet briefly disconnect.") +
-                                     (gr10Detector.dockState === SystemProperties.Gr10NeedsHelper ?
-                                          "\n\n" + qsTr("Install or update the SteamOS GR10 recovery helper to use this setting.") : "")
+                        description: qsTr("On a Steam Deck, when a VRR-capable display connected through a supported BenQ GR10 reports no VRR capability, Moonlight can restart the dock before streaming. USB and Ethernet briefly disconnect. Enable only for a VRR-capable display: Moonlight may restart the dock once if the display reports no VRR support.") +
+                                     (gr10Detector.dockState === SystemProperties.Gr10Unavailable ?
+                                          "\n\n" + qsTr("Moonlight cannot access this dock directly. Connect a supported GR10 directly to a Steam Deck and ensure the current user has permission to use its USB device.") : "")
                     }
 
                     ConsoleCheckBox {

@@ -15,10 +15,9 @@ public:
     SystemProperties();
     ~SystemProperties();
 
-    enum BenqGr10State { Gr10Absent, Gr10NeedsHelper, Gr10Ready };
+    enum BenqGr10State { Gr10Absent, Gr10Unavailable, Gr10Ready };
     Q_ENUM(BenqGr10State)
     Q_INVOKABLE static BenqGr10State benqGr10State();
-    static constexpr const char* Gr10RecoverySocket = "/run/benq-gr10-vrr/preflight-v2.sock";
 
     static bool supportsSteamPerformanceOverlayWarning();
 

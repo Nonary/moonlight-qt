@@ -3,7 +3,8 @@
 #include <QSemaphore>
 #include <QQuickWindow>
 
-class QLocalSocket;
+#include <atomic>
+#include <memory>
 
 #include <Limelight.h>
 #include <opus_multistream.h>
@@ -154,7 +155,7 @@ public:
     void setShouldExit(bool quitHostApp = false);
 
 signals:
-    void dockVrrChecked();
+    void dockVrrChecked(const QString& result);
     void stageStarting(QString stage);
 
     void stageFailed(QString stage, int errorCode, QString failingPorts);
@@ -305,7 +306,7 @@ private:
     StreamingPreferences* m_Preferences;
     const StreamingPreferences::StreamVideoSettings m_RequestedVideo;
     ClientPacingWarning m_ClientPacingWarning;
-    QLocalSocket* m_DockVrrSocket = nullptr;
+    std::shared_ptr<std::atomic_bool> m_DockVrrCancel;
     PresentationSettings m_PresentationSettings;
 #if defined(Q_OS_DARWIN) && defined(HAVE_FFMPEG)
     MacDisplayTiming m_MacUltraLowLatencyTarget;

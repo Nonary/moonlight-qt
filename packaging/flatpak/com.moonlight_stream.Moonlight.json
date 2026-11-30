@@ -25,7 +25,7 @@
         "--filesystem=xdg-data/Steam/config/virtualgamepadinfo.txt:ro",
         "--filesystem=xdg-run/gamescope-0",
         "--filesystem=xdg-run/gamescope-stats/mangohud.config:ro",
-        "--filesystem=/run/benq-gr10-vrr:ro",
+        "--filesystem=xdg-run/moonlight-gr10-vrr:create",
         "--filesystem=host-os:ro"
     ],
     "cleanup": [

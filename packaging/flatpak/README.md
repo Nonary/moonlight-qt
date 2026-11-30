@@ -68,26 +68,19 @@ VRR tests and includes the replay and trace decoder in the portable ZIP.
 
 ## BenQ GR10 dock recovery on Steam Deck
 
-Install or update the recovery helper from a Desktop Mode terminal. The updated
-Moonlight and helper use a new socket protocol. If you previously installed the
-helper, rerun the installer from the updated package. For the nightly Flatpak:
+With a supported GR10 dock connected directly to a Steam Deck, open **Settings →
+Video** and enable **Restart BenQ dock to restore VRR**. Moonlight includes the
+recovery logic in the application. No separate service or installer is required.
+The dock's USB and Ethernet connections briefly disconnect during a restart.
 
-```sh
-sudo bash "$(flatpak info --show-location com.moonlight_stream.Moonlight//master)/files/share/moonlight/gr10-vrr/install.sh"
-```
+Enable this option only for a VRR-capable display. Moonlight checks the selected
+display and attempts one restart if the kernel reports that VRR capability is
+missing, even on a first launch when the display's EDID has already lost its VRR
+advertisement. A cancelled or unsuccessful check continues to use normal
+presentation checks.
 
-With the dock connected directly to the Deck, open **Settings → Video**, enable
-VRR and V-sync, and select **Restart BenQ dock to restore VRR**. Moonlight checks
-the selected external display before launching. The helper verifies that the
-output belongs to a directly attached GR10 and that the display supports VRR but
-the kernel currently reports it unavailable. It accepts any valid restored range.
-If the display's current EDID has lost its VRR advertisement, the helper can use
-a working range recorded on an earlier opted-in launch with the same display.
-
-The helper tries one reset per loss of capability. It verifies the display and
-any previously active USB Ethernet route after the dock reconnects. Cancel stops
-the launch and any pending recovery wait. If a reset command already reached the
-dock, the dock finishes restarting. If recovery is skipped or fails, Moonlight
-uses its standard presentation checks and attempts the stream. To see the reason
-and result, check the Moonlight log for `BenQ GR10 preflight` and the helper's
-journal for `GR10 DP-1`.
+The user must have permission to open the dock's USB device. SteamOS normally
+grants the active Deck user access; other Linux configurations may restrict it.
+The check supports the GR10 controller and a verified direct Steam Deck topology,
+not every BenQ dock or computer. Look for `BenQ GR10 preflight` in the Moonlight
+log if recovery is skipped or fails.

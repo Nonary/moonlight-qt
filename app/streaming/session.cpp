@@ -3,9 +3,9 @@
 #include <QNetworkInterface>
 #ifdef Q_OS_LINUX
 #include <QFile>
-#include <QLocalSocket>
 #include <QScreen>
 #include <QTimer>
+#include "gr10recovery.h"
 #ifdef MOONLIGHT_FLATPAK_BUILD
 #include <QProcess>
 #endif
@@ -676,6 +676,7 @@ Session::~Session()
     // NB: This may not get destroyed for a long time! Don't put any non-trivial cleanup here.
     // Use Session::exec() or DeferredSessionCleanupTask instead.
 
+    cancelDockVrrRecovery();
     SDL_DestroyMutex(m_DecoderLock);
 }
 
@@ -719,15 +720,13 @@ void Session::qualifyPresentation(SDL_Window* window, int refresh)
 bool Session::recoverDockVrr(QQuickWindow* window)
 {
 #ifdef Q_OS_LINUX
-    if (!m_Preferences->benqGr10VrrRestart() || !window || !window->screen() || m_DockVrrSocket) {
+    if (!m_Preferences->benqGr10VrrRestart() || !m_Preferences->enableVrr || !m_Preferences->enableVsync || !window || !window->screen() || m_DockVrrCancel) {
         return false;
     }
 
     const auto dock = SystemProperties::benqGr10State();
-    if (dock != SystemProperties::Gr10Ready) {
-        qInfo() << "BenQ GR10 preflight skipped:"
-                << (dock == SystemProperties::Gr10Absent ? "supported controller not detected" :
-                                                           "current helper unavailable");
+    if (dock == SystemProperties::Gr10Absent) {
+        qInfo() << "BenQ GR10 preflight skipped: supported controller not detected";
         return false;
     }
 
@@ -762,36 +761,20 @@ bool Session::recoverDockVrr(QQuickWindow* window)
         }
     }
 
-    auto* socket = new QLocalSocket(this);
-    m_DockVrrSocket = socket;
-    const auto finish = [this, socket](const QByteArray& result) {
-        if (m_DockVrrSocket != socket) {
-            return;
-        }
-        cancelDockVrrRecovery();
-        qInfo() << "BenQ GR10 preflight result:" << result;
-        emit dockVrrChecked();
-    };
-    connect(socket, &QLocalSocket::connected, socket, [socket]() {
-        socket->write("preflight-v2\n");
+    auto cancelled = std::make_shared<std::atomic_bool>(false);
+    auto result = std::make_shared<QString>();
+    m_DockVrrCancel = cancelled;
+    auto* thread = QThread::create([cancelled, result]() {
+        *result = Gr10Recovery::run(*cancelled);
     });
-    connect(socket, &QLocalSocket::readyRead, socket, [socket, finish]() {
-        if (socket->canReadLine()) {
-            finish(socket->readLine(256).trimmed());
-        }
+    connect(thread, &QThread::finished, this, [this, cancelled, result]() {
+        if (m_DockVrrCancel != cancelled) return;
+        m_DockVrrCancel.reset();
+        qInfo() << "BenQ GR10 preflight result:" << *result;
+        emit dockVrrChecked(*result);
     });
-#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
-    auto dockErrorSignal = &QLocalSocket::errorOccurred;
-#else
-    auto dockErrorSignal = qOverload<QLocalSocket::LocalSocketError>(&QLocalSocket::error);
-#endif
-    connect(socket, dockErrorSignal, socket, [finish](auto) { finish("helper connection closed"); });
-    QTimer::singleShot(38000, socket, [finish]() { finish("helper timeout"); });
-    QTimer::singleShot(0, socket, [this, socket]() {
-        if (m_DockVrrSocket == socket) {
-            socket->connectToServer(QString::fromLatin1(SystemProperties::Gr10RecoverySocket));
-        }
-    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->start();
     return true;
 #else
     Q_UNUSED(window);
@@ -802,10 +785,9 @@ bool Session::recoverDockVrr(QQuickWindow* window)
 void Session::cancelDockVrrRecovery()
 {
 #ifdef Q_OS_LINUX
-    if (auto* socket = m_DockVrrSocket) {
-        m_DockVrrSocket = nullptr;
-        socket->abort();
-        socket->deleteLater();
+    if (m_DockVrrCancel) {
+        m_DockVrrCancel->store(true);
+        m_DockVrrCancel.reset();
     }
 #endif
 }

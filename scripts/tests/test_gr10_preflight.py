@@ -284,12 +284,9 @@ class RecoveryTests(unittest.TestCase):
 
 
 class ProtocolTests(unittest.TestCase):
-    def test_old_helper_socket_cannot_be_mistaken_for_current(self):
-        source = SCRIPT.parents[3]
+    def test_legacy_helper_socket_remains_versioned(self):
         socket = SCRIPT.with_name("benq-gr10-vrr.socket").read_text()
-        app = (source / "app/backend/systemproperties.h").read_text()
         self.assertIn("/run/benq-gr10-vrr/preflight-v2.sock", socket)
-        self.assertIn("/run/benq-gr10-vrr/preflight-v2.sock", app)
 
     def test_legacy_requests_and_caller_controlled_paths_are_rejected(self):
         for request in (b"preflight DP-1\n", b"preflight-v2 /dev/sda\n"):

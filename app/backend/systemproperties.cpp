@@ -3,9 +3,12 @@
 
 #include <QDir>
 #include <QFile>
-#include <QFileInfo>
 #include <QGuiApplication>
 #include <QLibraryInfo>
+
+#ifdef Q_OS_LINUX
+#include "streaming/gr10recovery.h"
+#endif
 
 #include "streaming/session.h"
 #include "streaming/streamutils.h"
@@ -65,7 +68,7 @@ SystemProperties::BenqGr10State SystemProperties::benqGr10State()
         QFile product(device.filePath(QStringLiteral("idProduct")));
         if (vendor.open(QIODevice::ReadOnly) && vendor.readAll().trimmed() == "04a5" &&
                 product.open(QIODevice::ReadOnly) && product.readAll().trimmed() == "b103") {
-            return QFileInfo::exists(QString::fromLatin1(Gr10RecoverySocket)) ? Gr10Ready : Gr10NeedsHelper;
+            return Gr10Recovery::deviceAccess() == 1 ? Gr10Ready : Gr10Unavailable;
         }
     }
 #endif
