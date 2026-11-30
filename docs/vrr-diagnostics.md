@@ -90,7 +90,7 @@ Without deep tracing, the normal VRR17 queue delay and smoothness overview is
 shown. External launchers setting `MOONLIGHT_VRR_DEEP_TRACE=1` enable the same
 details; setting only a trace destination does not. Tracing
 does not select old/new timing rules, change the 2/2/4 buffer allowances, reset
-calibration or change the user's latency preset or Reduce judder choice.
+calibration or change the user's latency preset or Frame Pacing choice.
 
 ## Destination, files and privacy
 

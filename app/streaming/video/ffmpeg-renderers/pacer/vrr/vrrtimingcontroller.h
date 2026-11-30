@@ -279,6 +279,10 @@ struct VrrTimingParameters {
     VRR_TIMING_PARAMETER_FIELDS(VRR_DECLARE_TIMING_PARAMETER)
 #undef VRR_DECLARE_TIMING_PARAMETER
 
+    // Revision 1 retained a full refresh of spacing for the historical tearing
+    // experiment. Revision 2 submits at the buffered source deadline.
+    bool enforceScanoutSpacing() const { return playoutAdaptiveOnly < 2; }
+
     bool usesWorkerSourcePhase() const
     {
         return smoothingMode == VrrSmoothingWorkerSourcePhase || smoothingMode == VrrSmoothingWorkerCeilingBounded;

@@ -17,7 +17,7 @@ Accept the Windows recorder UAC prompt. Moonlight starts normally, unelevated.
 Connect using the same settings and pan for 45–60 seconds, then exit Moonlight
 normally. Wait for postprocessing. The full launcher owns tracing; do not also
 enable the in-app capture for that run. Settings and the recorded parameter
-object determine the policy; this launcher does not enable Reduce judder.
+object determine the policy; this launcher does not enable Frame Pacing.
 
 Default capture includes no alignment driver probes. `-Alignment` opts into
 those additional observations and must be treated as a separate experiment.

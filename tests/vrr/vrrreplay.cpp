@@ -48,6 +48,7 @@ constexpr uint64_t kNativeBackendDxgi = 1;
 constexpr uint64_t kNativeBackendVulkan = 2;
 constexpr uint64_t kNativeBackendComposition = 3;
 constexpr uint64_t kNativeBackendMetal = 4;
+constexpr uint64_t kBufferedRenderer = 5;
 constexpr uint64_t kSdlWindowFullscreenDesktop = 0x00001001ULL;
 constexpr uint64_t kDisplayConfigPathActive = 0x00000001ULL;
 constexpr uint64_t kDisplayConfigPathBoostRefreshRate = 0x00000010ULL;
@@ -10017,11 +10018,12 @@ int main(int argc, char* argv[])
             disposition == "presented" ||
             disposition == "output_dropped";
         if (metrics.nativeOutcomeTelemetryAvailable) {
+            const bool bufferedHandoff = nativeBackendDeclared && nativeBackend == kBufferedRenderer;
             const bool nativeBackendKnown =
                 nativeBackend == kNativeBackendDxgi ||
                 nativeBackend == kNativeBackendVulkan ||
                 nativeBackend == kNativeBackendComposition ||
-                nativeBackend == kNativeBackendMetal;
+                nativeBackend == kNativeBackendMetal || bufferedHandoff;
             const bool nativeDxgiPresentAttempt =
                 nativeBackendDeclared &&
                 nativeBackend == kNativeBackendDxgi;
@@ -10043,7 +10045,7 @@ int main(int argc, char* argv[])
             metrics.normalPresentAttemptRows +=
                 normalPresentAttempt ? 1 : 0;
             metrics.nativePresentAttemptRows +=
-                nativeBackendDeclared ? 1 : 0;
+                nativeBackendDeclared && !bufferedHandoff ? 1 : 0;
             metrics.nativeDxgiPresentAttemptRows +=
                 nativeDxgiPresentAttempt ? 1 : 0;
             metrics.nativeVulkanPresentAttemptRows +=
@@ -10074,7 +10076,7 @@ int main(int argc, char* argv[])
             metrics.presentedFrameStatsQueryResultValidRows +=
                 presented && frameStatsQueryResultDeclared ? 1 : 0;
             bool nativeOutcomeRelationshipValid =
-                nativeBackendDeclared == nativePresentResultDeclared &&
+                (nativeBackendDeclared && !bufferedHandoff) == nativePresentResultDeclared &&
                 (!nativeBackendDeclared || nativeBackendKnown) &&
                 (!nativePresentResultDeclared ||
                  nativePresentationAccepted == presented);
@@ -10133,7 +10135,8 @@ int main(int argc, char* argv[])
             else {
                 nativeOutcomeRelationshipValid =
                     nativeOutcomeRelationshipValid &&
-                    !presented &&
+                    (bufferedHandoff ? normalPresentAttempt && presented && !cancelled : !presented) &&
+                    !nativePresentParametersDeclared &&
                     !submissionIdValid &&
                     !latchSampleValid &&
                     !submissionIdQueryResultDeclared &&
@@ -11996,6 +11999,7 @@ int main(int argc, char* argv[])
                     int(capturedParameters.playoutIntervalToleranceUs)
                 };
             }
+            capturedConfig.presentAtSourceDeadline = !capturedParameters.enforceScanoutSpacing();
             simulatedConfig = vrrProductionSessionConfig(capturedConfig);
             if (parser.isSet(displayOption)) {
                 simulatedConfig.displayRefreshHz = displayOverrideHz;
@@ -13953,6 +13957,7 @@ int main(int argc, char* argv[])
                             fields, columns.displayPeriodUs)) :
                     0;
             derivedSpacingGuardFeedbackUs =
+                referenceController->parameters().enforceScanoutSpacing() &&
                 spacingHadPriorSubmission &&
                     recordedSpacingRecheckUs < minimumUntornUs ?
                 minimumUntornUs - recordedSpacingRecheckUs : 0;
@@ -14119,7 +14124,7 @@ int main(int argc, char* argv[])
             const VrrSpacingLifecycleTimingAudit spacingTimingAudit =
                 evaluateVrrSpacingLifecycleTiming(
                     normalPresentationLifecycle,
-                    spacingHadPriorSubmission,
+                    spacingHadPriorSubmission && referenceController->parameters().enforceScanoutSpacing(),
                     spacingPriorSubmissionUs,
                     unsignedField(fields, columns.displayPeriodUs),
                     recordedTargetUs,

@@ -35,12 +35,6 @@ int VrrRatePolicy::vrrRateForRefresh(int refreshHz)
     return protectedRateForRefresh(refreshHz);
 }
 
-int VrrRatePolicy::ultraLowLatencyMaxFps(int refreshHz, bool nativeSupport)
-{
-    (void)nativeSupport;
-    return vrrRateForRefresh(refreshHz);
-}
-
 int VrrRatePolicy::rateAfterVrrToggle(int selectedFps, int refreshHz, bool enabled)
 {
     const int vrrFps = vrrRateForRefresh(refreshHz);
@@ -63,8 +57,7 @@ bool VrrRatePolicy::hasAdaptiveHeadroom(int streamRateHz, int displayRefreshHz)
 
 std::vector<VrrFpsChoice> VrrRatePolicy::buildChoices(const std::vector<int>& refreshRates,
                                                     int savedFps,
-                                                    bool windowsVrrEnabled,
-                                                    int fpsLimit)
+                                                    bool belowRefresh)
 {
     std::map<int, VrrFpsChoiceKind> choices;
 
@@ -75,8 +68,9 @@ std::vector<VrrFpsChoice> VrrRatePolicy::buildChoices(const std::vector<int>& re
 
     // Native refresh remains a normal choice with VRR enabled. Insert all
     // native rates first so another display's recommendation cannot relabel one.
+    const int maximum = refreshRates.empty() ? 0 : *std::max_element(refreshRates.begin(), refreshRates.end());
     for (const int refreshHz : refreshRates) {
-        if (isUsableRefreshRate(refreshHz) && fpsLimit <= 0) {
+        if (isUsableRefreshRate(refreshHz) && (!belowRefresh || refreshHz != maximum)) {
             addChoice(choices, refreshHz, VrrFpsChoiceKind::Fixed);
         }
     }
@@ -89,16 +83,8 @@ std::vector<VrrFpsChoice> VrrRatePolicy::buildChoices(const std::vector<int>& re
         addChoice(choices, vrrRateForRefresh(refreshHz), VrrFpsChoiceKind::Fixed);
     }
 
-    if (windowsVrrEnabled && fpsLimit <= 0) {
-        for (const int refreshHz : refreshRates) {
-            addChoice(choices, lowLatencyRateForRefresh(refreshHz), VrrFpsChoiceKind::LowLatencyVrr);
-        }
-    }
-
-    if (fpsLimit > 0) {
-        for (const int refreshHz : refreshRates) {
-            choices.erase(refreshHz);
-        }
+    if (belowRefresh && vrrRateForRefresh(maximum) > 0) {
+        choices.erase(maximum);
     }
 
     // Preserve manually saved values, even above the recommended rate.

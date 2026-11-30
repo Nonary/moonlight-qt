@@ -840,13 +840,17 @@ FocusScope {
                         labelItem: ConsoleText { text: qsTr("Frame rate") }
                         editor: AutoResizingComboBox {
                         property int lastIndexValue
-                        property int fpsLimit: 0
+                        property bool belowRefresh: false
 
                         function updateBitrateForSelection() {
                             var selectedFps = parseInt(model.get(fpsComboBox.currentIndex).video_fps)
                             var fpsChanged = StreamingPreferences.fps !== selectedFps
                             StreamingPreferences.fps = selectedFps
                             StreamingPreferences.customFps = model.get(fpsComboBox.currentIndex).is_custom
+                            var maximum = Math.max.apply(null, getRefreshRates())
+                            StreamingPreferences.fpsPreset = !StreamingPreferences.customFps &&
+                                StreamingPreferences.isMaximumFpsPreset(selectedFps, maximum) ?
+                                    StreamingPreferences.MaximumFpsPreset : StreamingPreferences.ExplicitFpsPreset
 
                             if (fpsChanged && StreamingPreferences.autoAdjustBitrate) {
                                 StreamingPreferences.bitrateKbps = slider.defaultBitrate();
@@ -970,8 +974,6 @@ FocusScope {
 
                         function choiceText(choice) {
                             switch (choice.kind) {
-                            case "low-latency-vrr":
-                                return qsTr("%1 FPS (Low-latency VRR)").arg(choice.video_fps)
                             case "custom":
                                 return qsTr("Custom (%1 FPS)").arg(choice.video_fps)
                             default:
@@ -980,13 +982,18 @@ FocusScope {
                         }
 
                         function swapVrrRate(enabled) {
-                            if (StreamingPreferences.customFps) return
+                            if (StreamingPreferences.customFps || StreamingPreferences.fpsPreset === StreamingPreferences.ExplicitFpsPreset) return
                             var fastestRefresh = Math.max.apply(null, getRefreshRates())
                             if (!isFinite(fastestRefresh)) return
 
                             var targetFps = StreamingPreferences.fpsAfterVrrToggle(fastestRefresh, enabled)
-                            if (targetFps === StreamingPreferences.fps) return
+                            if (targetFps === StreamingPreferences.fps) {
+                                if (StreamingPreferences.fpsPreset === StreamingPreferences.LegacyFpsPreset)
+                                    StreamingPreferences.fpsPreset = StreamingPreferences.ExplicitFpsPreset
+                                return
+                            }
 
+                            StreamingPreferences.fpsPreset = StreamingPreferences.MaximumFpsPreset
                             StreamingPreferences.fps = targetFps
                             if (StreamingPreferences.autoAdjustBitrate) {
                                 StreamingPreferences.bitrateKbps = slider.defaultBitrate()
@@ -995,21 +1002,8 @@ FocusScope {
                         }
 
                         function reinitialize() {
-                            if (StreamingPreferences.enableVrr && StreamingPreferences.enableVsync &&
-                                    StreamingPreferences.ultraLowLatencyVrr && !StreamingPreferences.customFps) {
-                                var refresh = Math.max.apply(null, getRefreshRates())
-                                if (isFinite(refresh)) {
-                                    var recommended = StreamingPreferences.fpsAfterVrrToggle(refresh, true)
-                                    if (recommended !== StreamingPreferences.fps) {
-                                        StreamingPreferences.fps = recommended
-                                        if (StreamingPreferences.autoAdjustBitrate)
-                                            StreamingPreferences.bitrateKbps = slider.defaultBitrate()
-                                    }
-                                }
-                            }
-                            fpsLimit = StreamingPreferences.enableVrr && StreamingPreferences.enableVsync &&
-                                       StreamingPreferences.ultraLowLatencyVrr ? 1 : 0
-                            var choices = StreamingPreferences.getFpsChoices(getRefreshRates(), fpsLimit)
+                            belowRefresh = StreamingPreferences.enableVrr
+                            var choices = StreamingPreferences.getFpsChoices(getRefreshRates(), belowRefresh)
                             model.clear()
                             var hasCustomChoice = false
 
@@ -1029,7 +1023,7 @@ FocusScope {
                                 var el_fps = parseInt(model.get(i).video_fps);
 
                                 // Look for a matching frame rate
-                                if (saved_fps === el_fps) {
+                                if (saved_fps === el_fps && (!StreamingPreferences.customFps || model.get(i).is_custom)) {
                                     currentIndex = i
                                     found = true
                                     break
@@ -1058,9 +1052,7 @@ FocusScope {
                         Component.onCompleted: {
                             reinitialize()
                             languageChanged.connect(reinitialize)
-                            StreamingPreferences.enableVsyncChanged.connect(reinitialize)
                             StreamingPreferences.enableVrrChanged.connect(reinitialize)
-                            StreamingPreferences.ultraLowLatencyVrrChanged.connect(reinitialize)
                         }
 
                         model: ListModel {
@@ -1424,11 +1416,7 @@ FocusScope {
                         model = createModel()
                         currentIndex = 0
 
-                        // VRR sessions use borderless presentation, but the
-                        // saved window-mode preference is never overwritten.
-                        var savedWm = vrrForced ?
-                                          StreamingPreferences.WM_FULLSCREEN_DESKTOP :
-                                          StreamingPreferences.windowMode
+                        var savedWm = StreamingPreferences.windowMode
                         for (var i = 0; i < model.count; i++) {
                              var thisWm = model.get(i).val;
                              if (savedWm === thisWm) {
@@ -1437,12 +1425,6 @@ FocusScope {
                              }
                         }
 
-                        if (!vrrForced) {
-                            activated(currentIndex)
-                        }
-
-                        // VRR skips activation to preserve the saved mode, but
-                        // the disabled control still needs its text measured.
                         recalculateWidth()
                     }
 
@@ -1452,10 +1434,8 @@ FocusScope {
                     }
 
                     id: windowModeComboBox
-                    property bool vrrForced: StreamingPreferences.enableVsync && StreamingPreferences.enableVrr
-                    onVrrForcedChanged: reinitialize()
                     visible: SystemProperties.hasDesktopEnvironment
-                    enabled: !SystemProperties.rendererAlwaysFullScreen && !vrrForced
+                    enabled: !SystemProperties.rendererAlwaysFullScreen
                     hoverEnabled: true
                     textRole: "text"
                     onActivated: {
@@ -1465,10 +1445,7 @@ FocusScope {
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
                     ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                    ToolTip.text: vrrForced ?
-                                      qsTr("Borderless windowed mode is required for active VRR streaming. Your saved display mode will be restored for non-VRR sessions.")
-                                    :
-                                      qsTr("Fullscreen generally provides the best performance, but borderless windowed may work better with features like macOS Spaces, Alt+Tab, screenshot tools, on-screen overlays, etc.")
+                    ToolTip.text: qsTr("Fullscreen generally provides the best performance, but borderless windowed may work better with features like macOS Spaces, Alt+Tab, screenshot tools, on-screen overlays, etc.")
                 }
                 }
 
@@ -1480,57 +1457,42 @@ FocusScope {
                         width: parent.width
                         id: vsyncCheck
                         hoverEnabled: true
-                        text: qsTr("V-Sync")
+                        text: qsTr("Allow Tearing")
                         font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
-                        checked: StreamingPreferences.enableVsync
-                        onCheckedChanged: {
-                            StreamingPreferences.enableVsync = checked
-                        }
-
+                        checked: !StreamingPreferences.enableVsync
+                        onToggled: StreamingPreferences.enableVsync = !checked
                         ToolTip.delay: 1000
-                        ToolTip.timeout: 5000
                         ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                        ToolTip.text: qsTr("Disabling V-Sync allows sub-frame rendering latency, but it can display visible tearing")
+                        ToolTip.text: qsTr("Allow a ready frame to appear during scanout when waiting for the next refresh would add latency.")
                     }
 
                     ConsoleCheckBox {
                         width: parent.width
-                        id: framePacingCheck
                         objectName: "framePacingRow"
                         hoverEnabled: true
-                        text: qsTr("Frame pacing")
+                        text: qsTr("Frame Pacing")
                         font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
-                        enabled: StreamingPreferences.enableVsync
-                        checked: StreamingPreferences.enableVsync && StreamingPreferences.framePacing
-                        onCheckedChanged: {
-                            StreamingPreferences.framePacing = checked
-                        }
+                        checked: StreamingPreferences.smoothVrrFrameTiming
+                        onToggled: StreamingPreferences.smoothVrrFrameTiming = checked
                         ToolTip.delay: 1000
-                        ToolTip.timeout: 5000
                         ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                        ToolTip.text: !enabled && settingsShell.desktopPreferences ? qsTr("Enable V-Sync to change frame pacing.") : qsTr("Frame pacing reduces micro-stutter by delaying frames that come in too early")
+                        ToolTip.text: qsTr("Smooth small variations in host frame timing. Turning this off follows host timestamps. The buffer still adapts to network and decode timing.")
                     }
 
                     ConsoleCheckBox {
                         width: parent.width
                         hoverEnabled: true
+                        objectName: "belowRefreshPreset"
                         text: qsTr("VRR")
                         font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
-                        enabled: StreamingPreferences.enableVsync
                         checked: StreamingPreferences.enableVrr
                         onToggled: {
                             StreamingPreferences.enableVrr = checked
-                            if (Qt.platform.os === "windows" && !StreamingPreferences.ultraLowLatencyVrr) {
-                                fpsComboBox.swapVrrRate(checked)
-                            }
+                            fpsComboBox.swapVrrRate(checked)
                         }
-
                         ToolTip.delay: 1000
-                        ToolTip.timeout: 5000
                         ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                        ToolTip.text: enabled ?
-                                          qsTr("VRR uses adaptive presentation in borderless fullscreen.") :
-                                          qsTr("VRR requires V-Sync. Enable V-Sync to change this setting.")
+                        ToolTip.text: qsTr("Use a below-refresh maximum frame rate, such as 116 FPS at 120 Hz. Custom rates are preserved.")
                     }
 
                     Timer {
@@ -1548,7 +1510,6 @@ FocusScope {
                         readonly property bool helpDialogOnly: true
                         width: parent.width
                         visible: gr10Detector.dockState !== SystemProperties.Gr10Absent
-                        enabled: StreamingPreferences.enableVrr && StreamingPreferences.enableVsync
                         text: qsTr("Restart BenQ dock to restore VRR")
                         font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
                         checked: StreamingPreferences.benqGr10VrrRestart
@@ -1562,21 +1523,12 @@ FocusScope {
                         width: parent.width
                         objectName: "ultraLowLatencyVrr"
                         hoverEnabled: true
-                        text: qsTr("Ultra Low Latency VRR")
-                        visible: StreamingPreferences.enableVrr
-                        enabled: StreamingPreferences.enableVsync && StreamingPreferences.enableVrr
+                        text: qsTr("Ultra Low Latency")
                         checked: StreamingPreferences.ultraLowLatencyVrr
-                        onToggled: {
-                            if (checked) fpsComboBox.swapVrrRate(true)
-                            StreamingPreferences.ultraLowLatencyVrr = checked
-                        }
-
+                        onToggled: StreamingPreferences.ultraLowLatencyVrr = checked
                         ToolTip.delay: 1000
-                        ToolTip.timeout: 10000
                         ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                        ToolTip.text: qsTr("Ultra Low Latency uses scheduled presentation on supported systems. Latency savings depend on the display, frame rate, and adaptive buffer.") + "\n\n" +
-                                      qsTr("Uses low-latency presentation on supported Windows 11 systems, external Mac VRR displays in native Metal fullscreen, SteamOS 3.10 or later, and Linux Wayland displays that support scheduled Vulkan presentation. SteamOS Desktop Mode also requires compositor commit timing. Your VRR timing profile still controls Moonlight's adaptive buffer.") + "\n\n" +
-                                      qsTr("Recommends 116 FPS on a 120 Hz display while preserving custom frame rates. If low-latency presentation is unavailable, standard VRR and the configured buffer are used.")
+                        ToolTip.text: qsTr("Use native low-latency presentation where supported. Allow Tearing takes priority on outputs that can show a due frame sooner.")
                     }
                 }
 
@@ -1595,8 +1547,6 @@ FocusScope {
 
                 VrrTimingSettings {
                     width: parent.width
-                    visible: StreamingPreferences.enableVrr
-                    enabled: StreamingPreferences.enableVsync && StreamingPreferences.enableVrr
                     bufferPerMille: StreamingPreferences.vrrBufferPerMille
                     targetHundredths: StreamingPreferences.vrrTargetHundredths
                     historySeconds: StreamingPreferences.vrrHistorySeconds
@@ -1606,22 +1556,6 @@ FocusScope {
                     onTargetEdited: function(value) { StreamingPreferences.vrrTargetHundredths = value }
                     onHistoryEdited: function(value) { StreamingPreferences.vrrHistorySeconds = value }
                     onToleranceEdited: function(value) { StreamingPreferences.vrrToleranceUs = value }
-                }
-
-                ConsoleCheckBox {
-                    hoverEnabled: true
-                    text: qsTr("Reduce judder")
-                    font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
-                    visible: StreamingPreferences.enableVrr
-                    enabled: StreamingPreferences.enableVsync && StreamingPreferences.enableVrr
-                    checked: StreamingPreferences.smoothVrrFrameTiming
-                    onCheckedChanged: StreamingPreferences.smoothVrrFrameTiming = checked
-
-                    ToolTip.delay: 1000
-                    ToolTip.timeout: 10000
-                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                    ToolTip.text: qsTr("Adjusts when frames are shown to smooth small variations in frame timing. This can add a small amount of delay.") + "\n\n" +
-                                  qsTr("Reconnect the stream after changing this setting.")
                 }
 
                 ConsoleCheckBox {
@@ -1676,7 +1610,7 @@ FocusScope {
             padding: Style.px(0, settingsShell.Window.window)
             readonly property int settingsCategory: 5
             visible: settingsShell.indexing || settingsShell.category === settingsCategory
-            title: qsTr("VRR diagnostics")
+            title: qsTr("Frame pacing diagnostics")
             font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
 
             Column {
@@ -1685,7 +1619,7 @@ FocusScope {
 
                 ConsoleCheckBox {
                     id: traceVrrFramesCheckBox
-                    text: qsTr("Trace VRR frames for debugging")
+                    text: qsTr("Trace frame pacing for debugging")
                     font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
                     checked: StreamingPreferences.traceVrrFrames
                     onCheckedChanged: StreamingPreferences.traceVrrFrames = checked
@@ -1697,7 +1631,7 @@ FocusScope {
                     role: "secondary"
                     width: parent.width
                     wrapMode: Text.Wrap
-                    text: qsTr("Saves frame traces and session logs to the vrr-diagnostics folder on your Desktop, with a separate folder for each stream. Does not change your VRR timing settings.")
+                    text: qsTr("Saves frame traces and session logs to the vrr-diagnostics folder on your Desktop, with a separate folder for each stream.")
                 }
 
                 ConsoleText {
@@ -2167,7 +2101,7 @@ FocusScope {
                 ConsoleCheckBox {
                     id: hideVrrBufferWarningsCheck
                     width: parent.width
-                    text: qsTr("Hide VRR buffer limit warnings")
+                    text: qsTr("Hide adaptive buffer limit warnings")
                     font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
                     checked: StreamingPreferences.hideVrrBufferWarnings
                     onCheckedChanged: {

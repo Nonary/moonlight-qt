@@ -12,7 +12,7 @@ private slots:
     void protectedRates();
     void adaptiveHeadroomQualification();
     void choicesIncludeDisplayRates();
-    void windowsVrrPresetsAndToggle();
+    void maximumPresetAndToggle();
     void savedChoicesRemainSelectable();
 };
 
@@ -82,45 +82,23 @@ void VrrRatePolicyTest::savedChoicesRemainSelectable()
     }
 }
 
-void VrrRatePolicyTest::windowsVrrPresetsAndToggle()
+void VrrRatePolicyTest::maximumPresetAndToggle()
 {
-    struct Rates { int display; int near; int low; };
-    for (const auto rates : {Rates{120, 116, 100}, Rates{144, 138, 120}, Rates{288, 264, 240}}) {
-        QCOMPARE(VrrRatePolicy::lowLatencyRateForRefresh(rates.display), rates.low);
-        QCOMPARE(VrrRatePolicy::ultraLowLatencyMaxFps(rates.display, true), rates.near);
-        QCOMPARE(VrrRatePolicy::ultraLowLatencyMaxFps(rates.display, false), rates.near);
-
-        const auto choices = VrrRatePolicy::buildChoices({rates.display}, rates.display, true);
-        QCOMPARE(choices.size(), size_t(5));
-        QCOMPARE(choices[2].fps, rates.low);
-        QCOMPARE(choices[2].kind, VrrFpsChoiceKind::LowLatencyVrr);
-        QCOMPARE(choices[3].fps, rates.near);
-        QCOMPARE(choices[3].kind, VrrFpsChoiceKind::Fixed);
-        QCOMPARE(choices[4].fps, rates.display);
-        QCOMPARE(choices[4].kind, VrrFpsChoiceKind::Fixed);
-        const auto limited = VrrRatePolicy::buildChoices({rates.display}, 999, true, rates.near);
-        bool foundNative = false, foundNear = false, foundCustom = false;
-        for (const auto& choice : limited) {
-            foundNative |= choice.fps == rates.display;
-            foundNear |= choice.fps == rates.near;
-            foundCustom |= choice.fps == 999 && choice.kind == VrrFpsChoiceKind::Custom;
-            QVERIFY(choice.kind != VrrFpsChoiceKind::LowLatencyVrr);
-        }
-        QVERIFY(!foundNative);
-        QVERIFY(foundNear);
-        QVERIFY(foundCustom);
-
+    struct Rates { int display, near; };
+    for (const auto& rates : {Rates{120, 116}, Rates{144, 138}}) {
+        const auto choices = VrrRatePolicy::buildChoices({60, rates.display}, 999, true);
+        const auto has = [&](int fps, VrrFpsChoiceKind kind) {
+            return std::any_of(choices.begin(), choices.end(), [&](const auto& c) { return c.fps == fps && c.kind == kind; });
+        };
+        QVERIFY(has(60, VrrFpsChoiceKind::Fixed));
+        QVERIFY(has(rates.near, VrrFpsChoiceKind::Fixed));
+        QVERIFY(!has(rates.display, VrrFpsChoiceKind::Fixed));
+        QVERIFY(has(999, VrrFpsChoiceKind::Custom));
         QCOMPARE(VrrRatePolicy::rateAfterVrrToggle(rates.display, rates.display, true), rates.near);
         QCOMPARE(VrrRatePolicy::rateAfterVrrToggle(rates.near, rates.display, false), rates.display);
-        QCOMPARE(VrrRatePolicy::rateAfterVrrToggle(rates.low, rates.display, false), rates.low);
         QCOMPARE(VrrRatePolicy::rateAfterVrrToggle(90, rates.display, true), 90);
     }
-
-    const auto mixed = VrrRatePolicy::buildChoices({120, 144}, 120, true);
-    QCOMPARE(mixed[4].fps, 120);
-    QCOMPARE(mixed[4].kind, VrrFpsChoiceKind::Fixed);
     QCOMPARE(VrrRatePolicy::rateAfterVrrToggle(120, 0, true), 120);
-    QCOMPARE(VrrRatePolicy::ultraLowLatencyMaxFps(0, true), 0);
 }
 
 QTEST_APPLESS_MAIN(VrrRatePolicyTest)

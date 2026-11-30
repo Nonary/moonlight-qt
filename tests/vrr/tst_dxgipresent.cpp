@@ -42,23 +42,14 @@ int main()
         for (int bits = 0; bits < 8; ++bits)
             check(eligible(bits & 1, bits & 2, bits & 4) == (bits == 3),
                   "waitable DXGI fallback requires VRR, V-sync and real playback");
-        const struct { const char* value; bool belowRefresh; bool fullRefresh; } overrides[] = {
-            {nullptr, true, false}, {"", true, false}, {"0", false, false}, {"1", true, true},
-            {"2", true, false}, {"true", true, false}, {"01", true, false}
-        };
-        for (const auto& override : overrides) {
-            check(compositionRequested(true, 116, 120, override.value) == override.belowRefresh &&
-                      compositionRequested(true, 100, 120, override.value) == override.belowRefresh,
-                  "below-refresh VRR prefers composition unless DXGI is forced");
-            check(compositionRequested(true, 120, 120, override.value) == override.fullRefresh &&
-                      compositionRequested(true, 288, 288, override.value) == override.fullRefresh,
-                  "VRR at native refresh uses DXGI unless composition is forced for diagnostics");
-            check(!compositionRequested(false, 116, 120, override.value),
-                  "composition selection requires VRR");
+        for (int bits = 0; bits < 8; ++bits) {
+            const bool native = bits & 1, lowLatency = bits & 2, preferTearing = bits & 4;
+            const bool expected = native && lowLatency && !preferTearing;
+            check(compositionRequested(native, lowLatency, preferTearing, nullptr) == expected &&
+                  compositionRequested(native, lowLatency, preferTearing, "1") == expected,
+                  "Composition requires qualified low-latency playback and yields to supported tearing");
+            check(!compositionRequested(native, lowLatency, preferTearing, "0"), "DXGI override wins");
         }
-        check(!compositionRequested(true, 120, 0, nullptr) &&
-                  !compositionRequested(true, 0, 120, nullptr),
-              "automatic composition selection requires valid stream and display rates");
         check(useAdmission(true, false), "DXGI fallback uses its configured waitable chain");
         check(!useAdmission(true, true), "composition must never acquire an idle DXGI chain permit");
         check(!useAdmission(false, false), "ordinary DXGI must not wait on an unavailable permit");

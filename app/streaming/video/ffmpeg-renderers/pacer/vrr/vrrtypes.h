@@ -1,9 +1,7 @@
 #pragma once
 
-// The VRR pacing path deliberately keeps its data contract separate from
-// FFmpeg's PTS/DTS fields.  Those fields are decoder-owned and are still used
-// by the legacy pacing path, while these values describe the frame as it
-// crossed the decoder/pacer boundary.
+// These timestamps describe the decoder handoff on every playback path.
+// FFmpeg owns the PTS/DTS fields on the underlying AVFrame.
 
 #include "../../../../../settings/vrrtimingoptions.h"
 
@@ -41,7 +39,7 @@ struct VrrSessionConfig {
     bool experimentalBoundedCatchup = false;
     uint64_t experimentalInputPercentilePpm = 0;
     bool vrr18IntervalFeedback = false;
-    // Native tearing permission retained in the trace for historical replay.
+    bool presentAtSourceDeadline = false;
     bool allowTearing = true;
     std::string calibrationKey;
     std::string calibrationPath;

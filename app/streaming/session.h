@@ -184,11 +184,11 @@ private:
 
     bool populateDecoderProperties(SDL_Window* window, int frameRate, bool probeMacUltraLowLatency = false);
 
-    void snapshotPresentationSettings(SDL_Window* window);
+    void qualifyPresentation(SDL_Window* window, int refresh);
+    void snapshotPresentationSettings();
 
 #if defined(Q_OS_DARWIN) && defined(HAVE_FFMPEG)
     void qualifyMacUltraLowLatencyVrr();
-    bool invalidateMacUltraLowLatencyVrrIfDisplayChanged();
 #endif
 
     IAudioRenderer* createAudioRenderer(const POPUS_MULTISTREAM_CONFIGURATION opusConfig);
@@ -223,11 +223,11 @@ private:
     bool chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
                        StreamingPreferences::RendererSelection renderer,
                        SDL_Window* window, int videoFormat, int width, int height,
-                       int frameRate, bool enableVsync, bool enableFramePacing,
+                       int frameRate, bool enableVsync,
                        bool testOnly, IVideoDecoder*& chosenDecoder,
                        bool enableVrr = false, bool preferVrrRenderer = false,
                        int vrrDisplayRefreshHz = 0,
-                       bool* effectiveVrr = nullptr, bool smoothVrrFrameTiming = true,
+                       bool smoothVrrFrameTiming = true,
                        bool gamescopeMailbox = false, int vrrLatencyMode = 0,
                        bool gamescopeRepaint = false,
                        VrrTimingOptions vrrTimingOptions = {}, bool ultraLowLatencyVrr = false);
@@ -287,8 +287,9 @@ private:
 
     struct PresentationSettings {
         bool effectiveVsync = false;
-        bool enableFramePacing = false;
-        bool enableVrr = false;
+        bool requestLowLatency = false;
+        bool hostAdaptiveHint = false;
+        bool preferNativePresenter = false;
         bool ultraLowLatencyVrr = false;
         int vrrLatencyMode = 0;
         VrrTimingOptions vrrTimingOptions;

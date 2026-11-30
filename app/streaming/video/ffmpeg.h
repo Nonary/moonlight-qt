@@ -25,6 +25,7 @@ public:
     virtual ~FFmpegVideoDecoder() override;
     virtual bool initialize(PDECODER_PARAMETERS params) override;
     virtual bool isHardwareAccelerated() override;
+    bool probeNativePresentation(bool allowTearing, bool borderless) const override;
     virtual bool isAlwaysFullScreen() override;
     virtual bool isHdrSupported() override;
     virtual int getDecoderCapabilities() override;

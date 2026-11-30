@@ -6,7 +6,7 @@ import QtQuick.Layouts 1.2
 
 ConsoleSettingsSection {
     id: root
-    title: qsTr("VRR timing")
+    title: qsTr("Adaptive buffer")
     property int bufferPerMille: 2000
     property int targetHundredths: 9950
     property int historySeconds: 120

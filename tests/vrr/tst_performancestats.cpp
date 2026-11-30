@@ -9,13 +9,13 @@ using namespace PerformanceStats;
 int main(int argc, char** argv)
 {
     const auto buffer = formatVrr(5700, 1250, 98.25, 999500);
-    assert(buffer == "VRR buffer: 6.95 ms\nPacing score: 98.25% | Goal: 99.95%\n");
+    assert(buffer == "Adaptive buffer: 6.95 ms\nPacing score: 98.25% | Goal: 99.95%\n");
     assert(formatVrr(5700, 0, 0.0, 995000) ==
-           "VRR buffer: 5.70 ms\nPacing score: 0.00% | Goal: 99.50%\n");
+           "Adaptive buffer: 5.70 ms\nPacing score: 0.00% | Goal: 99.50%\n");
     assert(formatVrr(3000, 0, std::nullopt, 999500) ==
-           "VRR buffer: 3.00 ms\nPacing score: collecting | Goal: 99.95%\n");
+           "Adaptive buffer: 3.00 ms\nPacing score: collecting | Goal: 99.95%\n");
     assert(formatVrr(0, 0, std::nullopt, 0) ==
-           "VRR buffer: 0.00 ms\nPacing score: collecting | Goal: N/A\n");
+           "Adaptive buffer: 0.00 ms\nPacing score: collecting | Goal: N/A\n");
 
     const auto fallback = estimateLatencyToPresent(1.8, 3, 7.04, 2.78, 4.55);
     assert(!estimateLatencyToPresent(1.8, 0, 7.04, 2.78, 4.55));

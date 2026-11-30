@@ -112,21 +112,19 @@ flowchart TD
 
 The tolerance deadline is the scheduled presentation time plus the configured lateness tolerance. A miss counts against timing performance even if it is too small for the player to notice. Buffer adjustments affect future frames; they cannot recover time already lost to a late frame.
 
-### Software-based adaptive V-Sync
+### Display synchronization
 
-The presentation mechanism is conceptually similar to [Special K's Latent Sync](https://wiki.special-k.info/advanced/video). It uses software-controlled timing to minimize reliance on conventional V-Sync while respecting the display's refresh constraints.
+Moonlight uses the adaptive buffer on fixed-refresh and VRR displays. With **Allow Tearing** off, the presenter synchronizes frames with the display. With it on, a supported renderer can show a due frame during the current scanout. Parts of two frames may be visible in one refresh.
 
-The client schedules presentations in software and submits frames without waiting for conventional V-Sync whenever the display timing permits. When it cannot safely present a frame this way, it can fall back to **OS-scheduled V-Sync for that frame**. This fallback is used across platforms and lets the operating system handle synchronization when needed.
-
-This approach allows streaming at the full 120 FPS on a compatible 120 Hz display with VRR and the client's V-Sync setting enabled, while avoiding unnecessary synchronization waits whenever possible.
+The **VRR** setting changes the maximum FPS preset. A 120 Hz display switches between 120 and 116 FPS, and a 144 Hz display switches between 144 and 138 FPS. Explicit frame rates are preserved. **Ultra Low Latency** requests native low-latency presentation when the active renderer and output support it.
 
 ### Recovering from late frames
 
 When a frame arrives too late for the current buffer to absorb, a visible hitch may occur. Immediately dropping the frame or presenting the following frame too quickly can make motion appear to skip or suddenly accelerate.
 
-In most cases, preserving a late frame and using OS-scheduled V-Sync when necessary produces smoother motion than immediately dropping it. The recovery logic can also adjust subsequent presentation timing to avoid showing frames too close together. If the stream falls far enough behind and a newer frame is available, the client can still skip ahead to catch up. This behavior also works with **Reduce judder** disabled.
+In most cases, preserving a late frame and using OS-scheduled V-Sync when necessary produces smoother motion than immediately dropping it. The recovery logic can also adjust subsequent presentation timing to avoid showing frames too close together. If the stream falls far enough behind and a newer frame is available, the client can still skip ahead to catch up. This behavior also works with **Frame Pacing** disabled.
 
-## VRR timing settings
+## Frame timing settings
 
 The presets control the trade-off between responsiveness and timing consistency.
 
@@ -157,7 +155,7 @@ These settings can also be customized.
 
 </details>
 
-### Reduce judder
+### Frame Pacing
 
 This optional setting smooths irregularities in the game's original frame pacing, beyond the correction of delivery jitter.
 

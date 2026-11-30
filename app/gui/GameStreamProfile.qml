@@ -22,7 +22,7 @@ NavigableDialog {
     property string appName
     property var resolutionChoices: []
     property var fpsChoices: []
-    property int fpsLimit: 0
+    property bool belowRefresh: false
     property var bitrateOverride
     property var hdrOverride
     property bool desktopPreferences: false
@@ -62,19 +62,14 @@ NavigableDialog {
             if (!refresh) break
             refreshRates.push(refresh)
         }
-        fpsLimit = global.enableVrr && global.enableVsync && global.ultraLowLatencyVrr ?
-                       1 : 0
+        belowRefresh = global.enableVrr
         var globalFps = global.fps
         var rates = [0]
         var rateLabels = [qsTr("Global · %1 FPS").arg(globalFps)]
-        global.getFpsChoices(refreshRates, fpsLimit).forEach(function(choice) {
+        global.getFpsChoices(refreshRates, belowRefresh).forEach(function(choice) {
             if (choice.is_custom) return
             rates.push(Number(choice.video_fps))
-            if (choice.kind === "low-latency-vrr") {
-                rateLabels.push(qsTr("%1 FPS (Low-latency VRR)").arg(choice.video_fps))
-            } else {
-                rateLabels.push(qsTr("%1 FPS").arg(choice.video_fps))
-            }
+            rateLabels.push(qsTr("%1 FPS").arg(choice.video_fps))
         })
         rates.push(0)
         rateLabels.push(qsTr("Custom"))

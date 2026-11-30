@@ -69,20 +69,24 @@ public:
     virtual bool prepareDecoderContext(AVCodecContext* context, AVDictionary** options) override;
     virtual void renderFrame(AVFrame* frame) override;
     void renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer) override;
+    bool synchronizesBufferedPresentation(bool) const override {
+        return m_VkPresentMode == VK_PRESENT_MODE_FIFO_KHR || m_VkPresentMode == VK_PRESENT_MODE_MAILBOX_KHR;
+    }
     virtual IVrrFramePresenter* getVrrFramePresenter() override;
     virtual VrrFallbackReason checkSupport() const override;
     virtual bool canLatchAdaptivePresent() const override;
+    bool probeNativePresentation(bool allowTearing, bool) override;
     bool supportsUltraLowLatencyVrr() const override { return m_UltraLowLatencyVrr; }
 #ifdef Q_OS_LINUX
     static bool supportsUltraLowLatencyOnWindow(SDL_Window* window, int refreshHz, bool hdr);
 #endif
-    bool alwaysSynchronizesAdaptivePresent() const override { return supportsScheduledPresentation(); }
+    bool alwaysSynchronizesAdaptivePresent() const override { return canLatchAdaptivePresent(); }
     bool supportsScheduledPresentation() const override;
     VrrCompositorCadence compositorCadence() const override;
     bool waitForFrameAdmission() override;
     void collectCaptureEstimate(VrrPresentFeedback& feedback) override;
     bool canPrepareBeforeFrameAdmission() const override;
-    bool keepsNewestQueuedFrame() const override { return supportsScheduledPresentation(); }
+    bool keepsNewestQueuedFrame() const override { return canLatchAdaptivePresent(); }
     virtual uint64_t waitForDecode(AVFrame* frame) override;
     std::shared_ptr<VrrPreparedFrame> queueFramePreparation(AVFrame*, uint64_t) override;
     VrrPrepareResult activatePreparedFrame(const std::shared_ptr<VrrPreparedFrame>&,
@@ -258,6 +262,7 @@ private:
     // touches the non-atomic fields after initialization. Window callbacks on
     // the main thread only mark the atomic resize flag; the worker then safely
     // abandons a prepared image before resizing the swapchain.
+    bool m_AllowTearing = false;
     bool m_VrrRequested = false;
     bool m_UltraLowLatencyVrr = false;
     bool m_VrrSuspended = false;

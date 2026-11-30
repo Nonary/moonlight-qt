@@ -7,7 +7,6 @@
 // renderer, so the arithmetic can be tested independently.
 enum class VrrFpsChoiceKind {
     Fixed,
-    LowLatencyVrr,
     Custom,
 };
 
@@ -21,14 +20,6 @@ class VrrRatePolicy
 public:
     // Below-refresh recommendation: floor(refresh - refresh^2 / 3600).
     static int vrrRateForRefresh(int refreshHz);
-
-    // Five sixths of refresh, rounded down to a multiple of five.
-    static constexpr int lowLatencyRateForRefresh(int refreshHz)
-    {
-        return refreshHz > 1 ? (refreshHz / 6) * 5 : 0;
-    }
-
-    static int ultraLowLatencyMaxFps(int refreshHz, bool nativeSupport);
 
     static int rateAfterVrrToggle(int selectedFps, int refreshHz, bool enabled);
 
@@ -49,7 +40,6 @@ public:
     // Keep native and saved custom choices alongside the VRR presets.
     static std::vector<VrrFpsChoice> buildChoices(const std::vector<int>& refreshRates,
                                                  int savedFps,
-                                                 bool windowsVrrEnabled = false,
-                                                 int fpsLimit = 0);
+                                                 bool belowRefresh = false);
 
 };

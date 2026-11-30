@@ -115,11 +115,11 @@ static void checkOverlay(FFmpegVideoDecoder& decoder, VIDEO_STATS& stats, bool d
         assert(text.find("post-output client") == std::string::npos);
         assert(text.find("Total Latency:") == std::string::npos);
         if (stats.vrrTelemetryActive) {
-            assert(text.find("VRR buffer: 6.95 ms\nPacing score: 98.25% | Goal: 99.00%\n") < lastStart);
+            assert(text.find("Adaptive buffer: 6.95 ms\nPacing score: 98.25% | Goal: 99.00%\n") < lastStart);
         }
     }
     if (stats.vrrTelemetryActive) {
-        assert(text.find(detailed ? "GPU wait within rendering: " : "VRR buffer: ") < lastStart);
+        assert(text.find(detailed ? "GPU wait within rendering: " : "Adaptive buffer: ") < lastStart);
     }
 }
 
@@ -219,8 +219,62 @@ static void checkHevcIngressStats()
     assert(text.find("Frame reassembly: 0.30 ms\n") != std::string::npos);
 }
 
+class MainThreadRenderer : public IFFmpegRenderer
+{
+public:
+    MainThreadRenderer() : IFFmpegRenderer(RendererType::Unknown) {}
+    bool initialize(PDECODER_PARAMETERS) override { return true; }
+    bool prepareDecoderContext(AVCodecContext*, AVDictionary**) override { return true; }
+    bool isRenderThreadSupported() override { return false; }
+    void renderFrame(AVFrame* frame) override {
+        assert(SDL_ThreadID() == owner);
+        lastFrame = frame->pts;
+    }
+    void cleanupRenderContext() override {
+        assert(SDL_ThreadID() == owner);
+        ++cleanups;
+    }
+    const SDL_threadID owner = SDL_ThreadID();
+    int64_t lastFrame = 0;
+    unsigned cleanups = 0;
+};
+
+static void checkMainThreadPacing()
+{
+    assert(SDL_InitSubSystem(SDL_INIT_EVENTS | SDL_INIT_TIMER) == 0);
+    MainThreadRenderer renderer;
+    Pacer pacer(&renderer);
+    assert(pacer.initialize(nullptr, 120, false, false, 120, false, {}, 1, {}));
+    const auto submit = [&](int id) {
+        AVFrame* frame = av_frame_alloc();
+        assert(frame);
+        frame->pts = id;
+        pacer.submitFrame(PacedFrame(frame, id, id * 750, true, LiGetMicroseconds()));
+        SDL_Event event{};
+        do {
+            assert(SDL_WaitEventTimeout(&event, 1000) == 1);
+        } while (event.type != SDL_USEREVENT || event.user.code != SDL_CODE_FRAME_READY);
+    };
+    submit(1);
+    pacer.renderOnMainThread();
+    assert(renderer.lastFrame == 1);
+    submit(2);
+    WINDOW_STATE_CHANGE_INFO change{};
+    change.stateChangeFlags = WINDOW_STATE_CHANGE_MINIMIZED;
+    pacer.notifyWindowChanged(&change);
+    pacer.renderOnMainThread();
+    assert(renderer.lastFrame == 1);
+    change.stateChangeFlags = WINDOW_STATE_CHANGE_RESTORED;
+    pacer.notifyWindowChanged(&change);
+    submit(3);
+    pacer.shutdown(); // The worker has posted the handoff and the owner is joining it.
+    assert(renderer.lastFrame == 1 && renderer.cleanups == 1);
+    SDL_QuitSubSystem(SDL_INIT_EVENTS | SDL_INIT_TIMER);
+}
+
 int main()
 {
+    checkMainThreadPacing();
     checkHevcIngressStats();
     checkClockStepOverlayReadiness();
     checkHighRefreshWindow();
@@ -231,7 +285,6 @@ int main()
     FFmpegVideoDecoder decoder(true);
     decoder.m_VideoFormat = VIDEO_FORMAT_PYROWAVE;
     decoder.m_Pacer = new Pacer(nullptr);
-    decoder.m_Pacer->m_Shutdown = true; // The fixture creates no renderer or producer threads.
     auto& telemetry = decoder.m_Pacer->m_Telemetry;
     telemetry.m_CaptureHistory = std::make_shared<CapturePresentationHistory>(readCaptureClock);
 

@@ -387,11 +387,10 @@ VrrTimingParameters vrrTimingParametersForSession(
     // presenter latch that present from live frame statistics instead; the
     // flip queue then shows it at the earliest untorn refresh.
     parameters.nativeFlipProtection = 1;
-    if (allowUnlatchedTearing && !nativeSynchronizedPresentation) {
-        parameters.playoutAdaptiveOnly = 1;
+    if ((allowUnlatchedTearing || config.presentAtSourceDeadline) && !nativeSynchronizedPresentation) {
+        parameters.playoutAdaptiveOnly = config.presentAtSourceDeadline ? 2 : 1;
         parameters.nativeFlipProtection = 0;
-        // Keep a full display period between submissions. Extra guard time
-        // would make that floor slower than the source at the refresh ceiling.
+        // Tearing needs no guard margin. Historical mode 1 still has a one-period floor.
         parameters.minimumGuardUs = 0;
         parameters.maximumBaseGuardUs = 0;
         parameters.maximumAdaptiveGuardUs = 0;
@@ -1267,7 +1266,7 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
         const bool queueOwnsSpacing = m_Parameters.latchedFloorDisabled >= 2 &&
             m_CanLatchPresentation && m_LatchedPresentation &&
             !m_Parameters.nativeScheduledPresentation;
-        if (queueOwnsSpacing && m_Parameters.latchedFloorDisabled >= 3) {
+        if (!m_Parameters.enforceScanoutSpacing() || (queueOwnsSpacing && m_Parameters.latchedFloorDisabled >= 3)) {
             // The queue already owns physical display spacing. Reapplying a
             // raw CPU-enqueue floor here bypasses PhaseTrajectory::commit()'s
             // tolerance gate: even entirely in-tolerance wake-up variation
@@ -1289,7 +1288,7 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
         trajectory = m_PhaseTrajectory.plan(uint64_t(frame.frameNumber()),
             addSigned(m_SourceTimeUs, smoothingUs), originalTargetUs, targetUs,
             saturatingAdd(nowUs, saturatingAdd(renderOffsetUs, m_Parameters.presentationSafetyUs)),
-            m_DisplayPeriodUs, ownershipFloor, intervalQualityToleranceUs(m_Parameters),
+            !m_Parameters.enforceScanoutSpacing() ? 0 : m_DisplayPeriodUs, ownershipFloor, intervalQualityToleranceUs(m_Parameters),
             m_SourcePeriodUs, valid, catchupCarryLimitUs());
         targetUs = trajectory.targetUs;
         requestedPhaseTargetUs = std::max(requestedPhaseTargetUs, trajectory.requestedTargetUs);
@@ -3250,7 +3249,7 @@ uint64_t VrrTimingController::targetWakeLeadUs() const
 
 uint64_t VrrTimingController::earliestSubmissionUs() const
 {
-    if (!m_HaveLastSubmission) {
+    if (!m_HaveLastSubmission || !m_Parameters.enforceScanoutSpacing()) {
         return 0;
     }
     if (m_Parameters.nativeScheduledPresentation != 0) {

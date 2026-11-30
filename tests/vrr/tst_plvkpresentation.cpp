@@ -10,9 +10,9 @@ int failures = 0;
 void check(PlVkVrrSurface surface, bool wsi,
            std::initializer_list<VkPresentModeKHR> available,
            std::optional<VkPresentModeKHR> expected, const char* description,
-           bool gamescopeMailbox = true)
+           bool gamescopeMailbox = true, bool allowTearing = false)
 {
-    const auto selected = selectPlVkVrrPresentMode(surface, wsi, gamescopeMailbox,
+    const auto selected = selectPlVkVrrPresentMode(surface, wsi, gamescopeMailbox, allowTearing,
         [&](VkPresentModeKHR mode) {
             return std::find(available.begin(), available.end(), mode) != available.end();
         });
@@ -55,7 +55,7 @@ int main()
     check(Surface::Gamescope, false, {fifo, mailbox}, std::nullopt,
           "unchecked experiment preserves non-WSI fallback", false);
     check(Surface::Gamescope, true, {fifo, mailbox, immediate}, immediate,
-          "unchecked experiment preserves Immediate priority", false);
+          "tearing permission permits Immediate on Gamescope", false, true);
     check(Surface::Wayland, false, {fifo, mailbox}, mailbox,
           "unchecked experiment does not affect ordinary Wayland", false);
 
@@ -66,7 +66,7 @@ int main()
     check(Surface::Gamescope, false, {fifo, mailbox}, mailbox,
           "Gamescope Mailbox support must not depend on a WSI environment flag");
     check(Surface::Gamescope, true, {fifo, mailbox, immediate}, immediate,
-          "existing Gamescope Immediate presentation must retain priority");
+          "Gamescope Immediate is preferred with tearing allowed", true, true);
     check(Surface::Gamescope, true, {fifo}, fifo,
           "FIFO-only Gamescope WSI must retain adaptive-worker compatibility");
     check(Surface::Gamescope, false, {fifo}, std::nullopt,
@@ -76,9 +76,13 @@ int main()
     check(Surface::Wayland, false, {fifo, immediate}, std::nullopt,
           "ordinary Wayland must not use Immediate as a substitute");
     check(Surface::Immediate, false, {fifo, mailbox, immediate}, immediate,
-          "X11 and KMSDRM must retain Immediate priority");
-    check(Surface::Immediate, true, {fifo, mailbox}, std::nullopt,
-          "a WSI flag alone must not enable the Gamescope exception on ordinary X11");
+          "X11 and KMSDRM prefer Immediate with tearing allowed", true, true);
+    check(Surface::Immediate, true, {fifo, mailbox}, mailbox,
+          "ordinary X11 prefers tear-free Mailbox when available");
+    check(Surface::Wayland, false, {mailbox, immediate}, immediate,
+          "tearing permission prefers Immediate over Mailbox", false, true);
+    check(Surface::Wayland, false, {fifo, VK_PRESENT_MODE_FIFO_RELAXED_KHR}, VK_PRESENT_MODE_FIFO_RELAXED_KHR,
+          "late frames may tear on relaxed FIFO", false, true);
     check(Surface::Unsupported, true, {fifo, mailbox, immediate}, std::nullopt,
           "an unsupported window backend must not qualify for VRR");
     return failures ? 1 : 0;

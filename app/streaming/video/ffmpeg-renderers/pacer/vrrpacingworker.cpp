@@ -677,6 +677,7 @@ int VrrPacingWorker::run()
         }
 
         VrrPresentRequest presentRequest;
+        presentRequest.captureStartHostUs = frame.captureStartHostUs();
         presentRequest.latchedPresentation = decision.latchedPresentation;
         presentRequest.collectDiagnostics = m_DeepTraceEnabled;
         if (m_NativeScheduledPresentation) presentRequest.displayTargetUs = decision.targetUs;
@@ -766,7 +767,7 @@ int VrrPacingWorker::run()
                        preparation.prepared ? TraceDisposition::Interrupted :
                                               TraceDisposition::PreparationFailed);
             noteDrop();
-            deferFrame(std::move(frame));
+            deferFrame(std::move(frame), feedback.presented);
             continue;
         }
 
@@ -855,7 +856,7 @@ int VrrPacingWorker::run()
             recordFrameCompletion(queuedFrame, decision, feedback, telemetry,
                        TraceDisposition::Interrupted);
             noteDrop();
-            deferFrame(std::move(frame));
+            deferFrame(std::move(frame), feedback.presented);
             continue;
         }
 
@@ -901,7 +902,7 @@ int VrrPacingWorker::run()
 
                 // A second check protects against a clock anomaly between the
                 // first check and the actual call boundary.
-                if (telemetry.spacingMarginUs < 0) {
+                if (telemetry.spacingMarginUs < 0 && m_TimingController->parameters().enforceScanoutSpacing()) {
                     const uint64_t deficitUs = static_cast<uint64_t>(
                         -(telemetry.spacingMarginUs + 1)) + 1;
                     telemetry.spacingDeficitUs = std::max(
@@ -966,7 +967,7 @@ int VrrPacingWorker::run()
             recordFrameCompletion(queuedFrame, decision, feedback, telemetry,
                        TraceDisposition::Interrupted);
             noteDrop();
-            deferFrame(std::move(frame));
+            deferFrame(std::move(frame), feedback.presented);
             continue;
         }
 
@@ -1190,7 +1191,7 @@ int VrrPacingWorker::run()
                    outputDropped ?
                        TraceDisposition::OutputDropped :
                        TraceDisposition::Presented);
-        deferFrame(std::move(frame));
+        deferFrame(std::move(frame), feedback.presented);
     }
 
     if (reservedFrame) {
@@ -1200,6 +1201,7 @@ int VrrPacingWorker::run()
     }
     // Release any native state retained between preparation and presentation.
     m_Presenter->cancelFrame();
+    m_Presenter->finishOnWorkerThread();
     return 0;
 }
 
@@ -1457,6 +1459,10 @@ void VrrPacingWorker::recordSubmission(
     telemetry.hadPriorSubmission =
         m_TimingController->hasLastSubmission();
 
+    // The pre-present spacing check measures a candidate. Only a submitted frame
+    // has an actual submission interval, including after a cancelled SDL handoff.
+    telemetry.presentSpacingUs = 0;
+    telemetry.spacingMarginUs = 0;
     if (feedback.presented) {
         telemetry.submitErrorUs = signedDifference(
             telemetry.submissionBoundaryUs, decision.targetUs);
@@ -1517,7 +1523,8 @@ void VrrPacingWorker::recordSubmission(
         feedback.presentationUncertaintyUs;
     m_TimingController->notePresentation(observation);
 
-    if (m_Telemetry != nullptr) {
+    // Buffered renderers supply their native capture observations through renderFrameWithCaptureTiming().
+    if (m_Telemetry != nullptr && !m_Presenter->readsSourceOnlyAtPresent()) {
         Overlay::TimingGraphInput event;
         event.backend = feedback.nativeBackendValid ? uint32_t(feedback.nativeBackend) : 0;
         event.submitted = observation.submitted && feedback.submissionTimeValid;
@@ -1538,8 +1545,9 @@ void VrrPacingWorker::recordSubmission(
     }
 }
 
-void VrrPacingWorker::deferFrame(PacedFrame&& frame)
+void VrrPacingWorker::deferFrame(PacedFrame&& frame, bool presented)
 {
+    if (!presented && m_Presenter->readsSourceOnlyAtPresent()) return;
     // Keep the last frame alive until a subsequent result so a decoder-owned
     // surface cannot be recycled while GPU work from this present still reads
     // it. The move assignment frees the older deferred frame outside queues.

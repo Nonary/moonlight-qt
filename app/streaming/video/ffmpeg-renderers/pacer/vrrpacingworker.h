@@ -213,7 +213,7 @@ private:
                           uint64_t operationStartUs,
                           uint64_t operationEndUs,
                           FrameTelemetry& telemetry);
-    void deferFrame(PacedFrame&& frame);
+    void deferFrame(PacedFrame&& frame, bool presented);
     void noteDrop();
     void publishReceiveDeadline(const PacedFrame& frame,
                                 const VrrTimingDecision& decision);

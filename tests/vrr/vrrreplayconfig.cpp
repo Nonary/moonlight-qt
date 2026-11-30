@@ -512,8 +512,8 @@ bool validateVrrTimingParameters(const VrrTimingParameters& value,
     if (value.playoutDelayAdaptive > 1) {
         return fail("playout_delay_adaptive must be 0 or 1");
     }
-    if (value.playoutAdaptiveOnly > 1) {
-        return fail("playout_adaptive_only must be 0 or 1");
+    if (value.playoutAdaptiveOnly > 2) {
+        return fail("playout_adaptive_only must be between 0 and 2");
     }
     if (value.nativeSynchronizedPresentation > 1) {
         return fail("native_synchronized_presentation must be 0 or 1");

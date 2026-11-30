@@ -40,6 +40,7 @@ enum class VrrNativePresentationBackend : uint8_t {
     Vulkan = 2,
     Composition = 3,
     Metal = 4,
+    BufferedRenderer = 5, // CPU handoff. Native result and display identity are unavailable.
 };
 
 // Observation-only D3DKMT raster sample bracketed on the Moonlight clock.
@@ -325,6 +326,7 @@ struct VrrPresentFeedback {
 // preparation so swapchain-based backends can select the mode before acquiring
 // an image. Backends must advertise latch support only when they honor it.
 struct VrrPresentRequest {
+    uint64_t captureStartHostUs = 0;
     bool latchedPresentation = false;
     bool collectDiagnostics = false;
     // Zero retains the immediate path. A supported native backend accepts
@@ -383,6 +385,10 @@ public:
 
     // Join preparation before renderer teardown. Must also cancel queued work.
     virtual void stopFramePreparation() {}
+    virtual void finishOnWorkerThread() {}
+    // A cancelled combined render/present never touched the source. Keep the
+    // last successful source alive until the next actual render completes.
+    virtual bool readsSourceOnlyAtPresent() const { return false; }
 
     // Thread-safe interruption only: do not acquire rendering locks or release
     // resources. Called before joining the worker, and on window transitions.
@@ -407,6 +413,8 @@ public:
 
     virtual bool supportsScheduledPresentation() const { return false; }
     virtual bool supportsUltraLowLatencyVrr() const { return false; }
+    // Pre-launch query on the selected renderer and output. Playback rechecks its real window.
+    virtual bool probeNativePresentation(bool /*allowTearing*/, bool /*borderless*/) { return false; }
     virtual bool probeUltraLowLatencyVrr() const { return false; }
 
     virtual bool supportsGapRefresh() const { return false; }

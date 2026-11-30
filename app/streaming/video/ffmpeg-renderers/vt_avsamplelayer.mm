@@ -389,7 +389,7 @@ public:
 
             [contentView addSubview: m_StreamView];
 
-            if (params->enableFramePacing) {
+            if (params->enableVsync) {
                 if (!initializeVsyncCallback(&info)) {
                     return false;
                 }

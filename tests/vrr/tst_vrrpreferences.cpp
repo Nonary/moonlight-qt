@@ -1,4 +1,5 @@
 #include <QSignalSpy>
+#include "cli/commandlineparser.h"
 #include "settings/streamingpreferences.h"
 #include <QSettings>
 #include <QTemporaryDir>
@@ -50,6 +51,56 @@ private slots:
         QCOMPARE(changed.count(), 2);
     }
 
+    void framePacingMigration()
+    {
+        auto* prefs = StreamingPreferences::get();
+        prefs->reload();
+        QVERIFY(prefs->smoothVrrFrameTiming);
+        QSettings().setValue("framepacing", false);
+        prefs->reload();
+        QVERIFY(!prefs->smoothVrrFrameTiming);
+        prefs->smoothVrrFrameTiming = true;
+        prefs->save();
+        prefs->reload();
+        QVERIFY(prefs->smoothVrrFrameTiming);
+    }
+    void streamCommandLineOverrides()
+    {
+        auto* prefs = StreamingPreferences::get();
+        prefs->reload();
+        StreamCommandLineParser parser;
+        const QStringList command{"moonlight", "stream", "host", "game"};
+        parser.parse(command + QStringList{"--allow-tearing", "--vsync", "--no-frame-pacing",
+            "--vrr-smooth-frame-timing", "--vrr", "--fps", "120"}, prefs);
+        QVERIFY(!prefs->enableVsync);
+        QVERIFY(!prefs->smoothVrrFrameTiming);
+        QVERIFY(prefs->enableVrr);
+        QCOMPARE(prefs->resolvePresetFps(prefs->fps, 120), 120);
+        parser.parse(command + QStringList{"--no-allow-tearing", "--no-vsync", "--frame-pacing"}, prefs);
+        QVERIFY(prefs->enableVsync);
+        QVERIFY(prefs->smoothVrrFrameTiming);
+        prefs->reload();
+        QVERIFY(!prefs->customFps);
+        QVERIFY(!prefs->enableVrr);
+    }
+    void maximumPresetFollowsDisplay()
+    {
+        auto* prefs = StreamingPreferences::get();
+        prefs->reload();
+        prefs->fps = 120;
+        prefs->fpsPreset = StreamingPreferences::MaximumFpsPreset;
+        prefs->enableVrr = true;
+        prefs->save();
+        prefs->reload();
+        QCOMPARE(prefs->resolvePresetFps(120, 120), 116);
+        QCOMPARE(prefs->resolvePresetFps(120, 144), 138);
+        QCOMPARE(prefs->fpsAfterVrrToggle(144, false), 144);
+        prefs->fpsPreset = StreamingPreferences::ExplicitFpsPreset;
+        QCOMPARE(prefs->resolvePresetFps(120, 120), 120);
+        prefs->fpsPreset = StreamingPreferences::LegacyFpsPreset;
+        prefs->customFps = true;
+        QCOMPARE(prefs->resolvePresetFps(120, 120), 120);
+    }
     void retiredDxgiWaitablePreference()
     {
         auto* prefs = StreamingPreferences::get();

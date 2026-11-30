@@ -1973,6 +1973,26 @@ void testSoftwarePacedTearingAtRefreshCeiling()
     }
 }
 
+void testDueFrameCanTearBeforeNextRefresh()
+{
+    // The first frame was delayed. Its successor becomes due just after scanout
+    // started, so forcing a full refresh between submissions would miss this slot.
+    auto session = config(240, 120);
+    session.presentAtSourceDeadline = true;
+    session.smoothFrameTiming = false;
+    session = vrrProductionSessionConfig(session);
+    auto policy = vrrTimingParametersForSession(session);
+    VrrTimingController controller(session, true, policy);
+    const auto first = controller.schedule(frame(1, 0, true, 100000), 100000);
+    controller.noteSubmission(true, false, first.targetUs + 3000);
+    const auto ready = first.targetUs + 4200;
+    const auto due = controller.schedule(frame(2, 375, true, ready), ready);
+    expect(!due.latchedPresentation && !policy.nativeFlipProtection &&
+           controller.earliestSubmissionUs() == 0 &&
+           due.targetUs < first.targetUs + 3000 + controller.displayPeriodUs(),
+           "a due frame may tear within the previous submission's refresh");
+}
+
 void testBalancedReadinessFloorFollowsLoad()
 {
     // Captures that recorded a readiness floor replay it: the delay is
@@ -4794,6 +4814,7 @@ int main()
     }
     testWithinToleranceCannotCreateQueuedRecovery();
     testSoftwarePacedTearingAtRefreshCeiling();
+    testDueFrameCanTearBeforeNextRefresh();
     testPresentTiming();
     testSourceRelativeCadenceDetection();
     testNativeScheduledRetimingBounds();

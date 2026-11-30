@@ -93,8 +93,7 @@ typedef struct _DECODER_PARAMETERS {
     int height;
     int frameRate;
     bool enableVsync;
-    bool enableFramePacing;
-    // VRR is an opt-in, session-snapshotted third pacing mode.
+    // The current output and renderer may qualify for native adaptive presentation.
     bool enableVrr;
     bool ultraLowLatencyVrr = false;
     // Select the VRR-capable renderer without activating VRR presentation.
@@ -135,6 +134,7 @@ public:
     virtual ~IVideoDecoder() {}
     virtual bool initialize(PDECODER_PARAMETERS params) = 0;
     virtual bool isHardwareAccelerated() = 0;
+    virtual bool probeNativePresentation(bool, bool) const { return false; }
     virtual bool isAlwaysFullScreen() = 0;
     virtual bool isHdrSupported() = 0;
     virtual int getDecoderCapabilities() = 0;

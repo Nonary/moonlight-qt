@@ -757,6 +757,11 @@ public:
             m_DisplayTiming.supportsExternalVariableRefreshRate(static_cast<int>(m_FrameRateRange.preferred));
     }
 
+    bool probeNativePresentation(bool allowTearing, bool borderless) override
+    {
+        return !allowTearing && borderless && m_DisplayTiming.supportsVariableRefresh();
+    }
+
     bool probeUltraLowLatencyVrr() const override
     { @autoreleasepool {
         if (!m_DisplayTiming.nativeFullscreen ||
@@ -783,6 +788,8 @@ public:
         SDL_Metal_DestroyView(view);
         return supported;
     }}
+
+    bool alwaysSynchronizesAdaptivePresent() const override { return true; }
 
     bool canLatchAdaptivePresent() const override
     {
@@ -895,7 +902,8 @@ public:
         feedback.nativePresentStartUs = LiGetMicroseconds();
         feedback.submissionTimeValid = true;
         feedback.submissionTimeUs = feedback.nativePresentStartUs;
-        [m_PreparedDrawable presentAfterMinimumDuration:m_DisplayTiming.minimumRefreshInterval];
+        if (m_UseMinimumDuration) [m_PreparedDrawable presentAfterMinimumDuration:m_DisplayTiming.minimumRefreshInterval];
+        else [m_PreparedDrawable present];
         feedback.nativePresentEndUs = LiGetMicroseconds();
         feedback.nativePresentResultValid = true;
         feedback.nativePresentResult = 0; // Metal's presentation method returns void.
@@ -1046,6 +1054,7 @@ public:
         m_Window = params->window;
         m_VrrEnabled = params->enableVrr && params->enableVsync && !params->testOnly;
         m_FixedVsyncEnabled = params->enableVsync;
+        m_UseMinimumDuration = params->ultraLowLatencyVrr;
         m_DisplayTiming = queryMacDisplayTiming(m_Window);
         m_FrameRateRange = CAFrameRateRangeMake(params->frameRate, params->frameRate, params->frameRate);
 
@@ -1396,6 +1405,7 @@ private:
     CAMetalDisplayLink* m_MetalDisplayLink API_AVAILABLE(macos(14.0));
     bool m_VrrEnabled;
     bool m_VrrSuspended;
+    bool m_UseMinimumDuration = false;
     bool m_FixedVsyncEnabled;
     bool m_RendererFailed;
     QString m_CalibrationIdentity;

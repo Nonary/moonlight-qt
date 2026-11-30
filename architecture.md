@@ -1,12 +1,11 @@
 # Streaming and VRR architecture
 
-Source baseline: `master` at `90399ebe` plus the Ultra Low Latency buffer
-correction, with VRR18 interval feedback revision 21 and worker Reduce judder
-mode 10, built on the full-refresh buffer policy in `b88a77ff`.
-Buffer growth uses delivery and decode readiness at both ends of an interval.
-Windows uses DXGI at full refresh. Ultra Low Latency VRR uses qualified
-Windows Composition, external macOS Metal, SteamOS Gaming Mode, or desktop Wayland presentation and retains the
-adaptive buffer configured in the VRR timing profile.
+Source baseline: shared frame pacing on top of `e77ff437`. Every Moonlight-owned
+decoded frame enters the adaptive input buffer. Fixed and variable refresh use
+the same controller. Frame Pacing enables source cadence smoothing. Allow
+Tearing applies at presentation, and the VRR preference selects the maximum
+FPS preset. Ultra Low Latency requests a qualified native presenter independently.
+The original Valve Steam Link SLVideo decoder owns its own external presentation.
 The opt-in Windows Composition gap refresh uses first-packet RTP timing and
 verified independent-flip feedback as described in section 10.4.
 The custom profile exposes the frame allowance, timing target, score history,
@@ -80,10 +79,7 @@ FFDecoder thread: pull decode unit -> avcodec_send_packet
     |                            -> avcodec_receive_frame
     | AVFrame + retained identity/timing metadata + decode GPU boundary
     v
-Pacer selection
-    +-- legacy queues / V-sync source / renderer
-    |
-    +-- VrrPacingWorker: bounded decoded-frame queue
+Pacer -> VrrPacingWorker: bounded decoded-frame queue
           -> establish the backend decode dependency; record any CPU wait
           -> controller computes source slot, target, render-start deadline
           -> discard stale work when a newer frame is available
@@ -188,39 +184,25 @@ the live path records and which parts replay holds fixed.
 ### 3.1 Preferences are not proof of an active mode
 
 `StreamingPreferences` persists ordinary settings through `QSettings`.
-At the inspected revision, V-sync defaults on and VRR defaults off. The VRR
-timing selector defaults to Balanced Target for new users, with the saved-checkbox
-migration described above. Reduce judder defaults on, preserves the saved
-`smoothvrrframetiming` choice, and enables the moderate cadence smoother below.
-Legacy frame pacing defaults off. The default requested stream is 720p60.
-These are defaults, not evidence of the user's current saved settings.
+Allow Tearing defaults off and stores the inverse of the existing V-sync
+preference. Frame Pacing defaults on. The saved `smoothvrrframetiming` value
+takes precedence over a legacy `framepacing` setting. Turning smoothing off
+still leaves the adaptive buffer and its selected timing profile active.
 
-The FPS picker offers fixed 30 and 60 FPS, usable native display rates, and a
-below-refresh recommendation such as 116 FPS at 120 Hz. Windows with VRR and
-V-sync also offers a lower latency preset when Ultra Low Latency is off. When
-Ultra Low Latency is enabled, the picker replaces the maximum-refresh preset
-with its below-refresh recommendation and preserves explicit custom and per-game
-rates; stream negotiation does not impose a cap on custom rates. Existing
-settings created before the custom-selection marker cannot distinguish a custom
-value equal to native refresh from the native preset.
-
-The native presentation path is qualified using the actual surface and device.
-SteamOS 3.10 and KDE Plasma 6.8 are recommended, not runtime version gates.
-When the presenter is unavailable Moonlight warns and uses ordinary VRR. The
-selected timing profile controls the adaptive buffer on either path.
-
-Toggling VRR in Windows Settings swaps the global FPS between the fastest
-display's native rate and its near-refresh preset, when the current selection
-matches the rate for the previous mode. It also updates the suggested bitrate
-when automatic bitrate adjustment is enabled. Other saved rates and per-game
-overrides remain selectable. The native rate can still be picked with VRR on.
+Enabling the VRR preference replaces the maximum-refresh FPS preset with the
+existing below-refresh recommendation, such as 116 FPS at 120 Hz or 138 FPS at
+144 Hz. Selecting the maximum preset follows the launch display. Explicit FPS
+values, per-game overrides and command-line FPS requests stay at the selected
+rate. Older settings without a preset marker infer the maximum from the saved
+rate and refresh preference. Automatic bitrate adjustment follows a changed
+maximum preset. The native presenter and Ultra Low Latency qualify separately.
 
 GUI launches snapshot resolution, frame rate, bitrate, and HDR for the selected
 host and game. Each unset field inherits its global preference. CLI launches
 snapshot the preferences supplied by the command line. `m_StreamConfig.fps`
 receives the resolved frame rate.
 
-For SteamOS Gaming Mode Flatpak launches with VRR requested, Start and Resume
+For SteamOS Gaming Mode Flatpak launches, Start and Resume
 share an asynchronous performance-overlay check. The probe verifies Gamescope
 focus on Moonlight's Xwayland window, the running MangoApp window and its X
 client owner, and agreement between MangoApp's external-overlay role and the
@@ -234,7 +216,7 @@ the warning and skip the probe on later launches.
 
 On SteamOS, the optional BenQ GR10 helper runs before Moonlight probes the
 presentation settings or asks the host to launch. The app checks the opt-in,
-VRR and V-sync preferences, selected output, and versioned helper socket. The
+selected output, and versioned helper socket. The
 privileged helper independently verifies the Deck, GR10 USB topology and the sole
 connected external DRM output. It uses connector VRR capability and range, plus
 current EDID VRR advertisement or a previously observed working range for that
@@ -244,50 +226,26 @@ and any prior USB Ethernet route. Recovery results are diagnostic; the normal
 presentation snapshot still owns VRR and FPS policy. The optional system trace
 records DRM ownership, connector state, range, and DP AUX EDID samples.
 
-`snapshotPresentationSettings()` resolves that request for the session:
+The session snapshots window mode, tearing permission, smoothing, timing profile
+and Ultra Low Latency. `qualifyPresentation()` reads the window's display
+refresh at launch and on decoder recreation. A stream at or below a known
+refresh can use a native adaptive presenter. Window mode and the negotiated
+stream FPS persist across display changes. Each decoder setup qualifies the
+actual renderer and surface again.
 
-1. Query the actual window display refresh. An unavailable refresh may fall
-   back to 60 Hz for legacy behavior, but that fallback cannot qualify VRR.
-2. Resolve effective V-sync. A requested FPS over refresh plus 5 disables it.
-3. Require readable refresh, effective V-sync, and stream FPS no greater than
-   display refresh for VRR.
-4. Force effective desktop fullscreen when VRR is accepted, keeping the saved
-   window preference intact. macOS uses native Cocoa fullscreen/Spaces for it;
-   Windows/Linux retain the borderless desktop path.
-5. If VRR was requested but rejected and effective V-sync remains enabled,
-   enable fixed pacing even if the separate legacy pacing checkbox is off.
+On macOS the native screen timing query checks its maximum and variable interval
+range. Native Metal requires Cocoa fullscreen. Its external-display Ultra Low
+Latency path also checks the requested rate and drawable capabilities. On
+Windows the D3D11 backend checks the adapter, output, flip chain and GPU fence.
+On Linux Vulkan checks the surface's supported modes and, for scheduled
+presentation, its timing and feedback capabilities.
 
-On macOS, the strict refresh query first uses `NSScreen.maximumFramesPerSecond`.
-The FPS picker uses the same native maximum; a ProMotion mode whose SDL refresh
-is zero therefore contributes its actual 120 Hz choices. Session VRR additionally
-requires finite, positive native intervals and
-`maximumRefreshInterval - minimumRefreshInterval > 1 us`. A fixed-refresh
-screen cannot qualify merely by advertising a high maximum FPS. The window's
-actual screen is queried on the main thread. Display-list queries match SDL
-desktop bounds to CoreGraphics display IDs instead of assuming enumeration order.
-Moving an active VRR window recreates the Metal renderer; an unavailable or
-fixed range, or changed maximum refresh, disables VRR for that connection and
-uses fixed pacing. Reconnect to qualify a later display again.
-Before initializing SDL video, a requested Mac VRR+V-sync session forces
-`SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES=1`. This overrides saved borderless/notch
-presentation choices for that connection because SDL caches the hint at Cocoa
-driver startup. The Metal presenter additionally requires that the Cocoa window
-actually entered native fullscreen; the hint alone does not qualify playback.
-Before the host request, a Mac Ultra Low Latency session qualifies the
-streaming window in native fullscreen on the selected external display. The
-selected decoder must use Metal and acquire a drawable that can use
-minimum-duration presentation. The display's native range must contain the
-requested rate. Custom and per-game rates remain unchanged when qualification
-fails. Playback reuses the qualified window. If it leaves native fullscreen or
-the display identity, timing range, or presenter no longer qualifies, playback
-can fall back to fixed pacing at the agreed FPS.
-
-The renderer must subsequently support the mode. The Pacer constructs
-`VrrSessionConfig`, checks the presenter, resolves the buffer and smoothing
-settings, and starts the worker.
-Unsupported presentation or failed worker initialization falls back to the
-legacy path. A UI checkbox alone cannot establish DXGI capability, active
-adaptive presentation, or that the physical panel is varying refresh.
+The Pacer starts the same worker with either the qualified native presenter or
+an adapter for the renderer's ordinary draw operation. Renderers restricted to
+the main thread use a single interruptible SDL event handoff. A tearing-capable
+presenter can submit a due frame at the buffered source deadline. A synchronized
+presenter follows the display. Native feedback describes the presentation
+boundary the backend can observe.
 
 `tracevrrframes` defaults to false. The Settings checkbox enables diagnostic
 frame tracing only, with export of the latest completed recording and a button
@@ -338,7 +296,7 @@ also applies route-dependent packet-size limits. These are transport decisions,
 not VRR scheduling parameters.
 
 When VRR presentation qualifies for the session
-(`m_PresentationSettings.enableVrr`, decided before launch), `NvHTTP::startApp`
+(`m_PresentationSettings.hostAdaptiveHint`, probed on the selected decoder before launch), `NvHTTP::startApp`
 adds `clientVrrRequested=1` to the launch/resume query. Hosts that do not know
 it ignore it. Vibeshine uses it for a low-latency WGC buffer and, in its
 Automatic virtual-display capture mode (`vibe-test` 09b09ae8), holds the
@@ -490,9 +448,7 @@ after completion and must not be retained as frame storage.
 For each output `AVFrame`, the decoder associates queued metadata with that
 output, stamps decode completion, and copies frame number, RTP identity,
 receive/reassembly time, and decode-submit time into the VRR frame record.
-Legacy rendering uses `frame->pts` for source timing and a local `pkt_dts` handoff
-timestamp for queue measurements. Those fields should not be substituted for
-the explicit VRR timing fields.
+FFmpeg and PyroWave feed the same move-only frame record to the worker.
 
 `ffGetFormat()` selects the pixel format expected by the chosen renderer and
 refuses an incompatible ordinary FFmpeg fallback. Windows has DXVA2 and D3D11VA
@@ -505,10 +461,10 @@ decoder destruction has main-thread/API constraints, and units can be ignored
 while that lock is held, with refresh recovery after recreation. The FFmpeg
 pull path is the important steady-state path for this fork.
 
-Legacy Pacer queues drop old frames at their bounds and move frames according
-to the V-sync/render path. They defer freeing a rendered frame to protect GPU
-use. VRR replaces that pacing mechanism with its worker and explicit presenter
-contract; it does not replace network assembly or codec reference handling.
+The worker owns the decoded-frame queue and retains a source until the presenter
+can release it. The buffered adapter retains the last rendered frame across a
+cancelled handoff. Asynchronous native capture observations keep their original
+frame identity and stop contributing after the session closes.
 
 ## 7. VRR worker: queue, execution, and lifecycle
 
@@ -521,7 +477,7 @@ allowances default to half, one, or four fitted source frames for Low Latency,
 Balanced Target, or Smooth and can be customized. The queue limit in
 `playoutQueueLimitUs()` remains a safety
 bound on those allowances:
-waiting frames x period, minus render lead and the full Reduce judder retiming
+waiting frames x period, minus render lead and the full Frame Pacing retiming
 budget. With three frames at 116 FPS that budget was ~16.9 ms once the retiming
 cap rose to 6 ms, so Smooth's 24 ms ceiling was unreachable and live overlays
 showed "limit 16.86 ms" (capture 20260922-221707). The decoder pool reserves
@@ -745,7 +701,7 @@ rate. The normalized producer mapping uses prompt GPU completion observations;
 a delayed collection can include queue residence and is not treated as GPU
 service. Real readiness still constrains the submitted frame.
 
-Worker-paced Reduce judder (mode 10) uses the fitted clock for
+Worker-paced Frame Pacing (mode 10) uses the fitted clock for
 display-limited, regular and coarsely quantized source cadence. With display
 headroom, variation in two-frame RTP averages beyond the selected tolerance
 on a finer timestamp grid selects a local correction. When the fitted source intervals
@@ -771,10 +727,10 @@ release trials price both endpoints of the actual intended interval and
 retain evidence across small changes in the fitted FPS when their tested
 buffer levels still agree. Mode 2 retains the recorded phase-locked policy
 for exact replay. Native future-target
-Reduce judder uses the tolerance-bounded source-gap path.
-Existing installations keep their saved Reduce judder choice when the retired
+Frame Pacing uses the tolerance-bounded source-gap path.
+Existing installations keep their saved Frame Pacing choice when the retired
 Absorb Microstutter setting is removed. Session-policy replay uses the same
-Reduce judder choice for captures recorded with Absorb enabled. The
+Frame Pacing choice for captures recorded with Absorb enabled. The
 controller also uses bounded phase-trajectory catch-up, readiness and display
 floors, and presenter-specific latch protection. Applied input buffering,
 planned extra delay, queue capacity and retained phase are distinct quantities.
@@ -810,7 +766,7 @@ window qualifies service capacity and supplies the diagnostic mean. Growth also 
 readiness evidence and available buffer capacity. Schema-6
 captures with VRR18 feedback revision 1 retain the separate averaged control
 score in exact replay. Revision 2 records the shared score policy.
-Revision 3 compares adjacent RTP slots after Reduce judder with the fitted
+Revision 3 compares adjacent RTP slots after Frame Pacing with the fitted
 source period. A source interval outside the configured tolerance cannot
 authorize growth or renew the pressure hold, including when its late frame
 is blamed for a compressed successor. The one-second qualification window
@@ -1250,7 +1206,7 @@ capture from the reporting client was available to replay.
 The renderer prefers the adapter owning the display, creates a flip-discard
 HWND swapchain with five buffers, and chooses appropriate RGBA/10-bit format.
 It checks tearing support and uses `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` when
-supported. Adaptive eligibility checks effective V-sync, borderless fullscreen,
+supported. Adaptive eligibility checks borderless fullscreen,
 flip-model state, refresh, renderer threading, readiness fencing, tearing
 capability/flags, and render/output adapter compatibility. Actual swapchain and
 fullscreen descriptors are rechecked through display transitions.
@@ -1352,43 +1308,17 @@ measurement of total GPU execution time.
 
 ### 10.2 Native Present parameters and telemetry
 
-On the DXGI path, `D3D11VARenderer::presentAdaptive()` creates one
-`DxgiPresentParameters` value from the controller's latch request and native
-predecessor protection. The same value supplies native
-telemetry and `presentPreparedFrame()`, which forwards it to DXGI:
+The synchronized DXGI path uses `Present(1, 0)`. With Allow Tearing and a
+qualified tearing flip chain, DXGI uses `Present(0, DXGI_PRESENT_ALLOW_TEARING)`
+at the buffered source deadline. The ordinary buffered D3D11 draw path also
+uses the requested interval and the flags supported by its chain. The native
+trace records the same parameters sent to the swapchain. Composition is always
+synchronized. `MOONLIGHT_VRR_SYNC_FLIPS=1` forces synchronization for diagnosis.
 
-- Latched: `Present(1, 0)`.
-- Adaptive: `Present(0, DXGI_PRESENT_ALLOW_TEARING)`.
-- Legacy: interval zero with the existing `legacyPresentFlags()` value.
-
-Windows selects DXGI at full refresh. DXGI uses its native scanout guard
-and queue admission regardless of the adaptive buffer cap. Composition
-always synchronizes natively. The resolved controller snapshot identifies
-the timing policy for replay and calibration, including historical captures
-made with unprotected software pacing.
-
-The controller can omit its software spacing floor for a latched decision;
-passing interval one to DXGI is therefore part of the renderer contract.
-`tst_dxgipresent` exercises the actual shared call boundary using a fake
-swapchain, including transitions, parameter reporting, and native result
-propagation. Actual display behavior still requires Windows validation.
-
-For a controller-planned adaptive slot, native flip protection performs at most
-one `GetFrameStatistics()` query, immediately before the native call. An accepted
-predecessor ID must be known and `PresentCount` must equal it; missing identity,
-failed/disjoint statistics, pending work and unexpected counters synchronize.
-Only a fresh successful blank observation on the same uniquely identified physical
-output can admit the adaptive candidate. Active, unavailable, stale, reversed or
-uncertain raster evidence also synchronizes. Protection starts with the first
-adaptive request, independently of diagnostic/alignment flags. The final query
-follows metadata population and optional diagnostic probes, and its full age is
-limited to min(250 us, display period / 16). There is no scanline spin or
-refresh-age extrapolation, and repeated observation failures never disable safety.
-The native override is reported as `flip_protection_latched`; its reference stays
-zero because the raster-query time is not a measured predecessor flip timestamp.
-This closes the pending-only guard's unknown/active-scanout admission holes; a
-fresh blank cannot reserve the phase of a later asynchronous flip.
-`MOONLIGHT_VRR_SYNC_FLIPS=1` retains the explicit all-synchronized diagnostic mode.
+Historical adaptive sessions could require a fresh blank and matched predecessor
+before requesting a tearing flip. Their trace protection fields and recorded
+policy remain available to replay. New source-deadline timing is recorded as
+`playoutAdaptiveOnly=2`. Earlier values retain their recorded spacing rules.
 
 Historical builds computed and recorded interval one but hardcoded zero in
 the native helper. Their `latched_present` and native interval fields describe
@@ -1396,9 +1326,8 @@ intent, not proof that DXGI received interval one. Replay cannot repair that
 old instrumentation or turn historical `confirmed_safe_latched` classifications
 into independent scanout evidence. Check the executable used for each capture.
 
-`restoreFixedPresentation()` disables VRR and retains the swapchain. The legacy
-software-paced caller still explicitly uses interval zero; this correction does
-not change its pacing mechanism.
+On fallback the buffer stays active and the renderer uses its ordinary draw
+operation on the existing DXGI swapchain.
 
 ### 10.3 Native evidence limits
 
@@ -1459,17 +1388,11 @@ for that claim.
 
 ### 10.4 Composition presentation and display timing
 
-Windows D3D11 VRR sessions use DXGI at full refresh and prefer Composition
-below refresh on supported Windows 11 devices. Windows 10 uses DXGI.
-Ultra Low Latency VRR probes a hidden window on the selected output's D3D11
-adapter before negotiating FPS. It creates a real Composition presentation
-manager, including displayable resources, and checks independent flip.
-`MOONLIGHT_VRR_COMPOSITION=0` forces DXGI and `=1` requests Composition
-at any qualified rate for diagnostics. Composition still requires runtime
-and device support. Other values use the rate-based policy. Reconnect to
-apply a change. Startup logs identify the actual presenter and any setup
-fallback. Hardware support permits independent flip, with the actual
-presentation mode reported by native statistics.
+Windows D3D11 uses Composition when Ultra Low Latency is selected and the
+surface supports the presentation manager and independent flip. This applies at
+full and below-refresh rates. Allow Tearing takes precedence when DXGI can
+present immediately. `MOONLIGHT_VRR_COMPOSITION=0` keeps the DXGI path for
+diagnostics. Startup logs identify the selected presenter and any setup fallback.
 
 The renderer checks the actual OS version using `RtlGetVersion` (including
 revision 194 on build 22000), loads `CreatePresentationFactory` dynamically,
@@ -1773,18 +1696,16 @@ physical VRR, GPU state changes or calibration quality. Matched Deck runtime
 validation remains required; backend/present-mode calibration caches are preserved
 and must not be cross-seeded from Immediate into Mailbox.
 
-On Linux the VRR request prefers the Vulkan frontend. The adaptive mode is
-selected for the surface at startup: Mailbox on ordinary Wayland, Immediate on
-X11/KMSDRM, and Immediate on Gamescope. Gamescope additionally tries Mailbox
-when the dormant SteamOS experiment is enabled, according to exposed surface
-capabilities.
-On Linux, Ultra Low Latency VRR probes a timed Vulkan FIFO swapchain before
-rate negotiation on Gamescope WSI or on desktop Wayland; OS versions do not
-replace the capability probe.
-Desktop Wayland also requires per-surface compositor feedback for frame
-admission. Playback enables scheduled Vulkan presentation when the probe
-succeeds. If qualification fails, negotiation uses the near-refresh cap and
-ordinary renderer policy.
+Linux prefers the Vulkan frontend for an eligible display. With Allow Tearing,
+the surface first tries Immediate and then FIFO Relaxed. For synchronized
+presentation, desktop surfaces prefer Mailbox when available. Gamescope can
+use Mailbox or its compatible FIFO path. An unsupported native route still
+uses the shared buffer with the ordinary Vulkan swapchain.
+
+Ultra Low Latency probes a timed FIFO swapchain on Gamescope WSI or desktop
+Wayland. Desktop Wayland also requires per-surface compositor feedback for
+frame admission. A supported tearing mode takes precedence. Failure to qualify
+leaves the negotiated FPS intact.
 
 The same timed FIFO presenter can be requested independently for experiments
 with `MOONLIGHT_VRR_VULKAN_SCHEDULED=1`. It requires headers with `VK_EXT_present_timing`, enabled device
@@ -1819,8 +1740,8 @@ Gamescope in Ultra Low Latency mode or at full refresh bounds its completion pol
 the expected return, based on the previous retirement and the display period.
 Outside that window it can sleep up to 1 ms. Only a matching record opens the slot.
 
-At full refresh on Wayland and Gamescope, and at the Ultra Low Latency rate
-cap on Gamescope, FIFO sets the cadence and commits are
+At full refresh on Wayland and Gamescope, and with Ultra Low Latency
+on Gamescope, FIFO sets the cadence and commits are
 eligible for the next repaint. The worker prepares immediately and keeps frames
 through software phase corrections. On Gamescope, after the first submission,
 a prepared frame with continuous RTP timing can wait for its buffered source

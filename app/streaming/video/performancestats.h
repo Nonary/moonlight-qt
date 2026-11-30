@@ -21,7 +21,7 @@ inline std::string formatVrr(uint64_t bufferUs, uint64_t extraDelayUs,
     }
 
     char text[128];
-    std::snprintf(text, sizeof(text), "VRR buffer: %.2f ms\nPacing score: %s | Goal: %s\n",
+    std::snprintf(text, sizeof(text), "Adaptive buffer: %.2f ms\nPacing score: %s | Goal: %s\n",
                   (bufferUs + extraDelayUs) / 1000.0, score, goal);
     return text;
 }
