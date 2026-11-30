@@ -227,7 +227,6 @@ Item {
             gc()
 
             // Run the streaming session to completion
-            segue.launchWarningText = ""
             session.start()
         }
     }
@@ -260,7 +259,11 @@ Item {
                 console.warn(warnings[i])
             }
 
-            segue.launchWarningText = warnings.join("\n\n")
+            if (warnings.length > 0) {
+                const clientWarningText = warnings.join("\n\n")
+                segue.launchWarningText = segue.launchWarningText ?
+                    segue.launchWarningText + "\n\n" + clientWarningText : clientWarningText
+            }
             if (!StreamingPreferences.steamPerformanceOverlayWarning ||
                     !session.checkSteamPerformanceOverlay(window)) {
                 finishLaunchPreflight(false)

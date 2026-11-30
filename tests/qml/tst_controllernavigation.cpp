@@ -323,7 +323,9 @@ private slots:
         auto* session = new ConsoleSession(model);
         session->reportSteamOverlayOff = gamescope || tag == "deck" || tag == "docked-resume" || tag == "windowed";
         const bool hasOverlayWarning = prefs->steamPerformanceOverlayWarning && session->reportSteamOverlayOff;
-        const bool hasLaunchWarning = tag == "maximized";
+        session->reportDockAccessDenied = tag == "docked-resume";
+        const bool hasDockWarning = session->reportDockAccessDenied;
+        const bool hasLaunchWarning = tag == "maximized" || hasDockWarning;
         if (hasLaunchWarning) session->launchWarnings = {QStringLiteral("Software decoding may reduce performance.")};
         model->launchSession = session;
         model->runningAppId = runningAppId;
@@ -363,19 +365,23 @@ private slots:
             }
             QVERIFY(QMetaObject::invokeMethod(manager, "quitAppCompleted", Q_ARG(QVariant, QVariant())));
         }
-        if (hasLaunchWarning || hasOverlayWarning) {
+        const bool hasWarning = hasLaunchWarning || hasOverlayWarning || hasDockWarning;
+        QString warningText;
+        if (hasWarning) {
             QTRY_VERIFY(visualItem(root->contentItem(), "launchWarningBanner") &&
                         visualItem(root->contentItem(), "launchWarningBanner")->isVisible());
             auto* warning = visualItem(root->contentItem(), "launchWarningBanner");
             auto* copy = visualItem(warning, "launchWarningText");
             QVERIFY(copy);
-            const auto expected = hasLaunchWarning ? session->launchWarnings.first() :
-                                                     QStringLiteral("Steam Performance Overlay is off.");
-            const auto text = copy->property("text").toString();
-            QVERIFY(text.contains(expected));
             if (hasOverlayWarning) {
-                QVERIFY(text.contains("VRR may not work because of Gamescope bugs."));
-                QVERIFY(text.contains("level 1 or higher"));
+                QTRY_VERIFY(copy->property("text").toString().contains("Steam Performance Overlay is off."));
+            }
+            warningText = copy->property("text").toString();
+            if (hasLaunchWarning) QVERIFY(warningText.contains(session->launchWarnings.first()));
+            if (hasDockWarning) QVERIFY(warningText.contains("Moonlight could not access the BenQ dock."));
+            if (hasOverlayWarning) {
+                QVERIFY(warningText.contains("VRR may not work because of Gamescope bugs."));
+                QVERIFY(warningText.contains("level 1 or higher"));
             }
             QVERIFY(!session->started);
             QVERIFY(!warning->hasActiveFocus());
@@ -384,9 +390,14 @@ private slots:
                 QVERIFY(warning->mapToScene({0, warning->height()}).y() <= title->mapToScene({}).y());
             }
         }
-        QTRY_VERIFY_WITH_TIMEOUT(session->started, hasLaunchWarning || hasOverlayWarning ? 4600 : 1500);
-        if (!hasLaunchWarning && !hasOverlayWarning) {
-            auto* warning = visualItem(root->contentItem(), "launchWarningBanner");
+        QTRY_VERIFY_WITH_TIMEOUT(session->started, hasWarning ? 4600 : 1500);
+        auto* warning = visualItem(root->contentItem(), "launchWarningBanner");
+        if (hasWarning) {
+            QVERIFY(warning && warning->isVisible());
+            auto* copy = visualItem(warning, "launchWarningText");
+            QVERIFY(copy);
+            QCOMPARE(copy->property("text").toString(), warningText);
+        } else {
             QVERIFY(!warning || !warning->isVisible());
         }
         QCOMPARE(QGuiApplication::focusWindow(), root);
