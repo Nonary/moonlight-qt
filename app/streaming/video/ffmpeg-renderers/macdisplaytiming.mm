@@ -17,6 +17,8 @@ MacDisplayTiming timingForScreen(NSScreen* screen)
         timing.maximumRefreshInterval = screen.maximumRefreshInterval;
         timing.displayUpdateGranularity = screen.displayUpdateGranularity;
         timing.displayId = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        timing.externalDisplay = timing.displayId != 0 && CGDisplayIsActive(timing.displayId) &&
+            !CGDisplayIsBuiltin(timing.displayId) && !CGDisplayIsInMirrorSet(timing.displayId);
         return timing.hasValidTiming() ? timing : MacDisplayTiming{};
     }
     return {};

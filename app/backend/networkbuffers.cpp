@@ -4,13 +4,12 @@
 #include <QDir>
 #include <QFile>
 #include <QGuiApplication>
-#include <QPointer>
-#include <QProcess>
-#include <QStandardPaths>
 #include <QNetworkInterface>
 #include <QUdpSocket>
 
 #ifdef Q_OS_WIN
+#include <QPointer>
+#include <QStringList>
 #include <winsock2.h>
 #include <windows.h>
 #include <iphlpapi.h>
@@ -21,69 +20,6 @@
 #endif
 
 namespace {
-
-// moonlight-common-c asks for RTP_RECV_PACKETS_BUFFERED_PYROWAVE (8192)
-// packets of packetSize + MAX_RTP_HEADER_SIZE (1392 + 16) bytes.
-constexpr qint64 k_RequiredBytes = 8192LL * (1392 + 16);
-// Headroom above the request, so a larger packet size still fits
-constexpr qint64 k_RecommendedBytes = 32LL * 1024 * 1024;
-
-const char* const k_ConfFile = "/etc/sysctl.d/60-moonlight-pyrowave.conf";
-
-qint64 readRmemMax()
-{
-#ifdef Q_OS_LINUX
-    QFile file(QStringLiteral("/proc/sys/net/core/rmem_max"));
-    if (file.open(QIODevice::ReadOnly)) {
-        bool ok = false;
-        const qint64 value = file.readAll().trimmed().toLongLong(&ok);
-        if (ok) {
-            return value;
-        }
-    }
-#endif
-    return 0;
-}
-
-QString rootScript()
-{
-    return QStringLiteral("sysctl -w net.core.rmem_max=%1 && printf 'net.core.rmem_max = %1\\n' > %2")
-        .arg(k_RecommendedBytes).arg(QString::fromLatin1(k_ConfFile));
-}
-
-// pkexec runs on the host, so a containerized build reaches it through the
-// container's host bridge. Flatpak builds have no such permission.
-QStringList applyCommand()
-{
-#ifdef Q_OS_LINUX
-    if (QFile::exists(QStringLiteral("/.flatpak-info"))) {
-        return {};
-    }
-    QStringList command = { QStringLiteral("pkexec"), QStringLiteral("sh"), QStringLiteral("-c"), rootScript() };
-    const bool container = QFile::exists(QStringLiteral("/run/.containerenv")) ||
-                           !qEnvironmentVariableIsEmpty("CONTAINER_ID");
-    if (container) {
-        for (const auto& bridge : { QStringLiteral("distrobox-host-exec"), QStringLiteral("host-spawn") }) {
-            if (!QStandardPaths::findExecutable(bridge).isEmpty()) {
-                command.prepend(bridge);
-                return command;
-            }
-        }
-        if (!QStandardPaths::findExecutable(QStringLiteral("flatpak-spawn")).isEmpty()) {
-            command.prepend(QStringLiteral("--host"));
-            command.prepend(QStringLiteral("flatpak-spawn"));
-            return command;
-        }
-        return {};
-    }
-    if (QStandardPaths::findExecutable(QStringLiteral("pkexec")).isEmpty()) {
-        return {};
-    }
-    return command;
-#else
-    return {};
-#endif
-}
 
 #ifdef Q_OS_WIN
 // Settings that size an adapter's receive descriptor ring: the standard NDIS
@@ -245,18 +181,10 @@ QString windowsScript(const std::vector<ReceiveSetting>& settings)
 }
 
 NetworkBuffers::NetworkBuffers(QObject* parent)
-    : QObject(parent), m_ApplyCommand(applyCommand())
-{
-    refresh();
-}
-
-bool NetworkBuffers::receiveBufferTooSmall()
+    : QObject(parent)
 {
 #ifdef Q_OS_WIN
-    return !scanReceiveSettings().empty();
-#else
-    const qint64 current = readRmemMax();
-    return current > 0 && current < k_RequiredBytes;
+    refresh();
 #endif
 }
 
@@ -375,58 +303,19 @@ int NetworkBuffers::routedWiredLinkMbps(const QHostAddress& host)
     return 0;
 }
 
+#ifdef Q_OS_WIN
 QString NetworkBuffers::launchWarning()
 {
-    if (!receiveBufferTooSmall()) {
+    if (scanReceiveSettings().empty()) {
         return {};
     }
-#ifdef Q_OS_WIN
     return tr("This PC's network adapter has a small receive buffer, so PyroWave frames may lose detail. Fix it in Settings, below the video codec.");
-#else
-    return tr("Linux limits this PC's network receive buffer, so PyroWave frames may lose packets. Fix it in Settings, below the video codec.");
+}
 #endif
-}
-
-bool NetworkBuffers::canApply() const
-{
-#ifdef Q_OS_WIN
-    return true;
-#else
-    return !m_ApplyCommand.isEmpty();
-#endif
-}
-
-int NetworkBuffers::recommendedMb() const
-{
-    return int(k_RecommendedBytes / (1024 * 1024));
-}
 
 QString NetworkBuffers::fixDescription() const
 {
-#ifdef Q_OS_WIN
     return tr("Raises the adapter's receive buffers to its maximum and restarts it, which briefly drops the network. Asks for administrator permission.");
-#else
-    return tr("Raises net.core.rmem_max now and saves it for future boots. Asks for your password.");
-#endif
-}
-
-QString NetworkBuffers::manualHint() const
-{
-#ifdef Q_OS_WIN
-    return tr("Run this in PowerShell as administrator:");
-#else
-    return tr("Run this in a terminal (Konsole on Steam Deck):");
-#endif
-}
-
-QString NetworkBuffers::manualCommand() const
-{
-#ifdef Q_OS_WIN
-    return m_WindowsScript;
-#else
-    return QStringLiteral("sudo sysctl -w net.core.rmem_max=%1 && echo 'net.core.rmem_max = %1' | sudo tee %2")
-        .arg(k_RecommendedBytes).arg(QString::fromLatin1(k_ConfFile));
-#endif
 }
 
 void NetworkBuffers::refresh()
@@ -445,20 +334,14 @@ void NetworkBuffers::refresh()
         tr("The network adapter \"%1\" has a small receive buffer (%2). PyroWave bursts overflow it, so frames lose detail and still images shimmer.")
             .arg(adapter, details.join(QStringLiteral(", "))) :
         QString();
-#else
-    m_CurrentBytes = readRmemMax();
-    m_NeedsFix = m_CurrentBytes > 0 && m_CurrentBytes < k_RequiredBytes;
-    m_ProblemText = m_NeedsFix ?
-        tr("Linux limits this PC's network receive buffer to %1 KB. PyroWave needs about %2 MB, or frames arrive with missing packets.")
-            .arg(currentKb()).arg(recommendedMb()) :
-        QString();
-#endif
     emit changed();
+#endif
 }
 
 void NetworkBuffers::apply()
 {
-    if (m_Busy || !canApply() || !m_NeedsFix) {
+#ifdef Q_OS_WIN
+    if (m_Busy || !m_NeedsFix) {
         return;
     }
 
@@ -466,7 +349,6 @@ void NetworkBuffers::apply()
     m_Message = tr("Waiting for authorization…");
     emit changed();
 
-#ifdef Q_OS_WIN
     // UAC and the adapter restart block, so run them off the UI thread.
     const QString script = m_WindowsScript;
     QPointer<NetworkBuffers> self(this);
@@ -497,46 +379,10 @@ void NetworkBuffers::apply()
             }
         }, Qt::QueuedConnection);
     }).detach();
-#else
-    auto process = new QProcess(this);
-    connect(process, &QProcess::finished, this, [this, process](int exitCode, QProcess::ExitStatus status) {
-        const QString error = QString::fromUtf8(process->readAllStandardError()).trimmed();
-        process->deleteLater();
-        m_Busy = false;
-        refresh();
-        if (status == QProcess::NormalExit && exitCode == 0 && !m_NeedsFix) {
-            m_Message = tr("Receive buffer limit raised to %1 MB and saved for future boots. Reconnect any running stream.")
-                            .arg(recommendedMb());
-        }
-        else if (exitCode == 126) {
-            m_Message = tr("Authorization was cancelled.");
-        }
-        else if (exitCode == 127) {
-            m_Message = tr("No password prompt is available here (for example in Gaming Mode). Switch to Desktop Mode, or run the command below in a terminal.");
-        }
-        else {
-            m_Message = tr("The change failed (exit code %1). Run the command below in a terminal instead.").arg(exitCode);
-            if (!error.isEmpty()) {
-                m_Message += QStringLiteral("\n") + error;
-            }
-        }
-        emit changed();
-    });
-    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
-        if (error != QProcess::FailedToStart) {
-            return;
-        }
-        process->deleteLater();
-        m_Busy = false;
-        m_Message = tr("Could not start the authorization helper. Run the command below in a terminal instead.");
-        emit changed();
-    });
-
-    const QString program = m_ApplyCommand.first();
-    process->start(program, m_ApplyCommand.mid(1));
 #endif
 }
 
+#ifdef Q_OS_WIN
 void NetworkBuffers::finishApply(bool started, bool cancelled, unsigned long exitCode)
 {
     m_Busy = false;
@@ -552,14 +398,13 @@ void NetworkBuffers::finishApply(bool started, bool cancelled, unsigned long exi
     }
     emit changed();
 }
+#endif
 
 void NetworkBuffers::copyCommand()
 {
-    QGuiApplication::clipboard()->setText(manualCommand());
 #ifdef Q_OS_WIN
+    QGuiApplication::clipboard()->setText(m_WindowsScript);
     m_Message = tr("Command copied. Paste it into PowerShell opened as administrator.");
-#else
-    m_Message = tr("Command copied. Paste it into a terminal (Konsole on Steam Deck) and enter your password.");
-#endif
     emit changed();
+#endif
 }

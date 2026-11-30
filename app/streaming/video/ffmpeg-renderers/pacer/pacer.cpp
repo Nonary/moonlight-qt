@@ -45,7 +45,8 @@ Pacer::Pacer(IFFmpegRenderer* renderer) :
     m_VsyncSource(nullptr),
     m_VsyncRenderer(renderer),
     m_MaxVideoFps(0),
-    m_DisplayFps(0)
+    m_DisplayFps(0),
+    m_Telemetry(LiGetCaptureClockEstimate)
 {
 
 }
@@ -61,6 +62,7 @@ void Pacer::shutdown()
         return;
     }
     m_Shutdown = true;
+    if (auto capture = m_Telemetry.captureHistory().lock()) capture->close();
 
     if (m_VrrWorker != nullptr) {
         // The VRR worker owns the renderer context and releases it from its
@@ -108,6 +110,11 @@ void Pacer::shutdown()
 PacerTelemetrySnapshot Pacer::telemetrySnapshot() const
 {
     return m_Telemetry.snapshot();
+}
+
+CaptureLatencyStats Pacer::captureLatencyStats() const
+{
+    return m_Telemetry.captureLatencyStats(LiGetMicroseconds());
 }
 
 Overlay::TimingGraphSnapshot Pacer::timingGraphSnapshot() const
@@ -263,6 +270,7 @@ void Pacer::handleVsync(int timeUntilNextVsyncMillis)
     // Catch up if we're several frames ahead
     while (m_PacingQueue.count() > frameDropTarget) {
         AVFrame* frame = m_PacingQueue.dequeue();
+        m_LegacyCaptureStarts.remove(frame);
 
         // Drop the lock while we call av_frame_free()
         m_FrameQueueLock.unlock();
@@ -293,8 +301,7 @@ bool Pacer::initialize(SDL_Window* window, int maxVideoFps,
                        bool enablePacing, bool enableVsync,
                        bool enableVrr, int vrrDisplayRefreshHz,
                        bool smoothVrrFrameTiming, const QString& calibrationKey,
-                       int vrrLatencyMode, VrrTimingOptions vrrTimingOptions,
-                       bool absorbVrrMicrostutter)
+                       int vrrLatencyMode, VrrTimingOptions vrrTimingOptions, bool ultraLowLatencyVrr)
 {
     m_MaxVideoFps = maxVideoFps;
     m_RendererAttributes = m_VsyncRenderer->getRendererAttributes();
@@ -309,7 +316,6 @@ bool Pacer::initialize(SDL_Window* window, int maxVideoFps,
         config.streamRateHz = maxVideoFps;
         config.displayRefreshHz = vrrDisplayRefreshHz;
         config.smoothFrameTiming = smoothVrrFrameTiming;
-        config.absorbMicrostutter = smoothVrrFrameTiming && absorbVrrMicrostutter;
         config = vrrProductionSessionConfig(config);
         VrrFallbackReason fallbackReason = VrrFallbackReason::NoFallback;
         if (!calibrationKey.isEmpty()) {
@@ -350,6 +356,17 @@ bool Pacer::initialize(SDL_Window* window, int maxVideoFps,
             }
             else {
                 fallbackReason = presenter->checkSupport();
+                if (fallbackReason == VrrFallbackReason::NoFallback &&
+                        ultraLowLatencyVrr && !presenter->supportsUltraLowLatencyVrr()) {
+                    SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                                "Ultra Low Latency VRR: playback presenter unavailable; retaining the negotiated stream rate");
+#ifdef Q_OS_DARWIN
+                    fallbackReason = VrrFallbackReason::AdaptivePresentationUnavailable;
+                    if (!presenter->restoreFixedPresentation(fallbackReason)) {
+                        return false;
+                    }
+#endif
+                }
                 if (fallbackReason == VrrFallbackReason::NoFallback) {
                     m_VrrWorker = std::make_unique<VrrPacingWorker>(
                         presenter, config, &m_Telemetry);
@@ -358,7 +375,6 @@ bool Pacer::initialize(SDL_Window* window, int maxVideoFps,
                         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                                     "VRR pacing: target %d Hz with %d FPS stream (adaptive timestamp playout, frame timing %s, buffer %.2f frames, target %.2f%%, history %d s, tolerance %.2f ms)",
                                     m_DisplayFps, m_MaxVideoFps,
-                                    config.absorbMicrostutter ? "smoothed, absorbing microstutter" :
                                     config.smoothFrameTiming ? "smoothed" : "follows host timestamps",
                                     config.timingOptions.bufferPerMille / 1000.0,
                                     config.timingOptions.targetHundredths / 100.0,
@@ -466,6 +482,14 @@ void Pacer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info)
         return;
     }
 
+    if (info && (info->stateChangeFlags & (WINDOW_STATE_CHANGE_DISPLAY |
+            WINDOW_STATE_CHANGE_SIZE | WINDOW_STATE_CHANGE_SUSPENDED |
+            WINDOW_STATE_CHANGE_RESTORED))) {
+        QMutexLocker lock(&m_FrameQueueLock);
+        m_LegacyCaptureStarts.clear();
+        m_Telemetry.resetCaptureLatency();
+    }
+
     // Legacy pacing has no additional window-state work. The VRR worker
     // overrides this path to discard stale work on suspension/minimize.
 }
@@ -474,9 +498,35 @@ void Pacer::renderFrame(AVFrame* frame)
 {
     const uint64_t decoderOutputUs =
         static_cast<uint64_t>(frame->pkt_dts);
+    CapturePresentObserver observer;
+    if (LiIsCaptureTimingEnabled()) {
+        QMutexLocker lock(&m_FrameQueueLock);
+        const auto captureStartHostUs = m_LegacyCaptureStarts.take(frame);
+        auto history = m_Telemetry.captureHistory();
+        const auto epoch = history.lock()->epoch();
+        observer = [history, epoch, captureStartHostUs](const VrrPresentFeedback& feedback) {
+            if (auto active = history.lock()) {
+                Overlay::TimingGraphInput event;
+                event.backend = feedback.nativeBackendValid ? uint32_t(feedback.nativeBackend) : 0;
+                event.submitted = feedback.presented && !feedback.cancelled &&
+                    feedback.submissionTimeValid;
+                event.idValid = feedback.submissionIdValid;
+                event.submissionId = feedback.submissionId;
+                event.submissionUs = feedback.submissionTimeUs;
+                event.displayValid = feedback.latchSampleValid && !feedback.captureDisplayIsNested &&
+                    (feedback.latchTimeKind == Vrr13::PresentationTimeKind::DisplayEstimate ||
+                     (feedback.latchTimeKind == Vrr13::PresentationTimeKind::DisplayEvent &&
+                      feedback.latchTimeUs <= LiGetMicroseconds()));
+                event.displayId = feedback.latchSubmissionId;
+                event.displayUs = feedback.latchTimeUs;
+                active->record(event, captureStartHostUs, feedback.presentationUncertaintyUs,
+                               feedback.latchTimeKind, epoch, feedback.captureTimingDiscontinuity);
+            }
+        };
+    }
     const uint64_t beforeRender = LiGetMicroseconds();
-    // Render it
-    m_VsyncRenderer->renderFrame(frame);
+    if (observer) m_VsyncRenderer->renderFrameWithCaptureTiming(frame, observer);
+    else m_VsyncRenderer->renderFrame(frame);
     const uint64_t afterRender = LiGetMicroseconds();
 
     m_Telemetry.recordLegacyFrame(
@@ -522,6 +572,7 @@ void Pacer::renderFrame(AVFrame* frame)
     // Catch up if we're several frames ahead
     while (m_RenderQueue.count() > frameDropTarget) {
         AVFrame* frame = m_RenderQueue.dequeue();
+        m_LegacyCaptureStarts.remove(frame);
 
         // Drop the lock while we call av_frame_free()
         m_FrameQueueLock.unlock();
@@ -538,17 +589,21 @@ void Pacer::dropFrameForEnqueue(QQueue<AVFrame*>& queue)
     SDL_assert(queue.size() <= MAX_QUEUED_FRAMES);
     if (queue.size() == MAX_QUEUED_FRAMES) {
         AVFrame* frame = queue.dequeue();
+        m_LegacyCaptureStarts.remove(frame);
         av_frame_free(&frame);
     }
 }
 
-void Pacer::submitFrame(AVFrame* frame)
+void Pacer::submitFrame(AVFrame* frame, uint64_t captureStartHostUs)
 {
     // Make sure initialize() has been called
     SDL_assert(m_MaxVideoFps != 0);
 
     // Queue the frame and possibly wake up the render thread
     m_FrameQueueLock.lock();
+    if (captureStartHostUs) {
+        m_LegacyCaptureStarts.insert(frame, captureStartHostUs);
+    }
     if (m_VsyncSource != nullptr) {
         dropFrameForEnqueue(m_PacingQueue);
         m_PacingQueue.enqueue(frame);
@@ -567,7 +622,8 @@ void Pacer::submitFrame(PacedFrame&& frame)
         return;
     }
 
-    submitFrame(frame.release());
+    const auto captureStartHostUs = frame.captureStartHostUs();
+    submitFrame(frame.release(), captureStartHostUs);
 }
 
 bool Pacer::isVrrActive() const

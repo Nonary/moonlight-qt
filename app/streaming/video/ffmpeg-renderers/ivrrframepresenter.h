@@ -223,6 +223,8 @@ struct VrrPresentFeedback {
     uint64_t submissionIdQueryStartUs = 0;
     uint64_t submissionIdQueryEndUs = 0;
     bool latchSampleValid = false;
+    bool captureTimingDiscontinuity = false;
+    bool captureDisplayIsNested = false;
     Vrr13::PresentationTimeKind latchTimeKind = Vrr13::PresentationTimeKind::Unavailable;
     uint64_t latchSubmissionId = 0;
     uint64_t latchTimeUs = 0;
@@ -357,6 +359,8 @@ struct VrrPrepareResult {
     VrrPresentFeedback feedback;
 };
 
+enum class VrrCompositorCadence { Disabled, WaylandFrameCallback, GamescopeFifo };
+
 class IVrrFramePresenter {
 public:
     virtual ~IVrrFramePresenter() = default;
@@ -402,6 +406,31 @@ public:
     }
 
     virtual bool supportsScheduledPresentation() const { return false; }
+    virtual bool supportsUltraLowLatencyVrr() const { return false; }
+    virtual bool probeUltraLowLatencyVrr() const { return false; }
+
+    virtual bool supportsGapRefresh() const { return false; }
+    // Called by the idle pacing worker. Reuse only previously displayed
+    // content, and leave decoded-frame admission and display targets alone.
+    virtual void refreshDisplayedFrame(uint64_t /*priorId*/, uint64_t /*nextSlotUs*/,
+                                       uint64_t /*periodUs*/) {}
+
+    // A refresh-paced compositor provides both admission and display cadence.
+    virtual VrrCompositorCadence compositorCadence() const { return VrrCompositorCadence::Disabled; }
+
+    // A presenter with an offscreen target can prepare the next frame during
+    // the preceding native present. The worker still waits for admission
+    // before entering the next presentation call.
+    virtual bool canPrepareBeforeFrameAdmission() const { return false; }
+
+    // Bounded so the worker can service shutdown and display changes.
+    virtual bool waitForFrameAdmission() { return true; }
+
+    // Optional capture-overlay estimate, collected outside the measured Present call.
+    virtual void collectCaptureEstimate(VrrPresentFeedback&) {}
+
+    // Retain only the newest decoded frame that the pacing worker has not claimed.
+    virtual bool keepsNewestQueuedFrame() const { return false; }
 
     // Invalidate native queued deadlines on suspension or a display epoch.
     // This must not submit a replacement image.
@@ -434,6 +463,10 @@ public:
         const auto waitUs = waitForDecode(frame, boundary);
         return {waitUs, waitUs != 0, false};
     }
+
+    // Optional renderer setup independent of decode completion. The worker can
+    // still discard this frame, so this must neither acquire an image nor read it.
+    virtual void prepareBeforeDecodeReady(AVFrame*) {}
 
     // May acquire a swapchain image and submit rendering work, but must not
     // intentionally pace or wait for the worker's presentation target.

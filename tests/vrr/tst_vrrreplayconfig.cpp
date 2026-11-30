@@ -13,6 +13,7 @@ class VrrReplayConfigTest : public QObject
 private slots:
     void defaultsRoundTrip();
     void productionPolicyValidation();
+    void reseedNominalTargetPolicy();
     void customToleranceRoundTrip();
     void inputPercentileToleranceRoundTrip();
     void initialCalibrationPolicyRoundTrip();
@@ -126,12 +127,33 @@ void VrrReplayConfigTest::windowedSmoothingPolicyRoundTrip()
     QCOMPARE(restored.playoutSmoothingOwnMovement, uint64_t(0));
     QVERIFY(!applyVrrReplayControllerSnapshot({{"playout_smoothing_own_movement", 2}}, restored, error));
     QVERIFY(!applyVrrReplayControllerSnapshot(
-        {{"smoothing_mode", 8}}, parameters, error));
+        {{"smoothing_mode", 11}}, parameters, error));
     QCOMPARE(parameters.smoothingMode, uint64_t(2));
     VrrSessionConfig absorbing;
+    const auto worker = vrrTimingParametersForSession(vrrProductionSessionConfig(VrrSessionConfig{}));
+    QCOMPARE(worker.smoothingMode, uint64_t(VrrSmoothingWorkerCeilingBounded));
+    VrrTimingParameters restoredWorker;
+    QVERIFY2(applyVrrReplayControllerSnapshot(vrrTimingParametersToJson(worker), restoredWorker, error), qPrintable(error));
+    QVERIFY2(validateVrrCurrentPolicy(restoredWorker, error), qPrintable(error));
+    auto intervalSnapshot = vrrTimingParametersToJson(worker);
+    intervalSnapshot["smoothing_mode"] = int(VrrSmoothingWorkerSourcePhase);
+    QVERIFY2(applyVrrReplayControllerSnapshot(intervalSnapshot, restoredWorker, error), qPrintable(error));
+    QCOMPARE(restoredWorker.smoothingMode, uint64_t(VrrSmoothingWorkerSourcePhase));
+    QVERIFY2(validateVrrCurrentPolicy(restoredWorker, error), qPrintable(error));
+    intervalSnapshot["smoothing_mode"] = int(VrrSmoothingWorkerInterval);
+    QVERIFY2(applyVrrReplayControllerSnapshot(intervalSnapshot, restoredWorker, error), qPrintable(error));
+    QVERIFY2(validateVrrCurrentPolicy(restoredWorker, error), qPrintable(error));
     absorbing.absorbMicrostutter = true;
+    absorbing.timingOptions.toleranceUs = 500;
     QCOMPARE(vrrTimingParametersForSession(absorbing).playoutSmoothingOwnMovement, uint64_t(1));
     QCOMPARE(vrrTimingParametersForSession(absorbing, true, true).playoutSmoothingOwnMovement, uint64_t(0));
+    const auto liveAbsorb = vrrTimingParametersForSession(vrrProductionSessionConfig(absorbing), true, true);
+    VrrTimingParameters restoredNative;
+    QVERIFY2(applyVrrReplayControllerSnapshot(vrrTimingParametersToJson(liveAbsorb),
+                  restoredNative, error), qPrintable(error));
+    QVERIFY2(validateVrrCurrentPolicy(restoredNative, error), qPrintable(error));
+    QVERIFY(restoredNative.nativeScheduledAbsorb());
+    QVERIFY(restoredNative.playoutVrr18IntervalFeedback && !restoredNative.playoutInputPercentileEnabled);
     VrrTimingParameters absorbed;
     QVERIFY2(applyVrrReplayControllerSnapshot(
         vrrTimingParametersToJson(vrrTimingParametersForSession(absorbing)), absorbed, error), qPrintable(error));
@@ -225,14 +247,14 @@ void VrrReplayConfigTest::customToleranceRoundTrip()
     VrrTimingParameters policy;
     QString error;
     QCOMPARE(policy.playoutIntervalToleranceUs, uint64_t(0));
-    for (int tolerance = 250; tolerance <= 2000; tolerance += 250) {
+    for (int tolerance = 200; tolerance <= 2000; tolerance += 50) {
         QVERIFY2(applyVrrReplayControllerSnapshot(
             {{"playout_interval_tolerance_us", tolerance}}, policy, error), qPrintable(error));
         VrrTimingParameters restored;
         QVERIFY2(applyVrrReplayControllerSnapshot(vrrTimingParametersToJson(policy), restored, error), qPrintable(error));
         QCOMPARE(restored.playoutIntervalToleranceUs, uint64_t(tolerance));
     }
-    for (int tolerance : {1, 200, 251, 2001}) {
+    for (int tolerance : {1, 150, 199, 201, 251, 2001}) {
         QVERIFY(!applyVrrReplayControllerSnapshot(
             {{"playout_interval_tolerance_us", tolerance}}, policy, error));
         QCOMPARE(policy.playoutIntervalToleranceUs, uint64_t(2000));
@@ -279,10 +301,15 @@ void VrrReplayConfigTest::intrinsicProducerClockRoundTrip()
     QCOMPARE(restored.normalizedSourceIntrinsicDecodeGpu, uint64_t(0));
     QVERIFY(!applyVrrReplayControllerSnapshot({{"normalized_source_intrinsic_decode_gpu", 2}}, restored, error));
     QCOMPARE(restored.normalizedSourceIntrinsicDecodeGpu, uint64_t(0));
-    QCOMPARE(production.playoutCeilingPhaseReplacement, uint64_t(3));
+    QCOMPARE(production.playoutCeilingPhaseReplacement, uint64_t(4));
     QCOMPARE(production.playoutOffsetSendSpanNormalization, uint64_t(1));
     QCOMPARE(production.preparationInitialSampleExcluded, uint64_t(2));
-    QVERIFY(!applyVrrReplayControllerSnapshot({{"playout_ceiling_phase_replacement", 4}}, restored, error));
+    for (int revision : {3, 4}) {
+        QVERIFY2(applyVrrReplayControllerSnapshot({{"playout_ceiling_phase_replacement", revision}}, restored, error),
+                 qPrintable(error));
+        QCOMPARE(restored.playoutCeilingPhaseReplacement, uint64_t(revision));
+    }
+    QVERIFY(!applyVrrReplayControllerSnapshot({{"playout_ceiling_phase_replacement", 5}}, restored, error));
     QVERIFY(!applyVrrReplayControllerSnapshot({{"playout_offset_send_span_normalization", 2}}, restored, error));
     QVERIFY(!applyVrrReplayControllerSnapshot({{"preparation_initial_sample_excluded", 3}}, restored, error));
 }
@@ -302,22 +329,65 @@ void VrrReplayConfigTest::queuedRecoveryFloorRoundTrip()
     QCOMPARE(restored.latchedFloorDisabled, uint64_t(3));
 }
 
+void VrrReplayConfigTest::reseedNominalTargetPolicy()
+{
+    VrrTimingParameters historical;
+    QCOMPARE(historical.playoutReseedNominalTarget, uint64_t(0));
+    QVERIFY(vrrCaptureDefaultsControllerFieldToZero("playout_reseed_nominal_target"));
+    QVERIFY(!vrrCaptureDefaultsControllerFieldToZero("playout_offset_reseed_frames"));
+
+    const auto current = vrrTimingParametersForSession(VrrSessionConfig{}, false, false);
+    QCOMPARE(current.playoutReseedNominalTarget, uint64_t(1));
+    const auto native = vrrTimingParametersForSession(VrrSessionConfig{}, true, true);
+    QCOMPARE(native.playoutReseedNominalTarget, uint64_t(2));
+    QString error;
+    auto snapshot = vrrTimingParametersToJson(current);
+    snapshot.remove("playout_reseed_nominal_target");
+    QVERIFY2(applyVrrReplayControllerSnapshot(snapshot, historical, error), qPrintable(error));
+    QCOMPARE(historical.playoutReseedNominalTarget, uint64_t(0));
+    QVERIFY2(applyVrrReplayControllerSnapshot({{"playout_reseed_nominal_target", 1}}, historical, error),
+             qPrintable(error));
+    QCOMPARE(historical.playoutReseedNominalTarget, uint64_t(1));
+    QVERIFY2(applyVrrReplayControllerSnapshot({{"playout_reseed_nominal_target", 2}}, historical, error),
+             qPrintable(error));
+    QCOMPARE(historical.playoutReseedNominalTarget, uint64_t(2));
+    QVERIFY(!applyVrrReplayControllerSnapshot({{"playout_reseed_nominal_target", 3}}, historical, error));
+}
+
 void VrrReplayConfigTest::productionPolicyValidation()
 {
     QString error;
     for (bool smoothing : {false, true}) for (bool absorb : {false, true})
-        for (bool scheduled : {false, true}) {
+        for (bool scheduled : {false, true}) for (int target : {9500, 9900, 9950}) {
             VrrSessionConfig session;
             session.smoothFrameTiming = smoothing;
             session.absorbMicrostutter = absorb;
+            session.timingOptions.targetHundredths = target;
             const auto current = vrrTimingParametersForSession(
                 vrrProductionSessionConfig(session), scheduled, scheduled);
+            QCOMPARE(current.playoutVrr18IntervalFeedback, Vrr18LatchedDirectGrowthBudget);
             QVERIFY2(validateVrrCurrentPolicy(current, error), qPrintable(error));
+            for (uint64_t revision = Vrr18AveragedIntervalFeedback; revision < current.playoutVrr18IntervalFeedback; ++revision) {
+                auto historical = current;
+                historical.playoutVrr18IntervalFeedback = revision;
+                historical.playoutDelayMinimumUs = historical.playoutDelayMaximumUs = 1000;
+                auto snapshot = vrrTimingParametersToJson(historical);
+                snapshot.remove("playout_delay_start_seed_valid");
+                VrrTimingParameters restored;
+                QVERIFY2(applyVrrReplayControllerSnapshot(snapshot, restored, error), qPrintable(error));
+                QCOMPARE(restored.playoutDelayStartSeedValid, uint64_t(0));
+                QCOMPARE(restored.playoutVrr18IntervalFeedback, revision);
+                QVERIFY2(validateVrrCurrentPolicy(restored, error), qPrintable(error));
+                QVERIFY(vrrCalibrationPolicy(current) != vrrCalibrationPolicy(restored));
+            }
+            auto future = current;
+            future.playoutVrr18IntervalFeedback = Vrr18LatchedDirectGrowthBudget + 1;
+            QVERIFY(!validateVrrTimingParameters(future, error));
             auto retired = current;
             retired.playoutPredictionOnly = 0;
             QVERIFY(!validateVrrCurrentPolicy(retired, error));
             retired = current;
-            retired.playoutInputGoalWindowUs = 0;
+            retired.boundedCatchupEnabled = 0;
             QVERIFY(!validateVrrCurrentPolicy(retired, error));
             retired = current;
             retired.smoothingMode = 5;
@@ -1894,6 +1964,13 @@ void VrrReplayConfigTest::gpuReadyStageTimingAudit()
         700, 701, 701, 805, 300, 790, 900, true, 860));
     QVERIFY(!isVrrDeferredGpuReadyOrderValid(
         800, 801, 802, 805, 300, 790, 900, true, 860));
+    // Composition may accept a present before the CPU confirms retirement.
+    QVERIFY(isVrrDeferredGpuReadyOrderValid(
+        870, 871, 871, 885, 300, 790, 900, true, 810, 860));
+    QVERIFY(!isVrrDeferredGpuReadyOrderValid(
+        850, 851, 851, 885, 300, 790, 900, true, 810, 860));
+    QVERIFY(!isVrrDeferredGpuReadyOrderValid(
+        870, 871, 871, 905, 300, 790, 900, true, 810, 860));
 
     // The retained poll may be the preparation or final check. Both
     // relationships cover pending cancellation and timeout rows.

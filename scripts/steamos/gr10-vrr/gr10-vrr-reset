@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+
+if [ "$(id -u)" != 0 ]; then
+    exec /usr/bin/sudo -- /etc/benq-gr10-vrr/gr10-vrr-reset
+fi
+exec /usr/bin/python3 -I /etc/benq-gr10-vrr/gr10-preflight.py manual

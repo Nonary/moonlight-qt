@@ -298,9 +298,18 @@ bool validateVrrCurrentPolicy(const VrrTimingParameters& value, QString& error)
     const bool scheduled = value.nativeScheduledPresentation != 0;
     const bool smoothing = value.playoutSmoothingGainPerMille != 0;
     const auto smoothingMode = value.smoothingMode;
-    const bool currentSmoothing = smoothingMode == VrrSmoothingAbsorb ? smoothing :
+    const bool currentSmoothing = (smoothingMode == VrrSmoothingWorkerInterval ||
+        value.usesWorkerSourcePhase()) ? smoothing && !scheduled :
+        smoothingMode == VrrSmoothingAbsorb ? smoothing :
         smoothingMode == (!smoothing ? VrrSmoothingOff : scheduled ?
             VrrSmoothingNativeToleranceBounded : VrrSmoothingWorkerPhaseLocked);
+    const bool intervalFeedback = value.playoutVrr18IntervalFeedback >= Vrr18AveragedIntervalFeedback &&
+        value.playoutVrr18IntervalFeedback <= Vrr18LatchedDirectGrowthBudget;
+    if (intervalFeedback && !value.playoutInputPercentileEnabled &&
+            value.boundedCatchupEnabled && value.playoutPredictionOnly &&
+            value.latchedFloorDisabled == (scheduled ? 1U : 3U) && currentSmoothing) {
+        return true;
+    }
     if (!value.playoutInputPercentileEnabled ||
             !value.playoutInputGoalWindowUs || !value.boundedCatchupEnabled ||
             !value.normalizedSourceMapping || !value.normalizedSourceIntrinsicDecodeGpu ||
@@ -330,6 +339,17 @@ QJsonObject vrrDefaultReplayConfigurationJson()
     root["parameters"] = parameters;
     root["scenarios"] = QJsonArray { scenario };
     return root;
+}
+
+bool vrrCaptureDefaultsControllerFieldToZero(const QString& name)
+{
+    return name == QStringLiteral("unlatched_guard_uses_source_slack") ||
+           name == QStringLiteral("bound_unlatched_source_correction") ||
+           name == QStringLiteral("playout_vrr18_interval_feedback") ||
+           name == QStringLiteral("playout_interval_release_tau_us") ||
+           name == QStringLiteral("playout_interval_taper_hold_us") ||
+           name == QStringLiteral("playout_reseed_nominal_target") ||
+           name == QStringLiteral("playout_delay_start_seed_valid");
 }
 
 QStringList vrrReplayParameterNames()
@@ -381,6 +401,16 @@ bool validateVrrTimingParameters(const VrrTimingParameters& value,
         return fail("latched_floor_disabled revision must be 0..3");
     if (value.preparationPredictionLead > 1)
         return fail("preparation prediction lead must be 0 or 1");
+    if (value.playoutVrr18IntervalFeedback > Vrr18LatchedDirectGrowthBudget)
+        return fail("playout_vrr18_interval_feedback revision must be 0..21");
+    if (value.playoutDelayStartSeedValid > 1)
+        return fail("playout_delay_start_seed_valid must be 0 or 1");
+    if (value.playoutIntervalReleaseTauUs > 60000000 ||
+            (value.playoutIntervalReleaseTauUs && !value.playoutVrr18IntervalFeedback))
+        return fail("playout_interval_release_tau_us requires VRR18 feedback and must be in 0..60000000");
+    if (value.playoutIntervalTaperHoldUs &&
+            (!value.playoutIntervalReleaseTauUs || value.playoutIntervalTaperHoldUs > value.playoutMeanMissHoldUs))
+        return fail("playout_interval_taper_hold_us requires tapered release and must not exceed the normal hold");
     if (value.playoutPredictionOnly > 1 || value.playoutSubmissionEstimateFallback > 1 ||
             value.playoutRequireDisplayEvents > 1 ||
             value.playoutNativeHitchAdaptation > 1 || value.playoutReadinessDrivenAdaptation > 1 ||
@@ -393,9 +423,9 @@ bool validateVrrTimingParameters(const VrrTimingParameters& value,
         return fail("prediction-only, display event requirement, native hitch adaptation, readiness adaptation, stable smoothness reference, learned preparation lead, observed-period cap, capacity telemetry, absorbed jitter release, and GPU readiness flags must be 0 or 1");
     }
     if (value.playoutInputPercentileToleranceUs != 0 &&
-        (value.playoutInputPercentileToleranceUs < 250 || value.playoutInputPercentileToleranceUs > 2000 ||
-         value.playoutInputPercentileToleranceUs % 250 != 0)) {
-        return fail("input percentile tolerance must be zero for historical strict coverage, or 250..2000us in 250us steps");
+        (value.playoutInputPercentileToleranceUs < 200 || value.playoutInputPercentileToleranceUs > 2000 ||
+         value.playoutInputPercentileToleranceUs % 50 != 0)) {
+        return fail("input percentile tolerance must be zero for historical strict coverage, or 200..2000us in 50us steps");
     }
     if (value.playoutInputPercentileEnabled &&
         (value.playoutPredictionOnly != 1 ||
@@ -441,6 +471,12 @@ bool validateVrrTimingParameters(const VrrTimingParameters& value,
             value.looseCadenceWindowUs > value.tightCadenceWindowUs) {
         return fail("parameter floors, ceilings, or hysteresis are inverted");
     }
+    if (value.unlatchedGuardUsesSourceSlack > 1) {
+        return fail("unlatched_guard_uses_source_slack must be 0 or 1");
+    }
+    if (value.boundUnlatchedSourceCorrection > 1) {
+        return fail("bound_unlatched_source_correction must be 0 or 1");
+    }
     if (value.guardDecayFrames == 0 || value.schedulerLearningSamples == 0 ||
             value.readinessLearningSamples == 0 ||
             value.preparationLearningSamples == 0 ||
@@ -461,6 +497,9 @@ bool validateVrrTimingParameters(const VrrTimingParameters& value,
     }
     if (value.playoutOffsetCadenceGate > 1) {
         return fail("playout_offset_cadence_gate must be 0 or 1");
+    }
+    if (value.playoutReseedNominalTarget > 2) {
+        return fail("playout_reseed_nominal_target must be in 0..2");
     }
     if (value.playoutOffsetSourceClock > 1) {
         return fail("playout_offset_source_clock must be 0 or 1");
@@ -560,15 +599,17 @@ bool validateVrrTimingParameters(const VrrTimingParameters& value,
         return fail("playout_catchup_per_mille must be in 0..100");
     }
     if (value.playoutIntervalToleranceUs != 0 &&
-            (value.playoutIntervalToleranceUs < 250 || value.playoutIntervalToleranceUs > 2000 ||
-             value.playoutIntervalToleranceUs % 250 != 0)) {
-        return fail("playout_interval_tolerance_us must be 0 (legacy) or 250..2000 in steps of 250");
+            (value.playoutIntervalToleranceUs < 200 || value.playoutIntervalToleranceUs > 2000 ||
+             value.playoutIntervalToleranceUs % 50 != 0)) {
+        return fail("playout_interval_tolerance_us must be 0 (legacy) or 200..2000 in steps of 50");
     }
     if (value.playoutLateRecovery > 1 ||
             (value.playoutLateRecovery && value.playoutCatchupPerMille == 0)) {
         return fail("playout_late_recovery must be 0 or 1 and requires nonzero catchup");
     }
     if (value.smoothingMode != VrrSmoothingOff &&
+        value.smoothingMode != VrrSmoothingWorkerInterval &&
+        !value.usesWorkerSourcePhase() &&
         value.smoothingMode != VrrSmoothingWorkerPhaseLocked &&
         value.smoothingMode != VrrSmoothingNativeToleranceBounded &&
         value.smoothingMode != VrrSmoothingAbsorb) {
@@ -606,8 +647,8 @@ bool validateVrrTimingParameters(const VrrTimingParameters& value,
     if (value.normalizedSourceIntrinsicDecodeGpu > 1) {
         return fail("normalized_source_intrinsic_decode_gpu must be 0 or 1");
     }
-    if (value.playoutCeilingPhaseReplacement > 3) {
-        return fail("playout_ceiling_phase_replacement must be in 0..3");
+    if (value.playoutCeilingPhaseReplacement > 4) {
+        return fail("playout_ceiling_phase_replacement must be in 0..4");
     }
     if (value.playoutOffsetSendSpanNormalization > 1) {
         return fail("playout_offset_send_span_normalization must be 0 or 1");

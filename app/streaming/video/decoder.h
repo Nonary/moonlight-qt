@@ -18,10 +18,6 @@ typedef struct _VIDEO_STATS {
     uint32_t pacerDroppedFrames;
     // Received frames discarded before decoding because they were stale.
     uint32_t decoderSkippedFrames;
-    // Latest 30-frame-time source snapshot, independent of client delivery time.
-    uint64_t incomingTimingSequence;
-    double incomingTimingVarianceTicksSquared;
-    bool incomingTimingValid;
     // Pacer telemetry is merged into decoder-owned windows from coherent
     // cumulative snapshots. These remain zero on non-VRR pacing paths.
     bool vrrTelemetryActive;
@@ -72,6 +68,7 @@ typedef struct _VIDEO_STATS {
     uint32_t framesWithHostProcessingLatency;  // low-res from RTP
     uint64_t totalReassemblyTimeUs;            // high-res (1us)
     uint64_t totalDecodeTimeUs;                // high-res (1us)
+    uint64_t totalDecodeHoldTimeUs;            // deliberate pre-decode pacing wait
     uint64_t totalDecodeQueueTimeUs;           // high-res (1us), part of totalDecodeTimeUs
     uint64_t totalClientProcessingTimeUs;      // high-res (1us)
     uint64_t totalQueuePacingTimeUs;           // high-res (1us)
@@ -99,6 +96,7 @@ typedef struct _DECODER_PARAMETERS {
     bool enableFramePacing;
     // VRR is an opt-in, session-snapshotted third pacing mode.
     bool enableVrr;
+    bool ultraLowLatencyVrr = false;
     // Select the VRR-capable renderer without activating VRR presentation.
     // Used by the startup probe so negotiated color policy matches playback.
     bool preferVrrRenderer = false;
@@ -107,7 +105,6 @@ typedef struct _DECODER_PARAMETERS {
     bool gamescopeMailbox = false;
     bool gamescopeRepaint = false;
     bool smoothVrrFrameTiming;
-    bool absorbVrrMicrostutter = false;
     // Strictly obtained during Session initialization. A value of zero means
     // the session was not qualified for VRR; Pacer must not substitute a
     // legacy 60 Hz fallback when this path is requested.

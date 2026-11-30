@@ -1,5 +1,8 @@
 name: Daily Windows, macOS and Linux prerelease
 on:
+  # Explicit early-release commits trigger the same gated nightly as a dispatch.
+  push:
+    branches: [master]
   schedule:
     - cron: '47 6 * * *'
   workflow_dispatch:
@@ -13,10 +16,12 @@ permissions:
   contents: read
 concurrency:
   group: daily-prerelease
-  cancel-in-progress: false
+  cancel-in-progress: >-
+    ${{ github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci(release): Start early nightly') }}
 jobs:
   prepare:
-    if: github.repository == 'Nonary/moonlight-qt' && github.ref == 'refs/heads/master' && vars.DAILY_RELEASE_SOURCE_BRANCH == 'master' && (github.event_name == 'workflow_dispatch' || vars.DAILY_RELEASE_ENABLED == 'true')
+    if: >-
+      github.repository == 'Nonary/moonlight-qt' && github.ref == 'refs/heads/master' && vars.DAILY_RELEASE_SOURCE_BRANCH == 'master' && (github.event_name == 'workflow_dispatch' || (vars.DAILY_RELEASE_ENABLED == 'true' && (github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci(release): Start early nightly')))))
     runs-on: ubuntu-latest
     outputs:
       should_release: ${{ steps.changes.outputs.should_release }}
@@ -80,7 +85,8 @@ jobs:
       source_ref: ${{ needs.prepare.outputs.source_sha }}
   publish:
     needs: [prepare, windows, linux, flatpak]
-    if: needs.prepare.outputs.should_release == 'true' && needs.prepare.result == 'success' && needs.windows.result == 'success' && needs.linux.result == 'success' && needs.flatpak.result == 'success' && vars.DAILY_RELEASE_ENABLED == 'true' && vars.DAILY_RELEASE_SOURCE_BRANCH == 'master' && (github.event_name == 'schedule' || inputs.publish)
+    if: >-
+      needs.prepare.outputs.should_release == 'true' && needs.prepare.result == 'success' && needs.windows.result == 'success' && needs.linux.result == 'success' && needs.flatpak.result == 'success' && vars.DAILY_RELEASE_ENABLED == 'true' && vars.DAILY_RELEASE_SOURCE_BRANCH == 'master' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci(release): Start early nightly')))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -93,6 +99,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          submodules: recursive
           fetch-depth: 0
       - uses: actions/download-artifact@v6
         with:
@@ -110,6 +118,13 @@ jobs:
         with:
           name: Moonlight-Flatpak-${{ needs.prepare.outputs.ci_version }}
           path: release-assets
+      - name: Verify exported Linux pair
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak ostree
+          python3 scripts/verify-linux-release-pair.py "$SOURCE_SHA" "$CI_VERSION" \
+            "release-assets/Moonlight-$CI_VERSION-x86_64.AppImage" \
+            "release-assets/Moonlight-$CI_VERSION-x86_64.flatpak" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Recheck remote history and verify exact assets
         run: |
           set -euo pipefail

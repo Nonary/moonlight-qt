@@ -13,6 +13,8 @@ SUBDIRS += dxgipresent
 
 presentationclock.file = $$PWD/presentationclock.pro
 SUBDIRS += presentationclock
+captureclock.file = $$PWD/captureclock.pro
+SUBDIRS += captureclock
 tracemetrics.file = $$PWD/tracemetrics.pro
 SUBDIRS += tracemetrics
 compositionpresentpolicy.file = $$PWD/compositionpresentpolicy.pro
@@ -107,10 +109,10 @@ phasetrajectory.file = $$PWD/phasetrajectory.pro
 SUBDIRS += phasetrajectory
 inputgoalintegration.file = $$PWD/inputgoalintegration.pro
 SUBDIRS += inputgoalintegration
-# The adaptive-buffer regression gate. It was left out of this list, and stopped
-# compiling, when the goal-buffer policy was merged on 2026-10-29.
+# Synthetic buffer development gate and extended historical regression contracts.
+buffersim.file = $$PWD/buffersim.pro
 bufferregressions.file = $$PWD/bufferregressions.pro
-SUBDIRS += bufferregressions
+SUBDIRS += buffersim bufferregressions
 
 performancestats.file = $$PWD/performancestats.pro
 SUBDIRS += performancestats

@@ -394,7 +394,7 @@ void AppModel::handleComputerStateChanged(NvComputer* computer)
     }
 }
 
-void AppModel::handleBoxArtLoaded(NvComputer* computer, NvApp app, QUrl /* image */)
+void AppModel::handleBoxArtLoaded(NvComputer* computer, NvApp app, QUrl image)
 {
     Q_ASSERT(computer == m_Computer);
 
@@ -406,6 +406,7 @@ void AppModel::handleBoxArtLoaded(NvComputer* computer, NvApp app, QUrl /* image
         emit dataChanged(createIndex(index, 0),
                          createIndex(index, 0),
                          QVector<int>() << BoxArtRole);
+        emit artworkAvailable(app.id, image);
     }
     else {
         qWarning() << "App not found for box art callback:" << app.name;

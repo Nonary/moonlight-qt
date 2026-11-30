@@ -1,30 +1,51 @@
 # Streaming and VRR architecture
 
-Source baseline: master plus the decode-buffer accounting correction on 2026-10-30,
+Source baseline: `master` at `90399ebe` plus the Ultra Low Latency buffer
+correction, with VRR18 interval feedback revision 21 and worker Reduce judder
+mode 10, built on the full-refresh buffer policy in `b88a77ff`.
+Buffer growth uses delivery and decode readiness at both ends of an interval.
+Windows uses DXGI at full refresh. Ultra Low Latency VRR uses qualified
+Windows Composition, external macOS Metal, SteamOS Gaming Mode, or desktop Wayland presentation and retains the
+adaptive buffer configured in the VRR timing profile.
+The opt-in Windows Composition gap refresh uses first-packet RTP timing and
+verified independent-flip feedback as described in section 10.4.
+The custom profile exposes the frame allowance, timing target, score history,
+and interval tolerance. The earlier platform changes include the decode-buffer accounting
+correction on 2026-10-30,
 the buffer evidence corrections on 2026-11-04, the absorbable-loss solver,
 release hold and blocked-evidence correction on 2026-11-09, and timestamped
 D3D11 decode completion with the capped solver margin on 2026-11-13 (the D3D11
 presenter part had not been run on Windows when this was written). The
-production worker
-resolves one adaptive input policy, bounded catch-up and corrected input
-accounting. The calibration key includes effective policy and presenter
+production worker resolves VRR18 interval feedback with bounded per-frame
+catch-up, a pacing score for buffer control, and a client timing score for
+intervals with timely input. Smoothing and
+recovery keep their shared movement limit even when
+the input predictor is inactive. The
+calibration key includes effective policy and presenter
 capabilities; existing keys are not reused. Schema-6 capture and schema-2
 replay configs support this current policy. Old compressed captures can still
 be decoded, but older controller revisions require a fresh capture for replay.
 The three former experimental environment switches are ignored with a warning.
-Smoothing uses named off, worker phase-locked, native tolerance-bounded and
-Absorb modes. Retired interval-scoring/release selectors and metronome state
-are absent from the current capture and replay parameter contract. The follow-up
+Live smoothing is off, worker cadence-dependent, or native tolerance-bounded.
+Exact replay can restore the retired Absorb mode and the earlier averaged
+VRR18 control score from recorded parameters. Metronome state is absent
+from the current capture and replay parameter contract. The follow-up
 audit also removes metronome-specific frame dropping, its constant trace column,
 the old absolute render ceiling, base-guard latch exit, and pre-schema queue
 budget/disabled-budget alternatives. Current pacing budgets require a nonzero
 divisor. The unused extra-frame session flag is also removed from traces,
 replay and calibration identity; calibration keys use version 3.
+Preparation, readiness, and scheduler sample windows keep a sorted view of
+the same FIFO samples. Nearest-rank queries keep their existing values for
+live playback and replay without copying or repartitioning each window.
 The startup preparation predictor retains the later master safeguard: it uses
 the bounded lead until eight samples exist and caps the learned prediction at
 one source/display period. At the display ceiling, the current controller may
 request replacement to shed standing phase; the worker reserves a proven-ready
-successor first and preserves its observed decode boundary and wait. Replay
+successor first and preserves its observed decode boundary and wait.
+On a latch-capable presenter, ceiling replacement policy 4 measures a sudden
+delay from the frame’s intended smoothed slot. The longer-term replacement
+check still includes smoothing when measuring persistent delay. Replay
 joins a recorded reservation to that successor's lifecycle. These are software
 contracts, not proof of optical display timing.
 See [historical streaming notes](docs/streaming-history.md)
@@ -83,6 +104,49 @@ Keep these separate: intended source slot, scheduled CPU submission, GPU
 readiness, actual native call, OS presentation feedback, and physical scanout.
 They are related observations, not interchangeable timestamps.
 
+The performance overlay can report the age of the same frame from host capture
+to a platform presentation event in fixed-refresh and VRR sessions. The host
+negotiates separate capture-start metadata and
+the client maps the host monotonic clock into the presentation clock using
+periodic four-timestamp probes. Capture timing is requested by default
+when the host advertises v1 and uses encrypted ENet control.
+`MOONLIGHT_CAPTURE_TIMING=0` opts a launch out. The **Glass to Glass Latency
+(estimate)** row prioritizes same-frame platform-reported presentation,
+followed by a frame-matched and clock-correlated Gamescope scanout prediction.
+The three values are median, p95, and timing uncertainty (±). The row requires
+display evidence for these three values. Without display feedback it shows
+the stage estimate through Present return when stage data is available.
+
+Common-c requests up to four initial probes at intervals of at least 200 ms
+and probes at intervals of at least 500 ms afterward. Only one encrypted
+request is outstanding, with a one-second timeout. A two-second window limits
+how long the client can use a reply. For the frame's capture timestamp, the
+client uses the narrowest full interval from a single probe, allowing both
+asymmetric transport and up to 500 ppm of relative drift. The interval assumes
+continuous clocks and a capture timestamp from the same monotonic epoch.
+The request and reply format is unchanged. Disjoint intervals at the same
+client time invalidate history and leave timing unavailable until another
+compatible reply arrives. Overlap does not rule out clock steps within the
+bounds of the probes. No uncertainty reduction comes from intersecting probes.
+
+The overlay adds the platform allowance and rounds the largest bound in its
+five-second sample window upward to the next tenth of a millisecond.
+
+FFmpeg associates capture metadata with the compressed packet's reference and
+recovers it from the decoded frame with `AV_CODEC_FLAG_COPY_OPAQUE`. Without
+that API, FFmpeg capture timing is unavailable. PyroWave pairs its synchronous
+decode result with the metadata only when it queues an output. The presentation
+history tracks successful native submissions by ID and drops duplicate host
+captures, unmatched events, and retired clock or display epochs.
+
+Windows Composition uses qualified independent-flip present IDs. DXGI's refresh
+anchor does not provide the same-frame presentation timestamp. On macOS, Metal
+uses its drawable's presented handler for VRR, fixed refresh, and the display
+link. Desktop Wayland uses `wp_presentation` for the committed Vulkan surface.
+Gamescope's nested Wayland output is not treated as the display. It can report
+a prediction through a qualified Vulkan WSI timing interface. These events do
+not measure photons. Pacing uses its own readiness and submission observations.
+
 ## 2. Source map and reading order
 
 Paths are relative to the repository. The repeated `moonlight-common-c` directory
@@ -131,11 +195,54 @@ migration described above. Reduce judder defaults on, preserves the saved
 Legacy frame pacing defaults off. The default requested stream is 720p60.
 These are defaults, not evidence of the user's current saved settings.
 
-The FPS picker is advisory and independent of the VRR setting. It offers fixed
-30 and 60 FPS, usable native display rates, and a plain below-refresh choice at
-`floor(refresh - refresh^2 / 3600)` (116 FPS at 120 Hz). A saved custom FPS
-remains selectable. Toggling VRR does not rewrite saved FPS;
-`m_StreamConfig.fps` receives the requested preference.
+The FPS picker offers fixed 30 and 60 FPS, usable native display rates, and a
+below-refresh recommendation such as 116 FPS at 120 Hz. Windows with VRR and
+V-sync also offers a lower latency preset when Ultra Low Latency is off. When
+Ultra Low Latency is enabled, the picker replaces the maximum-refresh preset
+with its below-refresh recommendation and preserves explicit custom and per-game
+rates; stream negotiation does not impose a cap on custom rates. Existing
+settings created before the custom-selection marker cannot distinguish a custom
+value equal to native refresh from the native preset.
+
+The native presentation path is qualified using the actual surface and device.
+SteamOS 3.10 and KDE Plasma 6.8 are recommended, not runtime version gates.
+When the presenter is unavailable Moonlight warns and uses ordinary VRR. The
+selected timing profile controls the adaptive buffer on either path.
+
+Toggling VRR in Windows Settings swaps the global FPS between the fastest
+display's native rate and its near-refresh preset, when the current selection
+matches the rate for the previous mode. It also updates the suggested bitrate
+when automatic bitrate adjustment is enabled. Other saved rates and per-game
+overrides remain selectable. The native rate can still be picked with VRR on.
+
+GUI launches snapshot resolution, frame rate, bitrate, and HDR for the selected
+host and game. Each unset field inherits its global preference. CLI launches
+snapshot the preferences supplied by the command line. `m_StreamConfig.fps`
+receives the resolved frame rate.
+
+For SteamOS Gaming Mode Flatpak launches with VRR requested, Start and Resume
+share an asynchronous performance-overlay check. The probe verifies Gamescope
+focus on Moonlight's Xwayland window, the running MangoApp window and its X
+client owner, and agreement between MangoApp's external-overlay role and the
+current session config. MangoApp may be unmapped at level 0. The probe accepts
+that state only when the role and config both indicate Off. Unavailable or
+inconsistent data yields Unknown. A confirmed Off result shows a noninteractive
+banner above the launch artwork in Gaming Mode. The launch UI waits up to
+300 ms for the probe and shows a confirmed warning for the same 3.5 seconds
+as other stream launch warnings. The Gaming Mode Video settings can disable
+the warning and skip the probe on later launches.
+
+On SteamOS, the optional BenQ GR10 helper runs before Moonlight probes the
+presentation settings or asks the host to launch. The app checks the opt-in,
+VRR and V-sync preferences, selected output, and versioned helper socket. The
+privileged helper independently verifies the Deck, GR10 USB topology and the sole
+connected external DRM output. It uses connector VRR capability and range, plus
+current EDID VRR advertisement or a previously observed working range for that
+display. It does not use the CRTC's live VRR-enabled state. It issues a single
+bounded reset for verified loss and waits for a restored range on the same display
+and any prior USB Ethernet route. Recovery results are diagnostic; the normal
+presentation snapshot still owns VRR and FPS policy. The optional system trace
+records DRM ownership, connector state, range, and DP AUX EDID samples.
 
 `snapshotPresentationSettings()` resolves that request for the session:
 
@@ -166,10 +273,18 @@ Before initializing SDL video, a requested Mac VRR+V-sync session forces
 presentation choices for that connection because SDL caches the hint at Cocoa
 driver startup. The Metal presenter additionally requires that the Cocoa window
 actually entered native fullscreen; the hint alone does not qualify playback.
+Before the host request, a Mac Ultra Low Latency session qualifies the
+streaming window in native fullscreen on the selected external display. The
+selected decoder must use Metal and acquire a drawable that can use
+minimum-duration presentation. The display's native range must contain the
+requested rate. Custom and per-game rates remain unchanged when qualification
+fails. Playback reuses the qualified window. If it leaves native fullscreen or
+the display identity, timing range, or presenter no longer qualifies, playback
+can fall back to fixed pacing at the agreed FPS.
 
 The renderer must subsequently support the mode. The Pacer constructs
-`VrrSessionConfig`, fixes `allowAdditionalQueuedFrame=false`, passes smoothing
-settings, checks presenter support, and starts the worker.
+`VrrSessionConfig`, checks the presenter, resolves the buffer and smoothing
+settings, and starts the worker.
 Unsupported presentation or failed worker initialization falls back to the
 legacy path. A UI checkbox alone cannot establish DXGI capability, active
 adaptive presentation, or that the physical panel is varying refresh.
@@ -321,11 +436,21 @@ queue/pacing      = client processing - rendering - explicitDecodeSyncWait
 Check validity and ordering before subtracting. Post-decode includes queueing,
 GPU dependencies, rendering/preparation, scheduler delays, deliberate pacing,
 and native submission behavior. It is not simply the configured playout delay.
-The performance overlay retains frame queue delay and rendering
-time, without a separate client-processing row. These use the current queue/pacing
-and rendering quantities for successfully presented frames, with one shared frame count.
-Queue/pacing excludes the explicit worker GPU decode wait. In advanced tracing,
-the two components plus the separate GPU decode synchronization line partition client processing.
+The performance overlay labels the first client packet to decode-unit enqueue
+interval as frame reassembly. It also shows the observed compressed video
+payload rate over recent completed measurement buckets, excluding transport
+headers, FEC packets, and audio. Frame queue and rendering time appear side by
+side.
+Queue/pacing excludes explicit GPU decode wait, which is included in the total.
+The Glass to Glass fallback adds host-reported processing, half the latest control RTT,
+mean frame reassembly, mean decode (including any deliberate pre-decode hold),
+and mean decoder-output-to-Present-return time. It requires host processing
+and RTT data. These stage averages use their own frame populations. Actual
+pacing waits are in the measured spans. The overlay's VRR buffer value combines
+the applied buffer and extra delay without adding them again to latency.
+The next row shows the controller's pacing score and goal. The frame graph
+shows the individual buffer components, client timing and present timing issues.
+Session logs retain their detailed breakdown.
 Queue/pacing includes queue residence, target waits and other time outside
 preparation, presentation and explicit decode synchronization. “Client processing
 delay” ends when the presentation call returns. It does not include unmeasured
@@ -620,16 +745,352 @@ rate. The normalized producer mapping uses prompt GPU completion observations;
 a delayed collection can include queue residence and is not treated as GPU
 service. Real readiness still constrains the submitted frame.
 
-Worker-paced Reduce judder uses bounded phase-locked smoothing. Native
-future-target Reduce judder uses the tolerance-bounded source-gap path.
-Absorb uses its fixed 2T pad and its own bounded smoothing; worker smoothing
-owns its movement while native scheduled presentation retains its gate.
-Smoothing is independently controlled by the session preference. The
+Worker-paced Reduce judder (mode 10) uses the fitted clock for
+display-limited, regular and coarsely quantized source cadence. With display
+headroom, variation in two-frame RTP averages beyond the selected tolerance
+on a finer timestamp grid selects a local correction. When the fitted source intervals
+clear the display minimum by the selected tolerance, it blends two estimates
+from four consecutive RTP gaps. The older pair provides the local rate. The
+fitted period provides an independent estimate from the two most recent gaps,
+with the preceding gap contributing at most one tolerance of phase error.
+When a variable source returns to a one-refresh interval outside the fitted
+cadence’s 25% stability band, a latching presenter limits the increase in
+retiming to one tolerance. This avoids prolonging that interval after a slower run.
+On a presenter that enforces spacing in software, one late submission delays
+the next at full refresh. If recent RTP gaps reach the display period within
+one tolerance and that period lies outside the fitted cadence’s 25% band,
+the worker bounds the variable-source correction to one tolerance in either
+direction. Captures without `bound_unlatched_source_correction` replay with
+their original correction.
+Mode 9 retains the previous source-phase behavior for exact replay. Mode 8
+retains the older-pair correction for exact replay. These decisions never
+integrate prior corrected deadlines. The worker learns smoothing reserve
+from meaningful interval shortening and independent decode readiness,
+and limits advances to the time available after decode. Its input-buffer
+release trials price both endpoints of the actual intended interval and
+retain evidence across small changes in the fitted FPS when their tested
+buffer levels still agree. Mode 2 retains the recorded phase-locked policy
+for exact replay. Native future-target
+Reduce judder uses the tolerance-bounded source-gap path.
+Existing installations keep their saved Reduce judder choice when the retired
+Absorb Microstutter setting is removed. Session-policy replay uses the same
+Reduce judder choice for captures recorded with Absorb enabled. The
 controller also uses bounded phase-trajectory catch-up, readiness and display
 floors, and presenter-specific latch protection. Applied input buffering,
 planned extra delay, queue capacity and retained phase are distinct quantities.
 
+After a confirmed source-clock jump, the controller recomputes the nominal
+submission deadline from the new clock mapping. Phase recovery and the render
+wait use that deadline and still respect readiness and display spacing.
+The recorded `playout_reseed_nominal_target` parameter lets exact replay
+restore the earlier deadline behavior for captures made before this change.
+Revision 2 applies to native scheduled presentation. While a large forward
+projection still needs confirmation, the controller builds a deadline from
+local frame readiness and the ordinary display-spacing floor. This allows the
+worker to reach the frames that can confirm the new mapping. The original
+mapping and confirmation threshold stay in effect until that confirmation.
+
 ## 9. Adaptive input buffer and calibration
+
+Live sessions adjust the buffer from observed presentation spacing after a
+qualification window. The controller grows only for attributable readiness
+misses within the configured allowance and releases gradually after clean
+evidence. Its readiness deadline includes any spacing already provided by the
+presentation floor. With 8.0 ms covered and readiness at 8.6 ms, the observer
+sees a 0.6 ms miss before applying tolerance.
+
+The buffer uses the rolling Pacing score shown with the timing target.
+The observer accumulates closed buckets and caches the still-active tail of
+the preceding time block. This avoids scanning five minutes of history on
+ordinary frames. For weighted comparisons close to the control threshold it
+can sum in the historical bucket order to preserve the original decision.
+Each adjacent pacing interval contributes only its deviation beyond the configured
+tolerance, weighted by the time represented by that interval. The one-second
+window qualifies service capacity and supplies the diagnostic mean. Growth also requires fresh
+readiness evidence and available buffer capacity. Schema-6
+captures with VRR18 feedback revision 1 retain the separate averaged control
+score in exact replay. Revision 2 records the shared score policy.
+Revision 3 compares adjacent RTP slots after Reduce judder with the fitted
+source period. A source interval outside the configured tolerance cannot
+authorize growth or renew the pressure hold, including when its late frame
+is blamed for a compressed successor. The one-second qualification window
+also requires mean absolute source-spacing error within that same tolerance.
+A steady lower frame rate can qualify at its own period.
+
+Revision 4 keeps the normal growth rule for settled source pacing. During
+irregular pacing, it checks whether delivery or decode added an independently
+recoverable miss against the planned handoff. For both ends of the interval,
+it estimates readiness from producer decode completion and normal render cost,
+excluding queue residence and intentional waits. It considers the remaining
+buffer allowance and the spacing already covered by the display floor.
+Only intervals that could come back within tolerance contribute growth pressure.
+The one-second window measures their severity against the selected timing target.
+It limits each increase to the average interval improvement predicted for one
+tolerance of extra delay, subject to the existing attack and capacity limits.
+A compressed successor is attributed to the preceding late frame. The Pacing
+and Client timing scores continue to report their full eligible populations.
+
+Revision 5 uses the scheduling constraint actually enforced on each CPU
+handoff. A latched presentation queue can accept another frame before the
+next refresh. Crediting that future refresh as available buffer time hid
+readiness misses in revision 4. For software-spaced submissions, the next
+handoff can move earlier only if its predecessor could also move earlier.
+The observer bounds that movement by the predecessor's readiness and keeps
+any independent scanout floor in force.
+
+The controller estimates how much of each interval's excess error the allowed
+buffer can absorb. It compares both frames' independent readiness, including
+when a late frame compresses the next interval. Repeated, corroborated misses
+can raise the request on a steady source even when its one-second mean error
+is below tolerance. Growth credit accumulates with elapsed time and is capped
+between frames. The applied reserve follows that estimate with a release hold
+and a tolerance band, so covering the disturbance does not immediately count
+as evidence that the reserve can be removed. Clean observations allow release
+back to the configured minimum. The pacing score, its tolerance and its
+history window keep their existing definitions. Exact replay selects the
+feedback revision recorded in each capture.
+
+Revision 6 can request more buffer between hitches. It measures the mean
+recoverable cost of stretched intervals over two successive seconds of
+qualified input at a steady source cadence. Each second includes clean and
+already-covered pairs in its elapsed time. A compressed successor adds no
+second growth vote for the same late frame. Each proposal starts from the
+smallest applied buffer in that window and asks for at most one tolerance
+of extra delay, scaled by the measured benefit of that step. The controller
+uses the smaller proposal only while the observed pacing score is below goal.
+Gaps, cadence changes, missing readiness and overload discard the forecast.
+The ordinary response to a fresh miss and the release law still apply.
+Replay reports forecast growths and qualified time at goal in
+`simulation.pacing_score`.
+
+Revision 7 compares the pacing benefit of several standing buffer sizes in
+250 µs increments, up to 3 ms above the reserve at the start of each
+375 ms window. Each window includes the time and measured
+severity of every qualified pair. For each candidate, the observer estimates
+how much independent readiness at each endpoint would be covered and scores
+the resulting signed interval error. An increase that turns a stretch into a
+compression pays for the excess on either side of the tolerance. A benefit
+requires independently measured input lateness that the allowed reserve can
+cover. During rate variation, the difference in readiness at the two endpoints
+must also explain the measured error to within tolerance, and the preceding
+second's mean deviation from the estimated source period must fit within two
+tolerances. This limits delay during erratic changes in source cadence.
+
+The controller selects the smallest candidate predicted to reach the profile
+goal. When the whole goal is out of reach, it selects the smallest candidate
+providing 90% of the estimated additional benefit, provided that benefit is
+at least a tenth of both the window's allowed loss and its gap to goal. Two consecutive windows must
+agree, with recoverable stretches at least one window apart. The smaller
+proposal can raise the target while the observed pacing score is below goal.
+Missing readiness, overload and sequence breaks clear the evidence.
+The reserve continues to follow its normal per-frame movement limit,
+configured frame allowance and clean-stream release.
+
+Revision 8 lets a corroborated cost-window proposal anticipate a change in
+delivery while the trailing Pacing score is still at goal. It holds that
+proposal for the next 375 ms evaluation window. A fresh, independently
+recoverable stretched interval in that window can authorize the increase.
+Clean input lets the proposal expire. Overload, a sequence break or an epoch
+restore clears pending evidence. Once the trailing score is below goal the
+normal two-window feedback path can act immediately. The production score,
+buffer limits, slew and release rules retain their existing definitions.
+Replay restores the captured revision, including revision 7's at-goal gate.
+
+Revision 9 releases excess reserve faster for a user target below 99% when
+the observed source cadence has room below the display ceiling. The release
+factor uses the unused loss allowance after charging the larger of the
+history's scored loss and the last second's absolute handoff error divided
+by its total intended interval time. Each percentage point of unused allowance
+permits one multiple of the normal release speed, up to 10. A full point of
+remaining margin is required to accelerate. The recovery hold and taper time
+scale inversely, with a one-second lower bound, and the requested release rate
+is capped at 1,000 µs/s. The readiness estimator keeps its original observation
+period and protects reserve with independently measured benefit. Qualification,
+overload checks, the applied per-frame movement limit and physical spacing
+still govern any actual advance. At the display ceiling the normal release
+law applies. Before revision 10, targets of 99% and above used revision 8.
+
+Revision 10 qualifies a lower reserve against the pacing goal when the source
+cadence is steady and below the refresh ceiling on a latch-capable presenter.
+The old release floor was the readiness estimate plus one tolerance, so a
+recurring late input could keep all available protection even when its two
+neighboring intervals would fit within the selected loss budget. For each
+250 µs reserve step from the minimum through 3 ms above it, the controller
+projects the change in readiness at both endpoints and charges additional
+interval error on top of the observed loss. Two consecutive four-second
+windows must fit within 90% of the goal's loss budget, capped at the Balanced
+allowance. If the current reserve is already qualified, the same evidence
+prevents the readiness estimate from immediately buying the delay back.
+The ordinary recovery hold, slew, growth forecast, and queue limits still
+apply. A below-goal score, an ineligible interval, a sequence break, or a
+changed reserve range clears qualification. New evidence that exhausts the
+current window's budget withdraws approval before the window finishes.
+Exact replay and calibration identity use the recorded revision.
+
+Revision 11 raises the release-budget cap from the Balanced allowance (0.5%)
+to the Low Latency allowance (1%). The two four-second observations must fit
+within 90% of the smaller of this cap and the configured goal's loss allowance.
+For targets below 99.50%, an approved current reserve also takes precedence
+over a short forecast of future loss. New interval losses can withdraw approval
+mid-window and a score below goal permits growth immediately. This rule applies
+to latch-capable presentation with observed source cadence below the ceiling.
+When source and display both sustain 120 Hz, reducing the requested buffer
+alone cannot advance flips already spaced at the 8.33 ms display minimum.
+
+Revision 12 qualifies reserve against the user's selected pacing target throughout
+the supported 90% to 99.99% range. It projects how far each actual handoff could
+advance at a lower reserve using independent readiness and the spacing floors
+that applied to that frame. The difference between the two advances gives the
+projected interval. Each trial pays the observed loss plus any additional
+projected loss. The budget accounts for the partial 100 ms bucket at the end
+of the selected score history. The controller collects eligible evidence even
+while recovering from a score deficit. It uses that evidence for release once
+the measured score meets goal and two consecutive four-second windows approve
+the reserve. If losses exhaust a low trial, a higher trial that still fits can
+retain approval. While at goal, readiness growth can retry one step above a
+recent approval. The short forecast can still respond to deteriorating input.
+Trials cover the full permitted
+range, in 250 µs steps near the minimum and at most 20 further steps above
+that range. Replay selects the earlier budget and projection from the recorded
+revision. The configured tolerance, movement limits and display ceiling still
+apply.
+
+Revision 13 lets the adaptive reserve range begin at zero. A sufficiently
+relaxed pacing goal can release the entire reserve. The controller continues
+observing readiness at zero and can rebuild protection when delivery changes.
+It checks fixed reserves in 250 µs steps through 4 ms. A confirmed source-rate
+change clears the previous rate's readiness estimate while the applied reserve
+continues to follow the release law. At the display ceiling, a latch-capable
+presenter also allows for exposed source displacement and the selected
+tolerance before replacing a frame just over one refresh late. Preparation,
+submission and display spacing can still add latency at zero reserve. The
+startup cache and replay parameters distinguish a saved zero
+from a missing seed, which uses the cold-start estimate. Older recordings use
+their recorded lower bound and retain their original startup behavior.
+
+Revision 14 budgets voluntary changes to the applied reserve on each eligible
+frame. The controller compares its planned handoff with the preceding
+presentation anchor plus the actual RTP interval, accounting for smoothing,
+readiness and display spacing. A 0.2 ms late plan with a 0.5 ms tolerance can
+add up to 0.3 ms of exposed delay. It can remove up to 0.5 ms to correct that
+error. A known readiness or spacing constraint can hide part of a change.
+Each step is capped at one tolerance. Sequence breaks, skipped predecessors
+and confirmed rate transitions defer voluntary movement until there is a
+matched interval again. Queue capacity still caps the applied reserve.
+
+Recurring delivery spikes can earn protection during an incomplete forecast
+window when both the previous window and the current observations support it.
+The predictor checks recurrence in frame numbers and sender time. When the
+current loss still fits the score surplus, it also checks that the independently
+measured spike sizes repeat. Below the display ceiling, a lower reserve that
+passes the selected pacing goal can be applied on the next eligible frame.
+A partial clean window can fund a small release by charging both adjacent
+intervals for the reserve it exposes. A software-spaced presenter additionally
+requires independent readiness within tolerance at the minimum reserve.
+Revision 14 kept the earlier release law at the refresh ceiling.
+
+Revision 15 also qualifies release on a latch-capable presenter at the
+observed display ceiling. Each candidate reserve pays the larger of two
+projected interval losses. One uses current handoff and display constraints.
+The other uses the independently measured readiness of both frames at the
+earlier phase, since a previous flip can temporarily conceal a delivery
+spike. Crossing the ceiling boundary starts fresh release evidence. The
+applied reserve still moves by at most one tolerance per eligible frame.
+Physical refresh spacing can retain some delay until source cadence gives
+the display room or the worker can replace a frame with a ready successor.
+
+Revision 16 keeps the accumulated interval costs at full refresh when the
+fitted source period nudges the frame allowance and the trial reserves still
+align. The applied reserve always obeys the latest allowance. Coarse trials
+use multiples of 250 µs so small capacity changes usually preserve their
+spacing. A change of minimum, trial spacing, or ceiling model starts fresh
+evidence. A matched-rate session continues pricing constrained flips while
+headroom fits one tolerance and the fitted RTP span has gained less than a
+display interval. Each eligible pair uses its own intended interval, including
+alternating source intervals. Missing readiness, discontinuities and service
+overload still invalidate the corresponding release evidence.
+
+Revision 17 starts draining a stable full-refresh reserve during the next
+observation window. Two earlier windows must have approved the same high
+reserve, and the latest completed window must support a reduction larger than
+one frame's tolerance. Each lower trial must have incurred zero additional
+projected loss in the current window. Its accrued score budget must also cover
+the observed loss and both interval edges of a late frame returning at that
+reserve. Every step is priced from the original high reserve. The per-frame
+movement limit still applies. A provisional release can affect live pacing,
+while a reconnect seed requires approval in both completed windows.
+
+Revision 18 prices forecast growth at a latch-capable display ceiling against
+the user's unspent rolling pacing-score budget. Each cost block can spend the
+share of that budget represented by its duration over the two release windows
+needed to confirm a lower reserve. Brief delivery spikes can use that surplus.
+As sustained errors consume it, more reserve qualifies on fresh evidence,
+including before the rolling score falls below goal. A corroborated forecast
+that needs only the first 250 µs trial step can buy it at the ordinary loss
+allowance. The applied reserve retains its per-frame tolerance limit.
+
+Revision 19 forecasts growth only from intervals that the permitted reserve
+could bring within tolerance. It projects the additional wait at both
+handoffs at the maximum reserve and repeats the comparison using independent
+readiness. When a long host interval and its compensating short interval
+explain the whole error, an already fast handoff supplies no forecast pressure.
+The returning short handoff inherits the earlier late frame's eligibility.
+If the incoming stretch was hidden, the observer can price the compressed
+handoff against the same earlier frame. Unavoidable misses contribute to
+the measured Pacing score. The direct readiness response also checks remaining
+buffer headroom and requires this interval evidence during source variation.
+At a steady source rate, corroborated delivery misses can still qualify
+through the existing readiness model. Exact replay retains revision 18.
+
+Revision 20 budgets direct readiness growth at the latch-capable display
+ceiling. While the rolling Pacing score meets the goal, a direct increase
+requires the last second of scored intervals to exceed the same loss
+allowance and a fresh, corroborated readiness miss. Each such increase is
+limited to one interval tolerance, with at least 250 ms between attempts.
+The loss-budgeted forecast continues evaluating sustained pressure. A
+rolling score deficit and source cadence below the ceiling retain the
+ordinary direct response. Exact replay can still restore revision 19.
+
+Revision 21 budgets direct readiness growth on a latching presenter in a
+matched stream/display session when the fitted source period exceeds the
+display period by no more than one tolerance. While the rolling Pacing score
+meets its goal, the one-second window must exceed its loss allowance after
+charging one more interval with the current miss's scored cost. This leaves room to act near
+the limit and lets the pacing budget absorb affordable misses. At the
+ceiling, revision 20's one-second check, cap and cooldown apply. Exact replay
+restores revision 20 for existing captures.
+
+For an uncalibrated latch-capable session requesting the display's refresh
+rate, the initial reserve spends the selected goal's one-second loss allowance
+on one possible delivery stretch. For period P, tolerance T and stretch x,
+the modeled loss is (P+x) × max(0,x−T)/P microseconds. Stricter goals retain
+more initial protection. A measured startup seed takes precedence, including
+a saved zero. Historical replay uses the startup and release rules recorded
+in the session.
+
+The Client timing score and its one-second mean require timely complete-frame
+arrival at both ends of an interval. The controller compares compressed-frame
+reassembly with the nominal decode-ready deadline, leaving time for normal
+decode service estimated from the recent 95th percentile of decode submission
+to completion. It uses preceding service observations and excludes decoder
+queue residence and intentional decode holds from that estimate. A late,
+loss-affected or unmeasured input excludes both neighboring intervals from
+Client timing and its hitch markers. It can still contribute to the Pacing
+score under the existing interval rules. This is an attribution boundary at
+complete-frame delivery. A mixed interval can contain real client delay, and
+the available receive timestamps alone cannot distinguish host, transport,
+and client receive-thread delay before reassembly.
+
+The fallback Balanced release law tapers below the controller's display
+ceiling threshold, with the same 0.1% margin used for phase recovery. In that
+case release begins after five seconds of qualified recovery and slows to
+the current excess above the floor divided by 12 seconds, capped at the
+usual 250 us/s. At the ceiling, the fallback uses constant-rate release when
+no lower reserve has qualified. Older captures
+without the taper parameters use constant-rate release during exact replay.
+
+The following describes the historical goal-solver policy, retained for replay
+of its schema-6 captures.
 
 `InputGoalBuffer` observes eligible input readiness against the unbuffered
 source slot. The goal solver selects the smallest buffer meeting the selected
@@ -738,6 +1199,15 @@ capabilities before loading. The new key deliberately cold-starts rather than
 borrowing an old policy's cached evidence. Cached history is not proof of live
 coverage or physical presentation, and phase rebases and complete resets have
 different lifecycle effects.
+On normal worker shutdown the startup-delay file prefers a reserve that the
+last submitted interval actually used at both endpoints, while meeting the
+selected score and passing the release trials over two completed windows.
+This lets short, clean connections save zero and lets a recent qualified
+reserve replace an older session median. Without a qualified endpoint, the
+worker uses its previous fallback of at least 60 one-second samples after
+the first 30 seconds. If neither source qualifies, it leaves the saved entry
+alone. The first decision logs the applied reserve and whether it came from
+the matching cache entry or the cold policy.
 The `prompt-decode-accounting` cache marker additionally isolates both saved
 startup delay and reserve history from the former queue-contaminated estimator.
 Existing cache files are preserved, but their prior keys are not loaded. The
@@ -891,6 +1361,12 @@ telemetry and `presentPreparedFrame()`, which forwards it to DXGI:
 - Adaptive: `Present(0, DXGI_PRESENT_ALLOW_TEARING)`.
 - Legacy: interval zero with the existing `legacyPresentFlags()` value.
 
+Windows selects DXGI at full refresh. DXGI uses its native scanout guard
+and queue admission regardless of the adaptive buffer cap. Composition
+always synchronizes natively. The resolved controller snapshot identifies
+the timing policy for replay and calibration, including historical captures
+made with unprotected software pacing.
+
 The controller can omit its software spacing floor for a latched decision;
 passing interval one to DXGI is therefore part of the renderer contract.
 `tst_dxgipresent` exercises the actual shared call boundary using a fake
@@ -950,6 +1426,13 @@ The fallback DXGI statistics provider supplies no verified display events.
 The graph separately joins its image IDs and measured refresh-count/QPC anchors
 to show `Display refresh (DXGI)`. That observation does not enter verified
 display-event cadence, latency learning, or adaptation.
+The frametime graph marks a VRR18 client hitch with a red X in the submission
+lane when both frames had timely input and their scored interval stretches
+beyond the tolerance against intended cadence. Each marker belongs to the
+stretched interval.
+The input lane shows the applied buffer and the dashed allowance. An
+asynchronous completion check can establish coverage if its timestamp fits the
+buffer. A check made after that deadline leaves actual completion unknown.
 Production uses submission estimates for its client cadence report. Matched
 DXGI refresh observations populate the separately labeled graph lane;
 independent-flip events from composition populate display-event timing
@@ -976,12 +1459,17 @@ for that claim.
 
 ### 10.4 Composition presentation and display timing
 
-Windows VRR sessions use waitable DXGI by default. The composition presenter
-is requested only with `MOONLIGHT_VRR_COMPOSITION=1` on supported devices.
-The value is captured during renderer initialization,
-so a stream reconnect is required. Startup logs identify the actual presenter,
-including setup fallback. Hardware support permits independent flip but does
-not prove that every live present uses it.
+Windows D3D11 VRR sessions use DXGI at full refresh and prefer Composition
+below refresh on supported Windows 11 devices. Windows 10 uses DXGI.
+Ultra Low Latency VRR probes a hidden window on the selected output's D3D11
+adapter before negotiating FPS. It creates a real Composition presentation
+manager, including displayable resources, and checks independent flip.
+`MOONLIGHT_VRR_COMPOSITION=0` forces DXGI and `=1` requests Composition
+at any qualified rate for diagnostics. Composition still requires runtime
+and device support. Other values use the rate-based policy. Reconnect to
+apply a change. Startup logs identify the actual presenter and any setup
+fallback. Hardware support permits independent flip, with the actual
+presentation mode reported by native statistics.
 
 The renderer checks the actual OS version using `RtlGetVersion` (including
 revision 194 on build 22000), loads `CreatePresentationFactory` dynamically,
@@ -989,9 +1477,16 @@ and requires `IsPresentationSupportedWithIndependentFlip()`. OS version alone
 is insufficient. The render device uses BGRA support and disables internal
 threading optimizations as required by this API; an unsupported device retries
 with the original DXGI device flags. Setup failure retains the DXGI path.
+Qualified playback provisions the HWND swapchain for waitable DXGI fallback.
+Only active DXGI playback acquires its queue permit. Composition submits the
+ready image for the controller's deadline, then the worker holds the next
+dequeue until that deadline. This permits one future target at a time without
+adding a refresh to the current frame.
 System-relative presentation time is QPC scaled to 100 ns with the actual QPC
-frequency. It no longer depends on resolving an interrupt-clock export or assumes
-that the interrupt-clock epoch equals the presentation clock's epoch.
+frequency, a conversion documented in Microsoft's [Composition Swapchain timing guidance](https://learn.microsoft.com/en-us/windows/win32/comp_swapchain/comp-swapchain-examples#present-queue-and-timing).
+The presenter uses the same reference clock to interpret independent-flip
+feedback. Commit `a5500a26` adopted this reference after interrupt time
+produced estimated-only timing on the client.
 
 `D3D11CompositionPresenter` owns five displayable textures, a presentation
 manager/surface, and a DirectComposition visual bound to the streaming window.
@@ -1004,6 +1499,42 @@ accepted predecessors and translates the worker's future display deadline into
 QPC-derived 100 ns presentation time using a fresh clock bracket. Elapsed
 deadlines request immediate presentation, without adding a period to hide
 lateness. The legacy immediate overload remains available for probes.
+`MOONLIGHT_VRR_COMPOSITION_EARLY_ENQUEUE=1` enables the A/B experiment on
+the Composition path with Vulkan PyroWave decoding or separate D3D11VA
+decode and render devices. PyroWave's decode and surface-reuse fences cross
+the Vulkan/D3D11 boundary even though the D3D11 handles alias. The experiment
+keeps the controller's target calculation and the decode-to-render dependency.
+The renderer signals and flushes the output fence, sends the same controller
+target to the presentation manager, then verifies completion before releasing
+its ownership of the decoder input. The native call timestamps exclude that
+post-enqueue wait. Resize and cancellation still drain pending rendering.
+The ChaseShare Composition A/B launcher forces Composition for all options
+and tags the capture names by mode. The default waits for the fence before
+enqueue. Use the fresh capture's matched display intervals and latency to
+evaluate whether moving this wait helps live playback.
+The launcher's third option keeps early enqueue and sets
+`MOONLIGHT_VRR_COMPOSITION_OVERLAP_SETUP=1`. With PyroWave at 120 FPS on a
+120 Hz display, the pacing worker binds video geometry, shader and color
+conversion state while the decode fence is pending. The renderer holds its
+presentation mutex only during setup. It keys the bindings to the frame's
+decode fence and invalidates them after use, resize or cancellation. Buffer
+acquisition, the GPU-side fence wait, texture reads, CPU decode observation,
+target calculation and frame-drop rules stay in their existing order.
+The session log counts setup stages that started before decode completed.
+
+Option 4 adds `MOONLIGHT_VRR_COMPOSITION_GAP_REFRESH=1` to Option 3. The
+first accepted packet of the first FEC block supplies the next frame number
+and RTP timestamp. During near-ceiling playback an adjacent source interval
+between 1.75 and 2 display periods can wake the idle pacing worker. It checks
+the last game frame's independent-flip ID and time on this output. If two
+scans fit within 0.5 ms of the extrapolated RTP slot and roughly a period is still left,
+it re-presents the displayed buffer with an immediate target. This puts a
+refresh of the old image in the spare slot before the new image is ready.
+Decoded frames take priority and receive their usual controller deadlines.
+The renderer requests cancellation of an outstanding repeat before submitting
+new content. Native present IDs include accepted repeats. The session log
+identifies each repeat and its predecessor, and only flips of game content
+enter the pacer's display feedback.
 Clock correlation is retried a bounded number of times when preemption makes
 the bracket unreliable; persistent uncertainty drops that frame with `S_FALSE`
 instead of treating a scheduling interruption as device loss.
@@ -1044,8 +1575,32 @@ Resize replaces
 buffers; display changes recreate the renderer and its output identity.
 
 `compositionprobe --run` is an optional fullscreen Windows hardware diagnostic
-for independent-flip coverage and submission-to-display latency. It does not
-prove optical VRR, tear freedom, or end-to-end latency. The 2026-10-04 native
+for independent-flip coverage and submission-to-display latency. Its immediate
+mode uses the original one-refresh service check. Passing `--lead-us N` uses
+the production scheduled call and reports actual CPU enqueue lead, OS-reported
+target error, and adjacent display interval jerk. Scheduled runs use the
+matched independent-flip coverage check as their exit gate, since
+submission-to-display latency includes the intentionally queued lead. Compare
+different leads at the same synthetic cadence, with the skip, cancellation,
+and composition statistics counts beside the target and interval metrics.
+The probe's `--decode-setup serial` and `--decode-setup overlap` modes use
+the same fixed target schedule and a second D3D11 device that fills a shared
+texture on a timed producer thread. The serial arm waits on the CPU before
+acquiring the render target and recording commands. The overlap arm records
+and flushes those commands while the producer fence can still be pending.
+Both queue a GPU wait before copying the shared source, and the consumer fence
+must retire the copy before the producer may reuse the texture. The probe
+reports signed CPU enqueue lead and how often a render batch was flushed with
+decode still pending. This isolates the overlap opportunity using a synthetic
+source and a copy in place of the live video decoder and shaders.
+`--decode-setup queued` also submits the scheduled present before the CPU
+waits on the consumer fence. Microsoft's [present lifecycle documentation](https://learn.microsoft.com/en-us/windows/win32/comp_swapchain/comp-swapchain#lifecycle-of-a-present)
+states that drawing issued before the present must finish before that
+present becomes eligible for display. The probe checks whether the call
+returned successfully while its render fence was pending, then waits
+before recycling the shared source. This arm exercises that native
+contract independently of live worker scheduling and source ownership.
+These measurements describe OS behavior. The 2026-10-04 native
 ALLYTWO probe confirmed independent-flip coverage with no rejected timestamps
 or unavailable buffers. At 116 FPS/120 Hz, steady-state coverage was 464/465,
 submission-to-display p50 was 7.057 ms and p99 was 15.968 ms. Its strict
@@ -1223,6 +1778,67 @@ selected for the surface at startup: Mailbox on ordinary Wayland, Immediate on
 X11/KMSDRM, and Immediate on Gamescope. Gamescope additionally tries Mailbox
 when the dormant SteamOS experiment is enabled, according to exposed surface
 capabilities.
+On Linux, Ultra Low Latency VRR probes a timed Vulkan FIFO swapchain before
+rate negotiation on Gamescope WSI or on desktop Wayland; OS versions do not
+replace the capability probe.
+Desktop Wayland also requires per-surface compositor feedback for frame
+admission. Playback enables scheduled Vulkan presentation when the probe
+succeeds. If qualification fails, negotiation uses the near-refresh cap and
+ordinary renderer policy.
+
+The same timed FIFO presenter can be requested independently for experiments
+with `MOONLIGHT_VRR_VULKAN_SCHEDULED=1`. It requires headers with `VK_EXT_present_timing`, enabled device
+features, and absolute timing and pixel-out feedback on the streaming surface.
+The shipped SteamOS 3.10.1 Gamescope layer exposes these on its Xwayland-bypass
+route. Plasma Wayland with Mesa requires the FIFO and commit-timing protocols.
+KWin 6.8.2 requires `KWIN_WAYLAND_SUPPORT_COMMIT_TIMING_V1=1` in the compositor
+environment before starting the desktop session; setting it on Moonlight alone
+does not enable the compositor protocol. SteamOS 3.10 is not by itself proof
+that desktop presentation qualifies. The extension and surface features are
+queried at runtime.
+The Flatpak pins the same Vulkan headers as its libplacebo build and checks
+the shipped renderer for scheduled FIFO. Its x86-64 launcher tests whether the
+host Gamescope layer loads inside the sandbox. If it needs the host C++ runtime
+and that runtime is compatible, the launcher preloads just that library for the
+Moonlight process.
+
+The Vulkan dispatch bridge adds present IDs and absolute targets to libplacebo's
+existing swapchain operations and keeps its render-complete semaphore. The
+Wayland path attaches a frame callback and presentation feedback to the same
+surface commit. KWin sends the callback when it paints that commit, allowing the
+next frame to reach FIFO before the previous frame's hardware presentation
+feedback. Admission allows one commit waiting for paint. Three timing records
+cover that commit and two already painted frames in KWin's display pipeline.
+Completed and discarded records retire by present ID in a single batch. The
+Gamescope path admits one present until its matching terminal timing record.
+SteamOS 3.10.1 reports the commit latch and predicted scanout in that record.
+The capture HUD can use the pixel-out estimate after matching the native
+present ID and correlating the stage-local clock. The timing graph and
+display interval score accept measured events only.
+Gamescope in Ultra Low Latency mode or at full refresh bounds its completion polling to 125 µs sleeps around
+the expected return, based on the previous retirement and the display period.
+Outside that window it can sleep up to 1 ms. Only a matching record opens the slot.
+
+At full refresh on Wayland and Gamescope, and at the Ultra Low Latency rate
+cap on Gamescope, FIFO sets the cadence and commits are
+eligible for the next repaint. The worker prepares immediately and keeps frames
+through software phase corrections. On Gamescope, after the first submission,
+a prepared frame with continuous RTP timing can wait for its buffered source
+deadline. The worker deducts the previous call's time to enqueue. The controller's
+buffer remains effective when the source slows below the display refresh rate.
+Late frames proceed immediately.
+Wayland's frame-callback path submits as soon as the image is ready.
+It waits for the compositor's admission signal before claiming the newest
+decoded frame, so a frame can be replaced while the slot is occupied.
+Gamescope uses a zero target and still tracks the present ID. Mesa Wayland uses
+an immediately eligible timestamp because a zero target would make Mesa
+extrapolate the refresh timing.
+In below-refresh experiments with Ultra Low Latency disabled, the worker assigns explicit display deadlines. A late
+Wayland frame also requests an immediately eligible timestamp. Both paths
+keep the newest unclaimed decoded frame in a one-frame handoff. Timed
+acquisition has a bounded wait. Losing completion feedback requests a renderer
+reset to worker-paced mode for that window. Calibration distinguishes
+Gamescope refresh pacing, Wayland refresh pacing, and deadline-paced playback.
 
 The startup decoder probe that asks the host for a color range must use that
 same Linux Vulkan preference without activating VRR presentation.
@@ -1276,8 +1892,13 @@ The selected adaptive mode remains immutable for the lifetime of one persistent
 swapchain. Per-frame controller requests never destroy or recreate that chain.
 Persistent Mailbox provides synchronized, stale-image-replacing presentation,
 so it advertises protected latch support without a native mode change or the
-controller's redundant software spacing floor. Immediate retains the
-display-period-plus-guard floor because it may tear. Explicit historical
+controller's redundant software spacing floor. Immediate and the FIFO fallback
+space submissions by at least one display period. VRR18 tracks how much delay
+the extra base guard would accumulate between consecutive RTP frames. Longer
+source intervals repay that delay. Once it reaches one display period, the
+controller limits the base guard to the spare time in the fitted source cadence.
+A measured spacing deficit can still raise the guard. Older captures replay with
+their original base guard. Explicit historical
 revision 2 adds a 225 us entry margin to that floor; current revision 1 does not.
 That historical extra spacing can reduce sustainable throughput near native refresh;
 worker stale-frame replacement remains responsible for bounded backlog.
@@ -1312,9 +1933,10 @@ that the compositor dropped the other frames. The installed Gamescope 3.16.23.5
 source supplies its scheduled vblank target as `actualPresentTime`; these records
 must not be treated as an independent physical scanout measurement.
 
-The worker presents only newly received frames and waits for queue activity
-when empty. It no longer retains and re-presents the last image to fill gaps.
-Display-side low-frame-rate compensation remains the display's responsibility.
+On Vulkan the worker presents newly received frames and waits for queue activity
+when empty. The display handles low-frame-rate compensation. The Windows
+Composition experiment in section 10.4 can explicitly refresh the displayed
+image during an eligible near-ceiling interval.
 Historical `gap_fills_before` and `gap_fill_last_us` CSV columns remain reserved
 and zero-valued to preserve trace compatibility.
 
@@ -1451,22 +2073,29 @@ Output is padded to the descriptor's maximum report length while preserving the
 142-byte waveform report's CRC offset. A pending write has a 40 ms completion
 wait; timeout cancels and drains the operation before its buffer can be reused
 or freed. This is not a hard bound on a faulty driver's cancellation completion.
-Input stays with SDL; no kernel module or Bluetooth reconfiguration is added on
-the client. Windows USB additionally matches the exact SDL Sony USB controller's
-HID device container to its active four-channel WASAPI render endpoint. The
-worker submits 48 kHz float samples to actuator channels 3/4 while keeping
-channels 1/2 silent; endpoints whose mix format is not four channels are rejected.
-Shared-mode conversion uses the endpoint's channel mask. Startup buffers 10 ms
-(or waits at most 10 ms); the software FIFO is capped at 40 ms, separately from
-the requested 20 ms engine buffer. The actual engine buffer size is queried.
-Idle output drains to silence, and disconnect joins the worker before SDL closes
-the controller. Linux USB and other platforms keep ordinary rumble. Native game
-haptics must originate from the host's controller audio endpoint. Linux uses
-its composite DS5; Windows uses the optional local usbip-win2 composite DS5,
-selected per application with `dualsense-haptics` or globally with `usbip_ds5`.
-The wired host identity is independent of the physical client's USB/Bluetooth
-connection. USB/IP stays on the Windows host; no USB/IP transport is required
-on the Moonlight client. Game soundtrack audio is not a substitute.
+Input stays with SDL. The separate speaker extension uses encrypted control type
+`0x5602` and negotiates on Windows and Linux. A controller advertises
+`LI_CCAP_PS_SPEAKER_PCM` after its renderer accepts output. The owner token and
+producer generation prevent queued samples from a previous controller binding
+from reaching its replacement. Bluetooth speaker audio uses 10.67 ms reports
+with a stereo Opus payload and an optional, independent haptic payload. The
+microphone remains disabled. Speaker-only playback leaves ordinary rumble
+available.
+
+For USB, Windows matches the SDL controller's HID container to its WASAPI render
+endpoint. It uses a four-channel shared mix when available and can open native
+four-channel PCM in exclusive mode when the shared mix is stereo. Linux matches
+the SDL HID or input path to a raw ALSA PCM on the same USB parent. USB playback
+writes 48 kHz audio with speaker samples in channels 1/2 and actuator samples in
+channels 3/4. The worker buffers up to 10 ms at startup, caps its software FIFO
+at 40 ms, and joins before SDL closes the controller. If the endpoint is busy
+or unavailable, ordinary controller feedback remains available. A compatible
+Pico bridge is treated as a USB controller.
+
+Native game effects originate at the host's composite controller audio endpoint.
+Linux uses its composite DS5, and Windows uses the optional local usbip-win2
+composite DS5. USB/IP stays on the Windows host. The main stream audio has its
+own renderer.
 
 Bluetooth playback drops old/duplicate packets, resets conversion history on
 packet loss,
@@ -1476,17 +2105,13 @@ rumble when waveform playback starts and suppresses legacy rumble while active;
 LED, motion and adaptive-trigger callbacks retain their own paths. Shared
 receive admission rejects late/duplicate sequences, including wrap, before
 changing rumble priority; the sequence remains tracked across idle silence.
-A silent PCM stream cannot start playback. Both workers idle 60 ms after the
-last nonzero actuator sample, send/drain final silence, and stay inactive while
-an open host audio endpoint continues to submit zeros. This prevents silent
-audio from indefinitely suppressing rumble or overwriting it with silent
-Bluetooth reports. Windows HID transport includes the SDK before SDL so
-`CancelIoEx` remains declared when compiled separately. Write failure
-stops that waveform worker and logs the need to reconnect; ordinary controller
-input continues. Hardware coexistence with other applications writing the same
-controller still requires physical testing. The USB backend has not been validated
-on Windows hardware; Linux deterministic tests cover the shared input queue and
-existing Bluetooth worker, not WASAPI endpoint discovery or physical output.
+Silent actuator packets cannot start playback. The workers give legacy rumble
+priority again after 60 ms without an actuator signal. Windows HID transport
+includes the SDK before SDL so `CancelIoEx` remains declared when compiled
+separately. A device write failure stops feedback from that renderer. Reconnecting
+reopens the device. The Haptics tests validate channel isolation, report
+framing, and owner changes with simulated output. Hearing an in-game speaker
+effect still requires a physical controller check.
 
 Adaptive triggers already use `SDL_GameControllerSendEffect` on Windows and
 Linux, independently of PCM support. SDL owns Bluetooth framing/CRC. The shared
@@ -1526,6 +2151,13 @@ boundaries and obtaining the missing evidence.
 
 ## 13. Trace architecture and replay fidelity
 
+SDL, Qt and FFmpeg messages share a process log writer. During streaming,
+callbacks enqueue messages on a dedicated worker started before the handlers
+are installed. This avoids re-entering the logger while SDL holds its log lock
+and Qt starts a pool thread. Log writes suppress recursion on the writing
+thread. If the worker cannot start, logging falls back to synchronous writes.
+A drain waits for queued and in-flight writes before closing a session capture.
+
 `MOONLIGHT_VRR_TRACE` enables a local CSV or compressed `.vrrtrace` capture;
 `MOONLIGHT_VRR_DEEP_TRACE` adds diagnostic detail. The bounded producer queue
 and background writer keep formatting, compression and I/O off frame delivery.
@@ -1564,10 +2196,24 @@ matching identities and do not establish optical output.
 
 Compare presented-interval jerk and sender-spacing fidelity together with
 latency, drift, interval violations and modeled raster bounds. Input coverage is
-a binary measurement and differs from the severity-weighted client timing
-score; neither by itself proves visible smoothness. Fixed-admission replay can
+a binary measurement. Client timing and Pacing scores both weight the severity
+of interval errors, with different eligibility as described above. Use matched
+display evidence for visible smoothness. Fixed-admission replay can
 become saturated where the live worker would shed frames, invalidating its
 latency result. Use matched live A/B evidence for visible behavior.
+
+**Host pacing** measures the regularity of adjacent host RTP timestamps.
+For each interval, the mean of the two preceding intervals and the mean of
+the two following intervals estimate the local source cadence. The error is
+the distance outside the range of those estimates, allowing a sustained rate
+change or ramp to carry through. At sequence boundaries a single available
+estimate suffices. The newest two intervals can be revised as evidence arrives.
+Errors use the Pacing score's tolerance and severity weighting. Host interval
+duration supplies the weight and the RTP clock ages the configured history.
+Missing frame identities, repeated stamps and gaps of a second or more break
+the cadence fit. A backward clock jump starts a new history. This diagnostic
+reflects game and host capture timestamp variation. Packet arrival, decoding,
+rendering and the requested stream FPS do not enter its calculation.
 
 ## 15. Tests, deployment boundaries, and maintenance
 
@@ -1583,7 +2229,34 @@ checks cover IPv4/IPv6 setup/removal, real IPv4 UDP redirection and overflow,
 host isolation, existing-rule refusal and failed-setup rollback; live gameplay
 and sustained gigabit throughput remain separate validation.
 
-The deterministic suites are
+The fast adaptive-buffer gate, [vrrbuffersim](tests/vrr/vrrstreamsimulator.cpp),
+executes the live controller and frame-drop policies on a virtual event clock.
+Source frames and their seeded transport costs are independent of the controller.
+Optional serial encoder service defers host sends while capture and RTP timing
+continue. Queued frames leave in order at the encode service cadence before
+the independent transport delay is applied.
+Decoded-queue residence, replacement eligibility, submission and modeled display
+feedback depend on earlier scheduling decisions. The simulator measures pacing
+target coverage over virtual time, delay and display-interval distributions, and
+frame loss. Its optional waitable DXGI model applies the production admission
+limit ahead of preparation, so a fast burst can wait in the decoded queue rather
+than entering an unbounded display queue. Minimum display spacing grows from
+the preceding flip and preserves dynamic cadence. Its fixed-buffer sweep and
+saved-report comparisons use matching
+workloads. Its optional gap recovery reference uses the measured next flip to
+find a spare display slot for a replaced frame at matched stream and display
+rates. It preserves the baseline timeline and requires available preparation
+time and presentation capacity. This is an offline comparison for the jitter
+cases. The `ceiling-forecast` workload compares an above-goal reserve purchase
+with a smaller adaptive maximum from the same submission and prior history.
+It measures the brief and sustained disturbance separately, including reserve,
+time at goal, handoff latency, and modeled display latency and jerk.
+See the [scenario guide](tests/vrr/README.md#virtual-buffer-simulator)
+for editing a workload, running the fast gate and comparing a controller change.
+The extended buffer contracts and exact replay retain recorded regression and
+worker lifecycle coverage.
+
+The other deterministic suites include
 [tst_vrrtimingcontroller.cpp](tests/vrr/tst_vrrtimingcontroller.cpp),
 [tst_vrrratepolicy.cpp](tests/vrr/tst_vrrratepolicy.cpp),
 [tst_vrrpacingworker.cpp](tests/vrr/tst_vrrpacingworker.cpp),
@@ -1602,8 +2275,8 @@ check verifies contents and CRCs. Windows CI includes that test and exact replay
 of cold and warm-history worker fixtures under the unchanged production policy.
 
 The ordinary application build does not build the opt-in replay/tests.
-Follow AGENTS.md to build diagnostics separately and run all four suites plus
-`vrrreplay --help` when required. Missing runtime DLLs are environment failures,
+Follow AGENTS.md to build diagnostics separately and run the deterministic
+gates and `vrrreplay --help` when required. Missing runtime DLLs are environment failures,
 not pacing failures. The macOS native presenter smoke test exercises the actual
 Metal/VideoToolbox renderer separately from the hardware-free worker fixture.
 The display-range test checks range validation independently of a particular

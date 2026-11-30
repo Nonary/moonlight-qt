@@ -3,7 +3,7 @@
 // owns the optional qmake harness.
 
 #include "../../app/streaming/video/ffmpeg-renderers/pacer/vrr/vrrtargetwaiter.h"
-#include "../../app/streaming/video/ffmpeg-renderers/pacer/vrr/vrrtimingcontroller.h"
+#include "vrrproductionsession.h"
 #include "../../app/streaming/vrrratepolicy.h"
 #include "../../app/streaming/video/ffmpeg-renderers/pacer/vrr/vrrcatchup.h"
 #include "../../app/streaming/video/ffmpeg-renderers/pacer/vrr/vrrframedroppolicy.h"
@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -962,6 +963,96 @@ void testFutureSourceProjectionReseedsPhase()
            "a source projection ahead of decoded local time must reseed phase without discarding cadence");
 }
 
+void testConfirmedClockReseedReplacesNominalDeadline()
+{
+    constexpr uint32_t jumpTicks = 36000; // 400 ms at 90 kHz.
+    for (bool nativeAbsorb : {false, true}) for (bool historical : {false, true}) {
+        const auto session = vrrProductionSession(1, 120, 120, nativeAbsorb, nativeAbsorb);
+        auto policy = vrrTimingParametersForSession(session, nativeAbsorb, nativeAbsorb);
+        if (nativeAbsorb) {
+            // Exact replay can still select the retired native Absorb path.
+            policy.smoothingMode = VrrSmoothingAbsorb;
+            policy.playoutSmoothingOwnMovement = 1;
+        }
+        if (historical) policy.playoutReseedNominalTarget = 0;
+        VrrTimingController controller(session, true, policy);
+
+        uint32_t timestamp = 0;
+        uint64_t nowUs = 1000000;
+        int frameNumber = 0;
+        const auto schedule = [&] {
+            timestamp += 750;
+            nowUs += 8333;
+            return controller.schedule(frame(++frameNumber, timestamp, true, nowUs), nowUs);
+        };
+        for (int i = 0; i < 7; ++i) {
+            const auto decision = schedule();
+            controller.noteSubmission(true, false, decision.targetUs);
+        }
+        timestamp += jumpTicks;
+        for (uint64_t i = 1; i < policy.playoutOffsetReseedFrames; ++i) {
+            const auto pending = schedule();
+            expect(pending.sourceTimeUs > nowUs + 300000,
+                   "one future RTP projection must not reset the clock before confirmation");
+            controller.noteSubmission(false, false, 0);
+        }
+
+        const auto confirmed = schedule();
+        expect(confirmed.phaseDiscontinuity && confirmed.sourceTimeUs == nowUs,
+               "the confirmed RTP jump must reset the source clock to this arrival");
+        if (historical && !nativeAbsorb) {
+            expect(confirmed.originalTargetUs > nowUs + 300000 &&
+                   confirmed.targetUs == confirmed.originalTargetUs,
+                   "historical worker replay must reproduce the old nominal deadline");
+        }
+        else {
+            const uint64_t corrected = nowUs + confirmed.playoutDelayUs +
+                confirmed.renderLeadUs + policy.presentationSafetyUs;
+            expect(confirmed.originalTargetUs == corrected && confirmed.targetUs == corrected,
+                   "the target limiter must keep the corrected nominal deadline after a clock reseed");
+            expect(confirmed.renderStartUs <= corrected,
+                   "the worker must begin preparing the reset frame by its corrected deadline");
+        }
+    }
+}
+
+void testNativeClockJumpKeepsQueueMovingDuringConfirmation()
+{
+    const auto session = vrrProductionSession(1, 120, 120, false, true);
+    auto policy = vrrTimingParametersForSession(session, true, true);
+    VrrTimingController current(session, true, policy);
+    policy.playoutReseedNominalTarget = 1;
+    VrrTimingController historical(session, true, policy);
+    uint64_t nowUs = 1000000;
+    uint32_t stamp = 18655;
+    uint64_t previousTarget = 0;
+    for (int i = 1; i <= 12; ++i) {
+        nowUs += 8333;
+        stamp += i == 6 ? 78055 : 750; // Timestamp jumps; decoded frames keep arriving every refresh.
+        const auto input = frame(i, stamp, true, nowUs);
+        const auto decision = current.schedule(input, nowUs);
+        const auto old = historical.schedule(input, nowUs);
+        expect(decision.targetUs < nowUs + 2 * 8333,
+               "native presentation must keep making progress during source-clock jump confirmation");
+        expect(!previousTarget || decision.targetUs >= previousTarget + 8333,
+               "the provisional deadline must still preserve scheduled display spacing");
+        if (i == 6 || i == 7) {
+            expect(decision.phaseDiscontinuity && decision.sourceTimeUs > nowUs + 800000,
+                   "provisional native deadlines must not commit an unconfirmed clock mapping");
+            expect(old.targetUs > nowUs + 800000,
+                   "recorded revision one must retain its unconfirmed future deadline");
+        }
+        if (i == 8) {
+            expect(decision.phaseDiscontinuity && decision.sourceTimeUs == nowUs,
+                   "the normal confirmation threshold must commit the corrected mapping");
+        }
+        current.noteSubmission(true, false, decision.targetUs);
+        if (i < 6) historical.noteSubmission(true, false, old.targetUs);
+        else historical.noteSubmission(false, false, 0);
+        previousTarget = decision.targetUs;
+    }
+}
+
 void testDecodeTailAdaptation()
 {
     VrrTimingController controller(config());
@@ -1852,6 +1943,36 @@ void testNativeFlipProtectionPreventsScanoutTears()
            "production must enable native flip protection");
 }
 
+void testSoftwarePacedTearingAtRefreshCeiling()
+{
+    const auto session = config(120, 120);
+    const auto protectedPolicy = vrrTimingParametersForSession(session);
+    const auto tearingPolicy = vrrTimingParametersForSession(session, false, false, true);
+    const auto synchronizedPolicy = vrrTimingParametersForSession(session, true, true, true);
+    expect(protectedPolicy.playoutAdaptiveOnly == 0 && protectedPolicy.nativeFlipProtection == 1,
+           "default DXGI policy must still protect scanout");
+    expect(synchronizedPolicy.playoutAdaptiveOnly == 0 &&
+               synchronizedPolicy.nativeSynchronizedPresentation == 1,
+           "native synchronized presentation must retain its own timing policy");
+    expect(tearingPolicy.playoutAdaptiveOnly == 1 && tearingPolicy.nativeFlipProtection == 0,
+           "software-paced tearing must bypass both synchronized present decisions");
+
+    VrrTimingController controller(session, true, tearingPolicy);
+    uint64_t previousSubmission = 0;
+    for (int i = 0; i < 360; ++i) {
+        const uint64_t readyUs = 1000000 + uint64_t(i) * 25000 / 3 + (i == 90 ? 2500 : 0);
+        const auto decision = controller.schedule(frame(i + 1, uint32_t(i * 750), true, readyUs), readyUs);
+        const uint64_t expectedFloor = previousSubmission ?
+            previousSubmission + controller.displayPeriodUs() : 0;
+        expect(!decision.latchedPresentation && decision.guardUs == 0 &&
+                   controller.earliestSubmissionUs() == expectedFloor &&
+                   decision.targetUs >= expectedFloor,
+               "at 120 Hz an unlatched present must keep exactly one refresh of software spacing, even after a late frame");
+        previousSubmission = decision.targetUs;
+        controller.noteSubmission(true, false, previousSubmission);
+    }
+}
+
 void testBalancedReadinessFloorFollowsLoad()
 {
     // Captures that recorded a readiness floor replay it: the delay is
@@ -1949,6 +2070,37 @@ void testProfilesOrderEveryTrade()
         expect(profile->playoutReadinessFloorPerMille == 0,
                "no profile may floor its delay at a ready-offset percentile");
     }
+}
+
+void testRelaxedReleaseRequiresMeasuredMargin()
+{
+    using Buffer = Vrr13::IntervalBuffer;
+    Buffer previous, relaxed;
+    bool held = true;
+    for (uint64_t i = 1; i <= 1200; ++i) {
+        Buffer::Sample s{};
+        s.frame = i;
+        s.intended = 1000000 + i * 10000;
+        s.buffer = 7000;
+        s.deadline = s.intended + s.buffer;
+        // Independently ready frames, with alternating 1.2 ms handoff error
+        // for 4.5 s. At 100 Hz and 500 us tolerance this costs 7% of the score.
+        s.submitted = s.deadline + (i <= 450 && i % 2 ? 1200 : 0);
+        s.ready = s.independentReadyUs = s.intended;
+        s.valid = s.absorbable = s.inputOnTime = true;
+        s.smoothedRtpSlotUs = s.intended;
+        s.sourcePeriodUs = 10000;
+        for (Buffer* observer : {&previous, &relaxed}) {
+            observer->observe(s, 1000, 10000, 5000000, 250, true, 950000, 500,
+                              120000000, 500000, 32, true, 12000000, true, true,
+                              true, true, true, true, observer == &relaxed);
+        }
+        // At 6 s the last second is clean but the accumulated cost still
+        // exceeds the 5% budget. Neither period justifies an accelerated drain.
+        if (i <= 600) held &= previous.demand(7000) == relaxed.demand(7000);
+    }
+    expect(held && relaxed.demand(7000) + 500 < previous.demand(7000),
+           "relaxed release must wait for score headroom and reclaim delay once it returns");
 }
 
 void testFirstPresentAfterVrrFloorGapLatches()
@@ -2324,6 +2476,21 @@ void testRefreshReferencesAreNotDisplayEvents()
            "an explicit display event matches the retained submission directly");
     prediction.observe(second);
     expect(prediction.measured() == 1, "duplicate display events cannot inflate coverage");
+
+    // A timestamped Gamescope estimate is trace evidence only, including
+    // when replay permits historical refresh references.
+    PresentationPrediction gamescope;
+    auto estimate = second;
+    estimate.submitted = true;
+    estimate.dxgi = false;
+    estimate.timeKind = PresentationTimeKind::DisplayEstimate;
+    gamescope.observe(estimate, false);
+    expect(gamescope.measured() == 0 && gamescope.lead(estimate.observed) == 0,
+           "a Gamescope scanout estimate must never contribute measured presentation");
+    estimate.submitted = false;
+    estimate.timeKind = PresentationTimeKind::DisplayEvent;
+    gamescope.observe(estimate);
+    expect(gamescope.measured() == 1, "a real delayed event must still match its original submission");
 
     const auto session = config(100, 120);
     const auto policy = vrrTimingParametersForSession(session);
@@ -2993,7 +3160,7 @@ void testProductionWorkerSmoothingOwnsMovement()
             auto session = config(120, 120);
             session.smoothFrameTiming = true;
             session.absorbMicrostutter = absorb;
-            session = vrrProductionSessionConfig(session);
+            session = vrrHistoricalGoalConfig(session);
             auto policy = vrrTimingParametersForSession(session);
             expect(policy.playoutSmoothingOwnMovement == 1 &&
                        policy.smoothingMode == (absorb ? 7u : 2u) &&
@@ -3026,7 +3193,7 @@ void testProductionWorkerSmoothingOwnsMovement()
         std::fprintf(stderr, "worker smoothing movement (absorb=%d): jerk %llu -> %llu us\n", int(absorb),
                      static_cast<unsigned long long>(jerk[0]), static_cast<unsigned long long>(jerk[1]));
         expect(absorb ? jerk[1] * 4 < jerk[0] * 3 : jerk[1] * 2 < jerk[0],
-               "both production smoothers must remove source wobble instead of spending T/second");
+               "both goal-solver smoothers must remove source wobble instead of spending T/second");
     }
 }
 
@@ -3036,9 +3203,9 @@ void testProductionPreservesRelativeGameSpacing()
     session.smoothFrameTiming = false;
     auto policy = vrrTimingParametersForSession(session);
     expect(policy.playoutDelayMaximumUs == policy.playoutDelayMinimumUs &&
-               policy.playoutDelayMaximumPeriodPerMille == 2000 &&
-               policy.playoutDelayCapSourcePeriodPerMille == 2000,
-           "production Smooth must allow two fitted source periods");
+               policy.playoutDelayMaximumPeriodPerMille == 4000 &&
+               policy.playoutDelayCapSourcePeriodPerMille == 4000,
+           "production Smooth must allow four fitted source periods");
     // Hold padding constant to isolate the spacing contract from adaptation.
     policy.playoutDelayMaximumPeriodPerMille = 0;
     policy.playoutDelayCapSourcePeriodPerMille = 0;
@@ -3104,6 +3271,44 @@ void testLatencyFixBufferlessLateFrameSafety()
     }
 }
 
+void testNativePresentationBufferPolicy()
+{
+    for (int fps : {100, 116}) {
+        auto session = vrrProductionSession(0, fps, 120);
+        session.timingOptions.bufferPerMille = 750;
+        for (bool scheduled : {false, true}) {
+            auto policy = vrrTimingParametersForSession(session, scheduled, scheduled);
+            expect(policy.nativeFlipProtection == 1 && policy.playoutAdaptiveOnly == 0,
+                   "reduced-rate VRR must retain native scanout protection");
+            policy.playoutDelayStartSeedValid = 1;
+            policy.playoutDelayStartSeedUs = 15000;
+            VrrTimingController live(session, true, policy);
+            const auto first = live.schedule(frame(0, 0, true, 1000000), 1000000);
+            expect(policy.playoutDelayCapSourcePeriodPerMille == 750 &&
+                       first.playoutDelayUs > 0 && first.playoutDelayUs <= first.playoutPresetCapUs,
+                   "native scheduling and fallback must keep the configured adaptive buffer");
+
+            // Exact replay still takes both cap values from the recorded policy.
+            policy.latencyFixDelayPeriodPerMille = 0;
+            policy.playoutDelayCapSourcePeriodPerMille = 0;
+            VrrTimingController recorded(session, true, policy);
+            for (int i = 0; i < 480; ++i) {
+                if (i == 240) recorded.rebase();
+                const auto rtp = uint32_t(i * 90000 / fps);
+                const auto decoded = decodedTimeForRtp(1000000, rtp) + (i % 43 == 0 ? 6500 : 0);
+                const auto now = std::max(decoded, recorded.lastSubmissionUs());
+                const auto decision = recorded.schedule(frame(i, rtp, i != 241, decoded), now);
+                expect(decision.playoutDelayMaximumUs == 0 && decision.playoutDelayUs == 0,
+                       "recorded zero-buffer policies must keep a zero buffer through startup, jitter and rebase");
+                expect(decision.targetUs >= now && decision.targetUs >= recorded.earliestSubmissionUs(),
+                       "recorded zero-buffer policies must respect readiness and submission limits");
+                recorded.notePreparationDuration(1000);
+                recorded.noteSubmission(true, false, decision.targetUs);
+            }
+        }
+    }
+}
+
 void testLatencyPresetsAcrossSourceAndDisplayRates()
 {
     expect(VrrSessionConfig{}.latencyMode == 0 &&
@@ -3117,15 +3322,15 @@ void testLatencyPresetsAcrossSourceAndDisplayRates()
         const auto ordinaryPolicy = vrrTimingParametersForSession(ordinarySession);
         expect(ordinaryPolicy.latencyFixEnabled == 1 &&
                    ordinaryPolicy.latencyFixAllRates == 1 &&
-                   ordinaryPolicy.playoutDelayCapSourcePeriodPerMille == 2000 &&
+                   ordinaryPolicy.playoutDelayCapSourcePeriodPerMille == 4000 &&
                    ordinaryPolicy.playoutDelayMaximumUs == ordinaryPolicy.playoutDelayMinimumUs &&
-                   ordinaryPolicy.playoutDelayMaximumPeriodPerMille == 2000,
-               "Smooth must allow two fitted source frames within capacity limits");
+                   ordinaryPolicy.playoutDelayMaximumPeriodPerMille == 4000,
+               "Smooth must allow four fitted source frames within capacity limits");
         for (int mode : {1, 2}) {
             auto session = ordinarySession;
             session.latencyMode = mode;
             const auto policy = vrrTimingParametersForSession(session);
-            const uint64_t capPerMille = mode == 2 ? 500 : 1000;
+            const uint64_t capPerMille = mode == 2 ? 1000 : 2000;
             expect(policy.latencyFixEnabled == 1 && policy.latencyFixAllRates == 1 &&
                        policy.latencyFixDelayPeriodPerMille == 500 &&
                        policy.playoutDelayCapSourcePeriodPerMille == capPerMille,
@@ -3193,7 +3398,7 @@ void testLatencyPresetsBoundHitchesThroughCadenceChanges()
         selectedSession.latencyMode = mode;
         VrrTimingController ordinary(ordinarySession, true, vrrTimingParametersForSession(ordinarySession));
         VrrTimingController selected(selectedSession, true, vrrTimingParametersForSession(selectedSession));
-        const uint64_t capPerMille = mode == 2 ? 500 : 1000;
+        const uint64_t capPerMille = mode == 2 ? 1000 : 2000;
         uint64_t ordinaryBeforeHitches = 0;
         uint64_t ordinaryMaximum = 0;
         double ticks = 0;
@@ -3276,7 +3481,7 @@ void testPresetReadinessTargets()
         auto session = config(120, 116);
         session.latencyMode = mode;
         const auto policy = vrrTimingParametersForSession(session);
-        const uint64_t target = mode == 2 ? 990000 : mode == 1 ? 995000 : 999500;
+        const uint64_t target = mode == 2 ? 990000 : mode == 1 ? 995000 : 999900;
         const uint64_t window = mode == 2 ? 60000000 : mode == 1 ? 120000000 : 300000000;
         expect(policy.playoutOnTimeTargetPerMillion == target &&
                    policy.playoutReadinessWindowUs == window,
@@ -3362,8 +3567,8 @@ void testPresetIntervalTolerances()
         controller.notePreparationDuration(1000, 0, 101000);
         controller.noteSubmission(true, false, decision.targetUs);
 
-        expect(controller.intervalStats().toleranceUs == 500,
-               "every preset, including Smooth (revision 3), must use 0.5 ms interval tolerance");
+        expect(controller.intervalStats().toleranceUs == (mode == 0 ? 200 : 500),
+               "VRR18 presets retain 0.2 ms Smooth and 0.5 ms Balanced and Low Latency tolerances");
     }
 }
 
@@ -3372,8 +3577,75 @@ void testProductionIntervalParameters()
     for (int mode : {0, 1, 2}) {
         auto session = config(116, 120);
         session.latencyMode = mode;
+        session = vrrProductionSessionConfig(session);
         const auto policy = vrrTimingParametersForSession(session);
         expect(policy.playoutSourceMappingDecoderOutput == 0, "mapping excludes worker waits");
+        expect(policy.playoutVrr18IntervalFeedback && !policy.playoutInputPercentileEnabled &&
+               policy.boundedCatchupEnabled, "the live session uses VRR18 interval feedback with bounded recovery");
+    }
+    auto session = vrrProductionSessionConfig(config(116, 120));
+    session.timingOptions = {1750, 9925, 35, 350};
+    const auto policy = vrrTimingParametersForSession(session);
+    expect(policy.playoutDelayMaximumPeriodPerMille == 1750 &&
+           policy.playoutOnTimeTargetPerMillion == 992500 &&
+           policy.playoutReadinessWindowUs == 35000000 &&
+           policy.playoutIntervalToleranceUs == 350, "custom settings resolve on the VRR18 live path");
+}
+
+void testIntervalBufferCreditsAlreadyScheduledSpacing()
+{
+    Vrr13::IntervalBuffer buffer;
+    for (uint64_t i = 1; i <= 8; ++i) {
+        const uint64_t intended = 1000000 + i * 8000;
+        const uint64_t ready = intended + (i == 8 ? 8600 : 0);
+        const uint64_t floor = intended + 8000;
+        buffer.observe({i, intended, std::max(ready, floor), intended, ready, 0,
+                        true, true, 0, 0, floor},
+                       0, 16000, 6000000, 125, true, 999900, 500, 60000000, 0, 2, true);
+    }
+    expect(buffer.stats().update.latenessUs == 600,
+           "the VRR18 observer credits 8 ms of scheduled spacing once");
+}
+
+void testLatchedHandoffCreditsOnlyEnforcedSpacing()
+{
+    for (uint64_t revision : {Vrr18RecoverableIntervalFeedback, Vrr18GoalIntervalFeedback,
+                              Vrr18PredictiveIntervalFeedback, Vrr18CostAwareIntervalFeedback,
+                              Vrr18AnticipatoryIntervalFeedback, Vrr18TargetAwareRelease,
+                              Vrr18ScoreQualifiedRelease, Vrr18ProfileReleaseBudget, Vrr18SelectedGoalRelease,
+                              Vrr18ZeroReserve, Vrr18FrameBudget, Vrr18CeilingBuffer, Vrr18CeilingReleaseHistory,
+                              Vrr18ProgressiveCeilingRelease, Vrr18CeilingForecastBudget,
+                              Vrr18FrameHitchForecast, Vrr18CeilingDirectGrowthBudget,
+                              Vrr18LatchedDirectGrowthBudget}) {
+        auto session = config(120, 120);
+        session.smoothFrameTiming = false;
+        auto policy = vrrTimingParametersForSession(session, true, false);
+        policy.playoutVrr18IntervalFeedback = revision;
+        policy.playoutDelayAdaptive = 0;
+        policy.sourcePlayoutDelayUs = 1000;
+        VrrTimingController controller(session, true, policy);
+        for (int number = 1; number <= 152; ++number) {
+            const uint64_t decoded = 1000000 + uint64_t(number) * 1000000 / 120;
+            const auto decision = controller.schedule(
+                frame(number, uint32_t(number * 750), true, decoded), decoded);
+            uint64_t latenessUs = number == 151 ? 1500 : number == 152 ? 3000 : 0;
+            const uint64_t ready = decision.originalTargetUs + latenessUs;
+            const uint64_t submitted = std::max(ready, decision.targetUs);
+            controller.notePreparationDuration(500, 0, ready);
+            controller.noteSubmission(true, false, submitted);
+            if (number == 152) {
+                const auto update = controller.intervalStats().update;
+                expect(decision.latchedPresentation && controller.earliestSubmissionUs() == 0 &&
+                           update.attributedFrame == 152,
+                       "the second late handoff stretches an eligible interval with no software floor");
+                if (revision >= Vrr18GoalIntervalFeedback)
+                    expect(update.latenessUs == latenessUs,
+                           "a future display refresh cannot cover a late CPU handoff");
+                else
+                    expect(update.latenessUs < latenessUs,
+                           "historical replay retains the inferred latched refresh floor");
+            }
+        }
     }
 }
 
@@ -3432,6 +3704,43 @@ void testPerIntervalBufferPreventsRecoverableSpikes()
     expect(peak > 1000 && peak <= 4000 && excess < unprotectedExcess &&
                buffer.stats().qualityPercent() >= 99.0,
            "buffering must reduce modeled recoverable excess without chasing the delay cap");
+}
+
+void testLiveBufferUsesReportedIntervalScore()
+{
+    using Buffer = Vrr13::IntervalBuffer;
+    Buffer historical, live, lateFenceCheck;
+    uint64_t attempts = 0, markers = 0, expectedMarkers = 0, previousLate = 0;
+    for (uint64_t i = 1; i <= 800; ++i) {
+        const uint64_t intended = 1000000 + i * 10000;
+        const uint64_t late = (i > 200 && i % 25 == 0) ||
+            (i > 750 && i < 783 && i % 2 != 0) ? 2000 : 0;
+        expectedMarkers += late > previousLate;
+        previousLate = late;
+        for (auto* buffer : {&historical, &live, &lateFenceCheck}) {
+            const bool falseObservation = buffer == &lateFenceCheck;
+            const uint64_t submitted = intended + 1000 + (falseObservation ? 0 : late);
+            const uint64_t ready = falseObservation ? submitted + 750 : submitted;
+            buffer->observe({i, intended, submitted, intended + 1000, ready, 1000,
+                             true, true, 1000},
+                            1000, 8000, 8000000, 250, true, 995000, 500, 120000000,
+                            500000, 32, true, 0, buffer != &historical);
+        }
+        const auto stats = live.stats();
+        if (stats.update.attemptedIncreaseUs) {
+            ++attempts;
+            expect(stats.qualityPercent() < 99.50,
+                   "interval feedback must only grow below the reported goal");
+        }
+        markers += stats.update.stretchedBeyondTolerance;
+    }
+    expect(attempts > 0 && live.demand(1000) > 1000 && historical.demand(1000) == 1000 &&
+               live.stats().qualityPercent() == historical.stats().qualityPercent(),
+           "the reported misses must drive live feedback while the legacy control score still clears its target");
+    expect(markers == expectedMarkers && lateFenceCheck.stats().qualityPercent() == 100.0 &&
+               lateFenceCheck.demand(1000) == 1000 &&
+               !lateFenceCheck.stats().update.stretchedBeyondTolerance,
+           "mark each real stretch once and ignore readiness observations with steady cadence");
 }
 
 void testProductionIntervalHistoryUsesCustomSeconds()
@@ -3540,6 +3849,29 @@ void testIntervalBufferReleaseAcrossShortGaps()
            "a long silence must not count as observed clean recovery");
     expect(run(true, true) == 3000,
            "an invalid observation must not hide a long unobserved gap");
+}
+
+void testIntervalBufferReleaseTapersNearFloor()
+{
+    const auto remaining = [](uint64_t startUs, uint64_t releaseTauUs) {
+        Vrr13::IntervalBuffer buffer;
+        constexpr uint64_t floorUs = 1000;
+        for (uint64_t i = 1; i <= 250; ++i) {
+            const uint64_t atUs = 1000000 + i * 10000;
+            buffer.observe({i, atUs, atUs, atUs, atUs, startUs, true, true},
+                           floorUs, 16000, 0, 500, true, 995000, 500,
+                           120000000, 500000, 32, true, releaseTauUs);
+        }
+        return buffer.demand(startUs);
+    };
+    constexpr uint64_t releaseTauUs = 12000000;
+    expect(remaining(12000, releaseTauUs) == remaining(12000, 0),
+           "large excess delay must still release at the full configured rate");
+    const auto nearFloor = remaining(2000, releaseTauUs);
+    expect(nearFloor < 2000 && nearFloor > remaining(2000, 0),
+           "release must taper near the floor while continuing to drain");
+    expect(remaining(1000, releaseTauUs) == 1000,
+           "tapering must preserve the minimum delay");
 }
 
 void testAlternatingSlowCadenceLeavesFastRate()
@@ -3703,21 +4035,52 @@ void testPreparationPredictionCannotStarveAdmission()
     }
 }
 
+void testPerFrameReserveMovement()
+{
+    using Buffer = Vrr13::IntervalBuffer;
+    const auto late = Buffer::movementBudget(10000, 10200, 9000, 500);
+    const auto early = Buffer::movementBudget(10000, 9800, 9000, 500);
+    expect(late.riseUs == 300 && late.fallUs == 500 &&
+           early.riseUs == 500 && early.fallUs == 300,
+           "a 200 us spacing deviation leaves 300 us in its direction and a full corrective step");
+    const auto limit = std::numeric_limits<uint64_t>::max();
+    const auto endpoint = Buffer::movementBudget(limit - 10, limit - 20, limit - 30, 500);
+    expect(endpoint.riseUs == 20 && endpoint.fallUs == 500,
+           "a spacing tolerance near the timestamp limit must saturate");
+    const auto outside = Buffer::movementBudget(10000, 10800, 9000, 500);
+    const auto masked = Buffer::movementBudget(10000, 10000, 10800, 500);
+    expect(outside.riseUs == 0 && outside.fallUs == 500 &&
+           masked.riseUs == 500 && masked.fallUs == 500,
+           "out-of-band spacing can only be improved or preserved behind a known readiness bound");
+    // Check both requested directions, including work that covers only part
+    // of a step. Unavoidable existing errors must never be made worse.
+    for (uint64_t nominal = 9100; nominal <= 10900; nominal += 100) {
+        for (uint64_t ready = 9000; ready <= 11000; ready += 100) {
+            const auto budget = Buffer::movementBudget(10000, nominal, ready, 500);
+            const auto unchanged = std::max(nominal, ready);
+            expect(budget.riseUs <= 500 && budget.fallUs <= 500 &&
+                   std::max(nominal + budget.riseUs, ready) <= std::max(uint64_t(10500), unchanged) &&
+                   std::max(nominal - budget.fallUs, ready) >= std::min(uint64_t(9500), unchanged),
+                   "each reserve step must fit the remaining interval tolerance");
+        }
+    }
+}
+
 void testStartDelaySeedReplacesGenericStart()
 {
-    auto session = config(120, 120);
+    const auto session = vrrProductionSession(1, 120, 120);
     const auto parameters = vrrTimingParametersForSession(session);
-    const auto startOf = [&](uint64_t seedUs) {
+    const auto startOf = [&](std::optional<uint64_t> seedUs) {
         VrrTimingController controller(session, true, parameters);
-        controller.seedPlayoutDelayStart(seedUs);
+        if (seedUs) controller.seedPlayoutDelayStart(*seedUs);
         const auto decoded = decodedTimeForRtp(1000000, 750);
         return controller.schedule(frame(0, 750, true, decoded), decoded).playoutDelayUs;
     };
-    const auto generic = startOf(0);
-    expect(startOf(3000) == 3000 && generic != 3000,
+    const auto generic = startOf(std::nullopt);
+    expect(startOf(3000) == 3000 && generic > 0 && generic != 3000,
            "a cached settled delay must replace the generic starting guess");
-    expect(startOf(1) == parameters.playoutDelayMinimumUs,
-           "a cached delay must stay within the policy minimum");
+    expect(startOf(0) == 0 && startOf(1) == 1 && startOf(250) == 250,
+           "warm zero and sub-millisecond seeds must retain their measured reserve");
 }
 
 void testIntervalBufferRestoreHoldsRestoredTarget()
@@ -4017,6 +4380,57 @@ void testInitialIntervalCalibration()
         applied = pressure.demand(applied);
     }
     expect(growths > 2, "the bounded-attack test must actually exercise growth");
+}
+
+void testHostToleranceBoundary()
+{
+    for (const uint64_t sourceErrorUs : {500u, 501u}) {
+        Vrr13::IntervalBuffer buffer;
+        uint64_t slotUs = 1000000;
+        for (uint64_t frame = 1; frame <= 202; ++frame) {
+            slotUs += 10000 + (frame == 201 ? sourceErrorUs : 0);
+            // Existing client timing pressure, but only frame 201 was late
+            // getting ready. Frame 202 compresses back to its on-time slot.
+            const uint64_t submitted = slotUs + (frame % 2 ? 3000 : 0);
+            const uint64_t ready = frame == 201 ? submitted : slotUs;
+            buffer.observe({frame, slotUs, submitted, slotUs, ready, 1000,
+                            true, true, 0, 0, 0, slotUs, 10000},
+                           1000, 4000, 6000000, 125, true, 990000,
+                           500, 30000000, 1000000, 2, true, 0, true);
+            if (frame >= 201) {
+                expect((buffer.demand(1000) > 1000) == (sourceErrorUs == 500),
+                       "the tolerance boundary must apply to a late frame and its compressed successor");
+            }
+        }
+    }
+}
+
+void testRecoverableIntervalPressure()
+{
+    // Both source intervals deviate by 2 ms. Submit 3 ms late on every
+    // other frame whether the delay is input readiness or a later CPU wake.
+    const auto demand = [](uint64_t lateReady, uint64_t otherReady, uint64_t floorLead,
+                           uint64_t cap, bool measured) {
+        Vrr13::IntervalBuffer buffer;
+        uint64_t slot = 1000000;
+        for (uint64_t i = 1; i <= 300; ++i) {
+            slot += i % 2 ? 12000 : 8000;
+            const auto readiness = i % 2 ? lateReady : otherReady;
+            const auto submit = slot + otherReady + (i % 2 ? 3000 : 0);
+            buffer.observe({i, slot, submit, slot, submit, 1000, true, true,
+                            0, 0, slot + floorLead, slot, 10000, false,
+                            measured ? slot + readiness : 0},
+                           1000, cap, 6000000, 125, true, 995000,
+                           500, 30000000, 1000000, 2, true, 0, true, true);
+        }
+        return buffer.demand(1000);
+    };
+    expect(demand(3000, 0, 0, 3500, true) > 1000, "a reachable delivery miss earns protection at the cap boundary");
+    expect(demand(3000, 0, 0, 3499, true) == 1000, "a miss one microsecond beyond the allowance cannot buy buffer");
+    expect(demand(0, 0, 0, 6000, true) == 1000, "late CPU wakes alone cannot buy delivery buffer during source stagger");
+    expect(demand(3000, 3000, 0, 9000, true) == 1000, "equal readiness delays cannot improve interval spacing");
+    expect(demand(3000, 0, 2000, 4000, true) == 1000, "spacing already covered by the display floor cannot be bought twice");
+    expect(demand(3000, 0, 0, 6000, false) == 1000, "missing producer timestamps cannot establish preventable loss");
 }
 
 void testBufferDecisionDiagnostics()
@@ -4379,6 +4793,7 @@ int main()
         return failures ? 1 : 0;
     }
     testWithinToleranceCannotCreateQueuedRecovery();
+    testSoftwarePacedTearingAtRefreshCeiling();
     testPresentTiming();
     testSourceRelativeCadenceDetection();
     testNativeScheduledRetimingBounds();
@@ -4413,15 +4828,20 @@ int main()
     testIntervalBufferSeparatesDeliveryFromSerialService();
     testProductionCalibrationSurvivesFpsChanges();
     testInitialIntervalCalibration();
+    testHostToleranceBoundary();
+    testRecoverableIntervalPressure();
     testBufferDecisionDiagnostics();
     testIntervalQualityBuffer();
     testPerIntervalBufferPreventsRecoverableSpikes();
+    testLiveBufferUsesReportedIntervalScore();
     testIntervalBufferReleaseAcrossShortGaps();
+    testIntervalBufferReleaseTapersNearFloor();
     testTwoMinuteScoreCoverage();
     testAlternatingSlowCadenceLeavesFastRate();
     testInitialPreparationIsNotTypicalRender();
     testPreparationPredictionCannotStarveAdmission();
     testIntervalBufferRestoreHoldsRestoredTarget();
+    testPerFrameReserveMovement();
     testStartDelaySeedReplacesGenericStart();
     testIntervalBufferAboveTargetDipDoesNotEraseRecovery();
     testIntervalBufferThresholdControlsShrinkage();
@@ -4431,8 +4851,11 @@ int main()
     testPresetIntervalTolerances();
     testCustomTimingOptions();
     testProductionIntervalParameters();
+    testIntervalBufferCreditsAlreadyScheduledSpacing();
+    testLatchedHandoffCreditsOnlyEnforcedSpacing();
     testPresetReadinessTargets();
     testLatencyFixBufferlessLateFrameSafety();
+    testNativePresentationBufferPolicy();
     testLatencyPresetsAcrossSourceAndDisplayRates();
     testLatencyPresetsBoundHitchesThroughCadenceChanges();
     testLostPacketFramesDoNotGrowBuffer();
@@ -4454,6 +4877,7 @@ int main()
     testNativeFlipProtectionPreventsScanoutTears();
     testBalancedReadinessFloorFollowsLoad();
     testProfilesOrderEveryTrade();
+    testRelaxedReleaseRequiresMeasuredMargin();
     testFirstPresentAfterVrrFloorGapLatches();
     testExplicitAdaptiveOnlyPolicy();
     testProductionAdaptiveProtectionRecoversWithoutDrift();
@@ -4482,6 +4906,8 @@ int main()
     testHeadroomAwareReadinessReserve();
     testCadenceGapAndRateChange();
     testFutureSourceProjectionReseedsPhase();
+    testConfirmedClockReseedReplacesNominalDeadline();
+    testNativeClockJumpKeepsQueueMovingDuringConfirmation();
     testDecodeTailAdaptation();
     testRateChangeReseedsReadinessBudget();
     testFractionalQuantizedCadenceLearning();

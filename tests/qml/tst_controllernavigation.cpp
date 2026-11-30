@@ -2,10 +2,15 @@
 #include "consolefixtures.h"
 #include "gui/recentappsmodel.h"
 #include "settings/mappingmanager.h"
+#include <QAccessible>
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
+#include <QQmlComponent>
 #include <QQmlContext>
+#include <QQmlExpression>
 #include <QQmlIncubator>
+#include <QPointer>
+#include <QScopedValueRollback>
 #include <QQuickWindow>
 #include <QQuickItem>
 #include <QDir>
@@ -109,6 +114,7 @@ private slots:
         qmlRegisterType<MutableConsoleHostModel>("ComputerModel",1,0,"ComputerModel");
         qmlRegisterType<ConsoleAppModel>("AppModel",1,0,"AppModel");
         qmlRegisterType<RecentAppsModel>("AppModel",1,0,"RecentAppsModel");
+        qmlRegisterUncreatableType<ConsoleSession>("Session", 1, 0, "Session", "Created by the fixture app model");
         QVERIFY(config.isValid());
         QCoreApplication::setOrganizationName("MoonlightControllerNavigationTest");
         QCoreApplication::setApplicationName("IsolatedPreferences");
@@ -162,6 +168,7 @@ private slots:
         window.show(); window.requestActivate();
         QTRY_COMPARE(QGuiApplication::focusWindow(), &window);
         navigation->notifyWindowFocus(false);
+        navigation->notifyWindowFocus(true);
         QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired");
         prefs->swapFaceButtons = false;
         // Most shell cases verify a specific desktop geometry. Fullscreen's
@@ -170,6 +177,596 @@ private slots:
         window.keys.clear();
         window.onPress = {};
     }
+    void consoleBackdropLoadsWithOptionalBlur() {
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl(QStringLiteral("qrc:/gui/ConsoleBackdrop.qml")));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QQuickWindow backdropWindow;
+        std::unique_ptr<QObject> object(component.create());
+        auto* backdrop = qobject_cast<QQuickItem*>(object.get());
+        QVERIFY2(backdrop != nullptr, qPrintable(component.errorString()));
+        backdropWindow.resize(64, 64);
+        backdrop->setSize(QSizeF(64, 64));
+        backdrop->setParentItem(backdropWindow.contentItem());
+        backdropWindow.show();
+        auto* loader = backdrop->findChild<QObject*>(QStringLiteral("consoleBackdropBlur"));
+        QVERIFY(loader);
+        const auto blur = [loader] { return loader->property("item").value<QObject*>(); };
+        QVERIFY(!blur());
+
+        const QUrl artwork(QStringLiteral("qrc:/res/moonlight.svg"));
+        QVERIFY(backdrop->setProperty("artwork", artwork));
+        QTRY_COMPARE(backdrop->property("settledArtwork").toUrl(), artwork);
+
+        const bool sceneGraphHasEffects = backdropWindow.rendererInterface()->graphicsApi() != QSGRendererInterface::Software;
+        QTRY_COMPARE(backdrop->property("effectsAvailable").toBool(), sceneGraphHasEffects);
+        const bool canBlur = QT_VERSION >= QT_VERSION_CHECK(6, 5, 0) && sceneGraphHasEffects;
+        if (canBlur) {
+            QTRY_VERIFY(blur());
+            QCOMPARE(blur()->property("artwork").toUrl(), artwork);
+        } else {
+            QVERIFY(!blur());
+        }
+
+        QVERIFY(backdrop->setProperty("artwork", QUrl()));
+        QTRY_VERIFY(backdrop->property("settledArtwork").toUrl().isEmpty());
+        QVERIFY(!blur());
+    }
+    void launchPresentation_data() {
+        QTest::addColumn<QSize>("size");
+        QTest::addColumn<int>("displayMode");
+        QTest::addColumn<bool>("controllerFullscreen");
+        QTest::addColumn<int>("appId");
+        QTest::addColumn<int>("runningAppId");
+        QTest::addColumn<bool>("gamescope");
+        QTest::addColumn<bool>("frameless");
+        QTest::addColumn<bool>("lateArtwork");
+        QTest::newRow("deck")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_WINDOWED) << true << 1 << 0 << false << false << false;
+        QTest::newRow("docked-resume")
+            << QSize(1920, 1080) << int(StreamingPreferences::UI_FULLSCREEN) << false << 2 << 2 << false << false << false;
+        QTest::newRow("no-artwork")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_FULLSCREEN) << false << 5 << 0 << false << false << false;
+        QTest::newRow("switch-game")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_FULLSCREEN) << false << 3 << 1 << false << false << false;
+        QTest::newRow("windowed")
+            << QSize(960, 600) << int(StreamingPreferences::UI_WINDOWED) << false << 1 << 0 << false << false << false;
+        QTest::newRow("maximized")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_MAXIMIZED) << false << 1 << 0 << false << false << false;
+        QTest::newRow("gamescope-managed-start")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_WINDOWED) << false << 1 << 0 << true << false << false;
+        QTest::newRow("gamescope-managed-resume")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_WINDOWED) << false << 2 << 2 << true << false << false;
+        QTest::newRow("gamescope-maximized-resume")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_MAXIMIZED) << false << 2 << 2 << true << false << false;
+        QTest::newRow("gamescope-borderless-resume")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_WINDOWED) << false << 2 << 2 << true << true << false;
+        QTest::newRow("gamescope-docked")
+            << QSize(3840, 2160) << int(StreamingPreferences::UI_WINDOWED) << false << 2 << 2 << true << false << false;
+        QTest::newRow("gamescope-no-art")
+            << QSize(1280, 720) << int(StreamingPreferences::UI_WINDOWED) << false << 5 << 0 << true << false << false;
+        QTest::newRow("gamescope-overlay-warning-disabled")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_WINDOWED) << false << 2 << 2 << true << false << false;
+        QTest::newRow("gamescope-switch")
+            << QSize(1920, 1080) << int(StreamingPreferences::UI_WINDOWED) << false << 3 << 1 << true << false << false;
+        QTest::newRow("gamescope-fullscreen-resume-late-artwork")
+            << QSize(1280, 800) << int(StreamingPreferences::UI_FULLSCREEN) << false << 2 << 2 << true << false << true;
+    }
+
+    void launchPresentation() {
+        QFETCH(QSize, size);
+        QFETCH(int, displayMode);
+        QFETCH(bool, controllerFullscreen);
+        QFETCH(int, appId);
+        QFETCH(int, runningAppId);
+        QFETCH(bool, gamescope);
+        QFETCH(bool, frameless);
+        QFETCH(bool, lateArtwork);
+        const QByteArray tag = QTest::currentDataTag();
+        const QScopedValueRollback<bool> overlayWarning(prefs->steamPerformanceOverlayWarning,
+                                                         tag != "gamescope-overlay-warning-disabled");
+        prefs->uiDisplayMode = static_cast<StreamingPreferences::UIDisplayMode>(displayMode);
+        prefs->uiControllerFullscreen = controllerFullscreen;
+        prefs->uiLastHostUuid.clear();
+        prefs->rememberUiSelection("host-one", appId);
+
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        if (gamescope) {
+            QQmlComponent environment(&engine);
+            environment.setData(R"(
+                import QtQml
+                import SystemProperties 1.0
+                QtObject { Component.onCompleted: SystemProperties.isGamescopeSession = true }
+            )", QUrl());
+            std::unique_ptr<QObject> environmentSetup(environment.create());
+            QVERIFY2(environmentSetup, qPrintable(environment.errorString()));
+        }
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        QVERIFY(root);
+        const bool nativeFullscreen = controllerFullscreen || displayMode == StreamingPreferences::UI_FULLSCREEN;
+        const bool expectLargeLayout = nativeFullscreen || gamescope;
+        if (frameless) {
+            root->setFlags(root->flags() | Qt::FramelessWindowHint);
+            root->show();
+            QVERIFY(root->flags().testFlag(Qt::FramelessWindowHint));
+        }
+        const auto visibility = nativeFullscreen ? QWindow::FullScreen :
+            displayMode == StreamingPreferences::UI_MAXIMIZED ? QWindow::Maximized : QWindow::Windowed;
+        QTRY_COMPARE(root->visibility(), visibility);
+        root->resize(size);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        navigation->notifyWindowFocus(true);
+        QVERIFY(QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired"));
+        const auto press = [&](Uint8 code) {
+            button(SDL_CONTROLLERBUTTONDOWN, code);
+            button(SDL_CONTROLLERBUTTONUP, code);
+        };
+
+        auto* add = root->findChild<QQuickItem*>("addPcTile");
+        QVERIFY(add);
+        add->forceActiveFocus();
+        press(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+        press(SDL_CONTROLLER_BUTTON_A);
+        auto* shelf = root->findChild<QQuickItem*>("gameShelf");
+        QTRY_VERIFY(shelf && shelf->isVisible());
+        auto* page = shelf->parentItem();
+        while (page && !page->property("appModel").isValid()) page = page->parentItem();
+        QVERIFY(page);
+        auto* model = qobject_cast<ConsoleAppModel*>(page->property("appModel").value<QObject*>());
+        QVERIFY(model);
+        auto* session = new ConsoleSession(model);
+        session->reportSteamOverlayOff = gamescope || tag == "deck" || tag == "docked-resume" || tag == "windowed";
+        const bool hasOverlayWarning = prefs->steamPerformanceOverlayWarning && session->reportSteamOverlayOff;
+        const bool hasLaunchWarning = tag == "maximized";
+        if (hasLaunchWarning) session->launchWarnings = {QStringLiteral("Software decoding may reduce performance.")};
+        model->launchSession = session;
+        model->runningAppId = runningAppId;
+        if (lateArtwork) model->artworkOverrides.insert(appId, QUrl("qrc:/res/no_app_image.png"));
+        model->refreshArtwork(appId);
+        shelf->forceActiveFocus();
+        shelf->setProperty("currentIndex", model->indexOfApp(appId));
+        QTRY_COMPARE(page->property("selectedApp").toMap().value("appid").toInt(), appId);
+        if (gamescope) {
+            press(SDL_CONTROLLER_BUTTON_X);
+            auto* play = root->findChild<QQuickItem*>("gamePlayButton");
+            QTRY_VERIFY(play && play->hasActiveFocus());
+            const QString actionLabel = runningAppId == appId ? QStringLiteral("Resume") : QStringLiteral("Play");
+            QCOMPARE(play->property("text").toString(), actionLabel);
+        }
+        press(SDL_CONTROLLER_BUTTON_A);
+
+        if (runningAppId && runningAppId != appId) {
+            auto* modal = root->findChild<QObject*>("quitRunningGameDialog");
+            QTRY_VERIFY(modal && modal->property("opened").toBool());
+            QVERIFY(QMetaObject::invokeMethod(modal, "accept"));
+            QQmlComponent managerLookup(&engine);
+            managerLookup.setData(R"(
+                import QtQml
+                import ComputerManager 1.0
+                QtObject { property QtObject manager: ComputerManager }
+            )", QUrl());
+            std::unique_ptr<QObject> lookup(managerLookup.create());
+            QVERIFY2(lookup, qPrintable(managerLookup.errorString()));
+            auto* manager = lookup->property("manager").value<QObject*>();
+            QVERIFY(manager);
+            QTRY_COMPARE(model->quitRequests, 1);
+            if (expectLargeLayout) {
+                auto* quitting = visualItem(root->contentItem(), "launchStatus");
+                QVERIFY(quitting);
+                QCOMPARE(quitting->property("text").toString(), QStringLiteral("Quitting…"));
+            }
+            QVERIFY(QMetaObject::invokeMethod(manager, "quitAppCompleted", Q_ARG(QVariant, QVariant())));
+        }
+        if (hasLaunchWarning || hasOverlayWarning) {
+            QTRY_VERIFY(visualItem(root->contentItem(), "launchWarningBanner") &&
+                        visualItem(root->contentItem(), "launchWarningBanner")->isVisible());
+            auto* warning = visualItem(root->contentItem(), "launchWarningBanner");
+            auto* copy = visualItem(warning, "launchWarningText");
+            QVERIFY(copy);
+            const auto expected = hasLaunchWarning ? session->launchWarnings.first() :
+                                                     QStringLiteral("Steam Performance Overlay is off.");
+            const auto text = copy->property("text").toString();
+            QVERIFY(text.contains(expected));
+            if (hasOverlayWarning) {
+                QVERIFY(text.contains("VRR may not work because of Gamescope bugs."));
+                QVERIFY(text.contains("level 1 or higher"));
+            }
+            QVERIFY(!session->started);
+            QVERIFY(!warning->hasActiveFocus());
+            QVERIFY(copy->height() > 0 && warning->height() >= copy->height());
+            if (auto* title = visualItem(root->contentItem(), "launchTitle")) {
+                QVERIFY(warning->mapToScene({0, warning->height()}).y() <= title->mapToScene({}).y());
+            }
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(session->started, hasLaunchWarning || hasOverlayWarning ? 4600 : 1500);
+        if (!hasLaunchWarning && !hasOverlayWarning) {
+            auto* warning = visualItem(root->contentItem(), "launchWarningBanner");
+            QVERIFY(!warning || !warning->isVisible());
+        }
+        QCOMPARE(QGuiApplication::focusWindow(), root);
+        QCOMPARE(root->visibility(), visibility);
+        auto* compact = visualItem(root->contentItem(), "compactLaunchView");
+        QVERIFY(compact);
+        auto* view = visualItem(root->contentItem(), "fullscreenLaunchView");
+        if (lateArtwork) {
+            QVERIFY(view);
+            auto* poster = visualItem(view, "launchArtwork");
+            QVERIFY(poster && !poster->isVisible());
+            model->refreshArtwork(1); // A different game's cover must not replace the placeholder.
+            QVERIFY(poster->property("source").toUrl().isEmpty());
+            model->artworkOverrides.remove(appId);
+            model->refreshArtwork(appId);
+        }
+
+        const QString capture = qEnvironmentVariable("MOONLIGHT_LAUNCH_CAPTURE_DIR");
+        if (!capture.isEmpty()) {
+            QCOMPARE(root->size(), size);
+            QTest::qWait(300);
+            auto* poster = view ? visualItem(view, "launchArtwork") : nullptr;
+            if (!view) {
+                for (auto* child : compact->findChildren<QQuickItem*>()) {
+                    if (child->property("paintedHeight").isValid()) {
+                        poster = child;
+                        break;
+                    }
+                }
+            }
+            QSizeF paintedSize(0, 0);
+            if (poster && poster->isVisible()) {
+                paintedSize = QSizeF(poster->property("paintedWidth").toReal(),
+                                     poster->property("paintedHeight").toReal());
+            }
+            qInfo() << root->visibility() << root->size() << "poster painted size" << paintedSize;
+            QVERIFY(root->grabWindow().save(capture + "/moonlight-launch-" + QTest::currentDataTag() + ".png"));
+        }
+        QCOMPARE(compact->isVisible(), !expectLargeLayout);
+        QCOMPARE(view != nullptr, expectLargeLayout);
+
+        if (expectLargeLayout) {
+            auto* artwork = visualItem(view, "launchArtwork");
+            auto* title = visualItem(view, "launchTitle");
+            auto* status = visualItem(view, "launchStatus");
+            auto* progress = visualItem(view, "launchProgress");
+            auto* hint = visualItem(view, "launchDisconnectHint");
+            QVERIFY(artwork && title && status && progress && hint);
+            QTRY_VERIFY(progress->property("running").toBool());
+            QTRY_COMPARE(artwork->isVisible(), appId != 5);
+            if (artwork->isVisible()) {
+                const auto artHeight = artwork->property("paintedHeight").toReal();
+                QVERIFY2(artHeight > qMin(view->height() * 0.42, view->width() * 0.32),
+                         qPrintable(QString("Rendered artwork height %1 in launch view %2x%3")
+                             .arg(artHeight).arg(view->width()).arg(view->height())));
+                QVERIFY(artwork->mapToScene(QPointF(artwork->width(), 0)).x() < title->mapToScene({}).x());
+                QTRY_COMPARE(progress->mapToScene({}).x(), title->mapToScene({}).x());
+            } else {
+                QCOMPARE(title->mapToScene(QPointF(title->width() / 2, 0)).x(), view->width() / 2);
+            }
+            QCOMPARE(title->property("text").toString(), model->get(model->indexOfApp(appId)).value("name").toString());
+            QCOMPARE(status->property("text").toString(), runningAppId == appId ? QStringLiteral("Resuming…") : QStringLiteral("Starting…"));
+            QVERIFY(hint->property("text").toString().contains("Start+Select+L1+R1"));
+            auto* accessibleTitle = QAccessible::queryAccessibleInterface(title);
+            QVERIFY(accessibleTitle);
+            QCOMPARE(accessibleTitle->role(), QAccessible::Heading);
+            emit session->stageStarting("RTSP handshake");
+            QCOMPARE(status->property("text").toString(), QString("Starting RTSP handshake..."));
+            auto* accessibleStatus = QAccessible::queryAccessibleInterface(status);
+            QVERIFY(accessibleStatus);
+            QCOMPARE(accessibleStatus->text(QAccessible::Name), status->property("text").toString());
+            title->setProperty("text", QString(220, QChar('W')));
+            emit session->stageStarting(QString("Negotiating a very long translated stage ").repeated(12));
+            settleLayout(engine, root);
+            QVERIFY(title->mapToScene(QPointF(0, title->height())).y() < status->mapToScene({}).y());
+            QVERIFY(status->mapToScene(QPointF(0, status->height())).y() < hint->mapToScene({}).y());
+        }
+
+        if (appId == 1 && expectLargeLayout) {
+            emit session->stageFailed("RTSP handshake", 7, "TCP 48010");
+            emit session->sessionFinished(0);
+            emit session->readyForDeletion();
+            auto* error = root->findChild<QObject*>("streamError");
+            QTRY_VERIFY(error && error->property("opened").toBool());
+            QVERIFY(error->property("text").toString().contains("TCP 48010"));
+            QCOMPARE(error->property("title").toString(), QString("Stream error"));
+            auto* message = error->findChild<QQuickItem*>("dialogMessage");
+            auto* scroll = error->findChild<QQuickItem*>("messageScroll");
+            QVERIFY(message && scroll);
+            QTRY_VERIFY(message->width() >= root->width() * 0.4);
+            QTRY_VERIFY(message->implicitHeight() <= scroll->height() + 1);
+            const qreal width = message->width();
+            error->setProperty("text", QString("A long translated RTSP error. ").repeated(300));
+            QTRY_VERIFY(scroll->property("contentHeight").toReal() > scroll->height());
+            QCOMPARE(message->width(), width);
+            QVERIFY(error->property("height").toReal() < root->height());
+            root->requestActivate();
+            QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+            navigation->notifyWindowFocus(true);
+            QVERIFY(QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired"));
+            press(SDL_CONTROLLER_BUTTON_B);
+            QTRY_VERIFY(!error->property("visible").toBool());
+        } else {
+            emit session->connectionStarted();
+            QTRY_VERIFY(!root->isVisible());
+            emit session->steamPerformanceOverlayChecked(true);
+            auto* action = visualItem(compact->parentItem(), "gameActionView");
+            QVERIFY(action && action->property("warningText").toString().isEmpty());
+            QVERIFY(!visualItem(compact->parentItem(), "fullscreenLaunchView"));
+            QVERIFY(!compact->isVisible());
+            if (!gamescope && (runningAppId == appId || !expectLargeLayout)) {
+                emit session->quitStarting();
+                QTRY_VERIFY(root->isVisible());
+                auto* action = visualItem(root->contentItem(), "gameActionView");
+                QVERIFY(action);
+                QCOMPARE(action->property("compactStatus").toString(),
+                         QString("Quitting %1...").arg(model->get(model->indexOfApp(appId)).value("name").toString()));
+                QCOMPARE(action->property("disconnectHint").toString(), QString());
+                QTest::keyClick(root, Qt::Key_Escape);
+                QVERIFY(action->isVisible());
+            }
+            emit session->sessionFinished(0);
+            emit session->readyForDeletion();
+            QTRY_VERIFY(root->isVisible());
+        }
+        if (gamescope) {
+            QTRY_VERIFY(page->property("activated").toBool());
+            QVERIFY(page->property("detailsExpanded").toBool());
+            QCOMPARE(page->property("selectedAppId").toInt(), appId);
+        } else {
+            QTRY_VERIFY(shelf->hasActiveFocus());
+        }
+        prefs->uiDisplayMode = StreamingPreferences::UI_WINDOWED;
+    }
+
+    void quitGameNavigation_data() {
+        QTest::addColumn<bool>("fullscreen");
+        QTest::addColumn<bool>("mouse");
+        QTest::newRow("fullscreen-controller") << true << false;
+        QTest::newRow("desktop-mouse-keyboard") << false << true;
+    }
+
+    void quitGameNavigation() {
+        QFETCH(bool, fullscreen);
+        QFETCH(bool, mouse);
+        QScopedValueRollback<bool> motion(prefs->uiReducedMotion, !fullscreen);
+        prefs->uiDisplayMode = fullscreen ? StreamingPreferences::UI_FULLSCREEN : StreamingPreferences::UI_WINDOWED;
+        prefs->uiLastHostUuid.clear();
+        prefs->rememberUiSelection("host-one", 2);
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        QVERIFY(root);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        navigation->notifyWindowFocus(true);
+        QVERIFY(QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired"));
+        const auto press = [&](Uint8 code) {
+            button(SDL_CONTROLLERBUTTONDOWN, code);
+            button(SDL_CONTROLLERBUTTONUP, code);
+        };
+        const auto click = [&](QQuickItem* item) {
+            settleLayout(engine, root);
+            QTest::mouseClick(item->window(), Qt::LeftButton, Qt::NoModifier,
+                              item->mapToScene(item->boundingRect().center()).toPoint());
+        };
+        auto* add = root->findChild<QQuickItem*>("addPcTile");
+        QVERIFY(add);
+        add->forceActiveFocus();
+        press(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+        press(SDL_CONTROLLER_BUTTON_A);
+        auto* shelf = root->findChild<QQuickItem*>("gameShelf");
+        QTRY_VERIFY(shelf && shelf->hasActiveFocus());
+        auto* page = shelf->parentItem();
+        while (page && !page->property("appModel").isValid()) page = page->parentItem();
+        QTRY_VERIFY(page && page->property("activated").toBool());
+        auto* model = root->findChild<ConsoleAppModel*>();
+        QVERIFY(model);
+        model->runningAppId = 2;
+        emit model->dataChanged(model->index(1), model->index(1), {Qt::UserRole+3});
+        shelf->setProperty("currentIndex", model->indexOfApp(2));
+        if (mouse) QTest::keyClick(root, Qt::Key_Menu);
+        else press(SDL_CONTROLLER_BUTTON_X);
+        auto* play = root->findChild<QQuickItem*>("gamePlayButton");
+        QTRY_VERIFY(play && play->hasActiveFocus());
+        settleLayout(engine, root);
+        QTest::keyClick(root, Qt::Key_Down);
+        auto* quit = root->activeFocusItem();
+        QVERIFY(quit && quit->property("text").toString() == "Quit game");
+        auto* modal = root->findChild<QObject*>("quitRunningGameDialog");
+        QVERIFY(modal);
+        if (mouse) click(quit);
+        else press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(modal->property("opened").toBool());
+        QTRY_COMPARE(root->activeFocusItem()->property("text").toString(), QString("Keep playing"));
+        if (mouse) QTest::keyClick(root, Qt::Key_Escape);
+        else press(SDL_CONTROLLER_BUTTON_B);
+        QTRY_VERIFY(!modal->property("visible").toBool());
+        QTRY_VERIFY(quit->hasActiveFocus());
+        QCOMPARE(model->quitRequests, 0);
+
+        if (mouse) click(quit);
+        else press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(modal->property("opened").toBool());
+        auto* box = modal->property("footer").value<QObject*>();
+        QVERIFY(box);
+        QQuickItem* yes = nullptr;
+        for (auto* item : box->findChildren<QQuickItem*>()) {
+            if (item->property("text").toString() == "Quit game" && item->property("down").isValid()) yes = item;
+        }
+        QVERIFY(yes);
+        if (mouse) click(yes);
+        else {
+            press(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+            QTRY_VERIFY(yes->hasActiveFocus());
+            button(SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_A);
+        }
+        QTRY_VERIFY(visualItem(root->contentItem(), "gameActionView"));
+        auto* action = visualItem(root->contentItem(), "gameActionView");
+        if (fullscreen) {
+            QVERIFY(action->scale() < 1);
+            QTRY_COMPARE(action->scale(), 1.0);
+            auto* title = visualItem(action, "launchTitle");
+            auto* status = visualItem(action, "launchStatus");
+            QVERIFY(title && status);
+            QCOMPARE(title->property("text").toString(), QString("Hollow Knight"));
+            QCOMPARE(status->property("text").toString(), QString("Quitting…"));
+        } else {
+            QCOMPARE(action->scale(), 1.0);
+            auto* compact = visualItem(action, "compactLaunchView");
+            QVERIFY(compact && compact->isVisible());
+            QCOMPARE(action->property("compactStatus").toString(), QString("Quitting Hollow Knight..."));
+        }
+        QCOMPARE(action->property("artwork").toUrl(), model->get(1).value("boxart").toUrl());
+        QTRY_COMPARE(model->quitRequests, 1);
+        QQmlComponent managerLookup(&engine);
+        managerLookup.setData("import QtQml 2.2; import ComputerManager 1.0; QtObject { property QtObject manager: ComputerManager }", QUrl());
+        std::unique_ptr<QObject> lookup(managerLookup.create());
+        QVERIFY2(lookup, qPrintable(managerLookup.errorString()));
+        auto* manager = lookup->property("manager").value<QObject*>();
+        QVERIFY(manager);
+        // Back or Options while waiting cannot detach this request from its result.
+        QTest::keyClick(root, Qt::Key_Escape);
+        press(SDL_CONTROLLER_BUTTON_X);
+        QVERIFY(action->isVisible());
+        if (mouse) {
+            QTest::ignoreMessage(QtCriticalMsg, "Host refused");
+            QVERIFY(QMetaObject::invokeMethod(manager, "quitAppCompleted", Q_ARG(QVariant, QVariant("Host refused"))));
+            auto* error = root->findChild<QObject*>("quitError");
+            QTRY_VERIFY(error && error->property("opened").toBool());
+            QTest::keyClick(root, Qt::Key_Escape);
+            QTRY_VERIFY(play->hasActiveFocus());
+            click(quit);
+            QTRY_VERIFY(modal->property("opened").toBool());
+            click(yes);
+            QTRY_COMPARE(model->quitRequests, 2);
+        }
+        model->runningAppId = 0;
+        emit model->dataChanged(model->index(1), model->index(1), {Qt::UserRole+3});
+        QVERIFY(QMetaObject::invokeMethod(manager, "quitAppCompleted", Q_ARG(QVariant, QVariant())));
+        if (!mouse) button(SDL_CONTROLLERBUTTONUP, SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(play->hasActiveFocus());
+        QCOMPARE(shelf->property("currentIndex").toInt(), 1);
+        auto* session = new ConsoleSession(model);
+        model->launchSession = session;
+        QKeyEvent heldConfirm(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier, QString(), true);
+        QGuiApplication::sendEvent(root, &heldConfirm);
+        QVERIFY(play->hasActiveFocus());
+        if (mouse) QTest::keyClick(root, Qt::Key_Menu);
+        else press(SDL_CONTROLLER_BUTTON_X);
+        QTRY_VERIFY(shelf->hasActiveFocus());
+        QVERIFY(!modal->property("visible").toBool());
+        // Xbox X is Options. PlayStation cross is the SDL confirm button.
+        press(SDL_CONTROLLER_BUTTON_X);
+        QTRY_VERIFY(play->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(session->started);
+        QCOMPARE(model->quitRequests, mouse ? 2 : 1);
+        emit session->sessionFinished(0);
+        emit session->readyForDeletion();
+    }
+
+    void bitrateEditorInput_data() {
+        QTest::addColumn<bool>("pyroWave");
+        QTest::addColumn<int>("fine");
+        QTest::addColumn<int>("maximum");
+        QTest::newRow("standard") << false << 500 << 500000;
+        QTest::newRow("pyrowave") << true << 5000 << 3000000;
+    }
+
+    void bitrateEditorInput() {
+        QFETCH(bool, pyroWave);
+        QFETCH(int, fine);
+        QFETCH(int, maximum);
+        QScopedValueRollback<StreamingPreferences::VideoCodecConfig> codec(prefs->videoCodecConfig,
+            pyroWave ? StreamingPreferences::VCC_FORCE_PYROWAVE : StreamingPreferences::VCC_AUTO);
+        QScopedValueRollback<bool> controllerFullscreen(prefs->uiControllerFullscreen, false);
+        QScopedValueRollback<QString> inputMethod(navigation->m_InputMethod, QStringLiteral("keyboard"));
+        QScopedValueRollback<bool> automatic(prefs->autoAdjustBitrate, true);
+        QScopedValueRollback<int> bitrate(prefs->bitrateKbps, 20000);
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/SettingsView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        QVERIFY(root);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        auto* row = root->findChild<QQuickItem*>("bitrateRow");
+        auto* editor = root->findChild<QObject*>("settingsValueEditor");
+        QVERIFY(row && editor);
+        row->forceActiveFocus();
+        QTest::keyClick(root, Qt::Key_Return);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        auto* slider = editor->findChild<QQuickItem*>("bitrateRangeSlider");
+        QVERIFY(slider);
+        QVERIFY(slider->width() > editor->property("width").toReal() * 0.85);
+        QCOMPARE(slider->property("stepSize").toInt(), fine);
+        QCOMPARE(slider->property("from").toInt(), fine);
+        QCOMPARE(slider->property("to").toInt(), maximum);
+        const auto value = [&] { return editor->property("pendingValue").toInt(); };
+        QCOMPARE(value(), 20000);
+        QTest::keyClick(root, Qt::Key_Left);
+        QCOMPARE(value(), 20000 - fine);
+        QTest::keyClick(root, Qt::Key_PageDown);
+        QCOMPARE(value(), 30000 - fine);
+        QTest::keyClick(root, Qt::Key_PageDown, Qt::ControlModifier);
+        QCOMPARE(value(), 130000 - fine);
+        for (int i = 0; i <= maximum / 100000; ++i)
+            QTest::keyClick(root, Qt::Key_PageDown, Qt::ControlModifier);
+        QCOMPARE(value(), maximum);
+        for (int i = 0; i <= maximum / 100000; ++i)
+            QTest::keyClick(root, Qt::Key_PageUp, Qt::ControlModifier);
+        QCOMPARE(value(), fine);
+
+        // Move the real slider with the mouse, then fine-tune it from the keyboard.
+        const QPoint center = slider->mapToScene(slider->boundingRect().center()).toPoint();
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, center);
+        const int picked = value();
+        QVERIFY(picked > fine && picked < maximum);
+        QCOMPARE((picked - fine) % fine, 0);
+        QCOMPARE(prefs->bitrateKbps, 20000);
+        QVERIFY(prefs->autoAdjustBitrate);
+        QTest::keyClick(root, Qt::Key_Right);
+        QCOMPARE(value(), picked + fine);
+        QTest::keyClick(root, Qt::Key_Return);
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        QCOMPARE(prefs->bitrateKbps, picked + fine);
+        QVERIFY(!prefs->autoAdjustBitrate);
+        prefs->save();
+        prefs->reload();
+        QCOMPARE(prefs->bitrateKbps, picked + fine);
+        QVERIFY(!prefs->autoAdjustBitrate);
+
+        // The windowed settings page also exposes a directly draggable slider.
+        auto* inlineSlider = row->property("editor").value<QQuickItem*>();
+        QVERIFY(inlineSlider && inlineSlider->property("desktop").toBool());
+        QCOMPARE(inlineSlider->property("to").toInt(), maximum);
+        row->forceActiveFocus();
+        settleLayout(engine, root);
+        const QPoint track = inlineSlider->mapToScene(QPointF(inlineSlider->width() * 0.75,
+                                                              inlineSlider->height() * 0.75)).toPoint();
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, track);
+        const int inlineRate = prefs->bitrateKbps;
+        QVERIFY(inlineRate > picked + fine);
+        QCOMPARE(inlineRate, inlineSlider->property("value").toInt());
+        QCOMPARE((inlineRate - fine) % fine, 0);
+        prefs->save();
+        prefs->reload();
+        QCOMPARE(prefs->bitrateKbps, inlineRate);
+        QVERIFY(!prefs->autoAdjustBitrate);
+    }
+
+
     void controllerFamiliesAndPrompts() {
 #if SDL_VERSION_ATLEAST(2, 0, 14)
         QQmlApplicationEngine engine;
@@ -179,7 +776,9 @@ private slots:
         engine.load(QUrl("qrc:/gui/main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto* root=qobject_cast<QQuickWindow*>(engine.rootObjects().first()); QVERIFY(root);
-        navigation->notifyWindowFocus(false);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        QVERIFY(QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired"));
         auto label=[root](const char* action) {
             QVariant result;
             QMetaObject::invokeMethod(root,"controllerLabel",Q_RETURN_ARG(QVariant,result),
@@ -202,7 +801,7 @@ private slots:
                 QCOMPARE(label("confirm"),QString(swapped ? "B" : "A"));
                 QCOMPARE(label("back"),QString(swapped ? "A" : "B"));
                 QCOMPARE(label("options"),QString(swapped ? "Y" : "X"));
-                QCOMPARE(label("done"),QString(swapped ? "X" : "Y"));
+                QCOMPARE(label("done"),QString("RT"));
                 QCOMPARE(label("sections"),QString("LB / RB"));
             }
         }
@@ -213,11 +812,12 @@ private slots:
                 QCOMPARE(label("confirm"),QString::fromUtf8(swapped ? "○" : "×"));
                 QCOMPARE(label("back"),QString::fromUtf8(swapped ? "×" : "○"));
                 QCOMPARE(label("options"),QString::fromUtf8(swapped ? "△" : "□"));
-                QCOMPARE(label("done"),QString::fromUtf8(swapped ? "□" : "△"));
+                QCOMPARE(label("done"),QString("R2"));
                 QCOMPARE(label("sections"),QString("L1 / R1"));
             }
         }
         select(SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO);
+        QCOMPARE(label("done"),QString("ZR"));
         QCOMPARE(label("sections"),QString("L / R"));
         prefs->swapFaceButtons=false;
         QCOMPARE(label("confirm"),QString("B"));
@@ -316,6 +916,8 @@ private slots:
         QCOMPARE(window.keys[1].modifiers, Qt::KeyboardModifiers(Qt::NoModifier));
         button(SDL_CONTROLLERBUTTONUP, SDL_CONTROLLER_BUTTON_DPAD_UP);
         QCOMPARE(window.keys.size(), 2);
+        navigation->notifyWindowFocus(true);
+        QVERIFY(QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired"));
         button(SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_DPAD_UP);
         button(SDL_CONTROLLERBUTTONUP, SDL_CONTROLLER_BUTTON_DPAD_UP);
         QCOMPARE(window.keys.size(), 4);
@@ -477,6 +1079,339 @@ private slots:
         QSettings().remove("ui/recentApps/host-one");
         prefs->uiLastHostUuid.clear();
     }
+    void pcOptionsUseTheSelectedTile() {
+        prefs->uiLastHostUuid.clear();
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        QVERIFY(root);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        navigation->notifyWindowFocus(true);
+        QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired");
+        auto* pcs = root->findChild<QQuickItem*>("Computers");
+        QVERIFY(pcs);
+        const auto press = [&](Uint8 code) { button(SDL_CONTROLLERBUTTONDOWN, code); button(SDL_CONTROLLERBUTTONUP, code); };
+        auto focusedText = [&]() { return root->activeFocusItem() ? root->activeFocusItem()->property("text").toString() : QString(); };
+        press(SDL_CONTROLLER_BUTTON_X);
+        QTRY_COMPARE(focusedText(), QString("View All Apps"));
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        QTRY_COMPARE(focusedText(), QString("Test Network"));
+        press(SDL_CONTROLLER_BUTTON_B);
+        QTRY_VERIFY(pcs->hasActiveFocus());
+
+        // Right-click the offline PC while the online PC is still selected.
+        auto* tile = pcs->property("currentItem").value<QQuickItem*>();
+        QVERIFY(tile);
+        const QPointF secondTile(pcs->property("cellWidth").toReal() + 35, pcs->property("cardY").toReal() + 20);
+        QTest::mouseClick(root, Qt::RightButton, Qt::NoModifier, tile->mapToScene(secondTile).toPoint());
+        QTRY_COMPARE(pcs->property("currentIndex").toInt(), 1);
+        QTRY_COMPARE(focusedText(), QString("Wake PC"));
+        press(SDL_CONTROLLER_BUTTON_B);
+        QTRY_VERIFY(pcs->hasActiveFocus());
+        auto* options = visualItem(root->contentItem(), "footerHint_options");
+        QVERIFY(options && options->isVisible());
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, options->mapToScene(options->boundingRect().center()).toPoint());
+        QTRY_COMPARE(focusedText(), QString("Wake PC"));
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        QTRY_COMPARE(focusedText(), QString("Rename PC"));
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(root->activeFocusItem() && root->activeFocusItem()->property("placeholderText").toString() == "Living Room PC");
+        press(SDL_CONTROLLER_BUTTON_B);
+    }
+    void gameVideoOverridesFollowHostAndGameIdentity() {
+        const auto defaults = prefs->videoSettingsForApp({}, 0);
+        const QVariantMap overrides{
+            {"resolution", QSize(2560, 1600)}, {"fps", 116}, {"bitrateKbps", 42500}, {"hdr", !defaults.hdr}
+        };
+        prefs->saveAppVideoOverrides("profile-host", 4, overrides);
+        QSettings().sync();
+        QCOMPARE(prefs->appVideoOverrides("profile-host", 4), overrides);
+
+        const auto requested = prefs->videoSettingsForApp("profile-host", 4);
+        QCOMPARE(requested.resolution, QSize(2560, 1600));
+        QCOMPARE(requested.fps, 116);
+        QCOMPARE(requested.bitrateKbps, 42500);
+        QCOMPARE(requested.hdr, !defaults.hdr);
+        QCOMPARE(prefs->videoSettingsForApp("profile-host", 5).fps, defaults.fps);
+        QCOMPARE(prefs->videoSettingsForApp("other-host", 4).resolution, defaults.resolution);
+        QCOMPARE(prefs->enableHdr, defaults.hdr);
+
+        prefs->saveAppVideoOverrides("profile-host", 4, {{"resolution", QSize(0, 1600)}, {"hdr", false}});
+        const auto partial = prefs->videoSettingsForApp("profile-host", 4);
+        QCOMPARE(partial.resolution, defaults.resolution);
+        QCOMPARE(partial.bitrateKbps, defaults.bitrateKbps);
+        QVERIFY(!partial.hdr);
+        prefs->saveAppVideoOverrides("profile-host", 4, {});
+        QVERIFY(prefs->appVideoOverrides("profile-host", 4).isEmpty());
+    }
+    void desktopGameProfileBitrateUsesInlineSlider() {
+        QScopedValueRollback<QString> lastHost(prefs->uiLastHostUuid, {});
+        QScopedValueRollback<StreamingPreferences::VideoCodecConfig> codec(
+            prefs->videoCodecConfig, StreamingPreferences::VCC_AUTO);
+        QScopedValueRollback<int> globalBitrate(prefs->bitrateKbps, 20000);
+        QScopedValueRollback<QString> inputMethod(navigation->m_InputMethod, QStringLiteral("keyboard"));
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        QVERIFY(root);
+        root->resize(800, 500);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        auto* add = root->findChild<QQuickItem*>("addPcTile");
+        QVERIFY(add);
+        add->forceActiveFocus();
+        QTest::keyClick(root, Qt::Key_Left);
+        QTest::keyClick(root, Qt::Key_Return);
+        QQuickItem* shelf = nullptr;
+        QTRY_VERIFY((shelf = root->findChild<QQuickItem*>("gameShelf")) && shelf->isVisible());
+        QTest::keyClick(root, Qt::Key_Menu);
+        auto* entry = root->findChild<QQuickItem*>("gameStreamProfileButton");
+        QTRY_VERIFY(entry && entry->isVisible());
+        QTRY_COMPARE(root->activeFocusItem()->objectName(), QString("gamePlayButton"));
+        QTest::keyClick(root, Qt::Key_Down);
+        QTRY_VERIFY(entry->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Return);
+
+        auto* dialog = root->findChild<QObject*>("gameStreamProfile");
+        QTRY_VERIFY(dialog && dialog->property("opened").toBool());
+        auto* row = dialog->findChild<QQuickItem*>("gameProfileBitrateRow");
+        auto* bitrate = dialog->findChild<QQuickItem*>("gameProfileBitrate");
+        auto* editor = dialog->findChild<QObject*>("gameProfileBitrateEditor");
+        auto* reset = dialog->findChild<QQuickItem*>("gameProfileResetBitrate");
+        QVERIFY(row && bitrate && editor && reset);
+        row->forceActiveFocus();
+        settleLayout(engine, root);
+        QVERIFY(bitrate->property("desktop").toBool());
+        auto* track = bitrate->property("background").value<QQuickItem*>();
+        QVERIFY(track && track->isVisible());
+        QCOMPARE(row->property("settingsLabel").toString(), QString("Video bitrate (global)"));
+        QCOMPARE(bitrate->property("valueText").toString(), QString("20 Mbps"));
+        QVERIFY(!reset->isVisible());
+
+        const auto host = dialog->property("hostUuid").toString();
+        const int appId = dialog->property("appId").toInt();
+        const auto clickTrack = [&] {
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                              track->mapToScene(track->boundingRect().center()).toPoint());
+        };
+        clickTrack();
+        QVERIFY(!editor->property("visible").toBool());
+        const int picked = bitrate->property("value").toInt();
+        QVERIFY(picked > 20000 && picked < 500000);
+        QCOMPARE(picked % 500, 0);
+        QVERIFY(reset->isVisible());
+        QCOMPARE(prefs->bitrateKbps, 20000);
+        QVERIFY(prefs->appVideoOverrides(host, appId).isEmpty());
+
+        row->forceActiveFocus();
+        QTest::keyClick(root, Qt::Key_Return);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        QCOMPARE(editor->property("pendingValue").toInt(), picked);
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(!editor->property("visible").toBool() && row->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Tab);
+        QTRY_VERIFY(reset->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Return);
+        QTRY_VERIFY(!reset->isVisible() && row->hasActiveFocus());
+        QCOMPARE(bitrate->property("value").toInt(), 20000);
+
+        clickTrack();
+        auto* save = dialog->findChild<QQuickItem*>("gameProfileSave");
+        QVERIFY(save);
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                          save->mapToScene(save->boundingRect().center()).toPoint());
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(prefs->appVideoOverrides(host, appId), (QVariantMap{{"bitrateKbps", picked}}));
+        QCOMPARE(prefs->bitrateKbps, 20000);
+        prefs->saveAppVideoOverrides(host, appId, {});
+    }
+
+    void gameStreamProfileOpenSaveAndCancel_data() {
+        QTest::addColumn<QSize>("size");
+        QTest::newRow("small-window") << QSize(800, 500);
+        QTest::newRow("handheld") << QSize(1280, 800);
+        QTest::newRow("television") << QSize(1920, 1080);
+        QTest::newRow("4k") << QSize(3840, 2160);
+    }
+    void gameStreamProfileOpenSaveAndCancel() {
+        QFETCH(QSize, size);
+        const auto lastHost = prefs->uiLastHostUuid;
+        prefs->uiLastHostUuid.clear();
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        QVERIFY(root);
+        root->resize(size);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        auto* add = root->findChild<QQuickItem*>("addPcTile");
+        QVERIFY(add);
+        add->forceActiveFocus();
+        QTest::keyClick(root, Qt::Key_Left);
+        QTest::keyClick(root, Qt::Key_Return);
+        QQuickItem* shelf = nullptr;
+        QTRY_VERIFY((shelf = root->findChild<QQuickItem*>("gameShelf")) && shelf->isVisible());
+
+        navigation->notifyWindowFocus(true);
+        QVERIFY(QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired"));
+        const auto press = [&](Uint8 code) { button(SDL_CONTROLLERBUTTONDOWN, code); button(SDL_CONTROLLERBUTTONUP, code); };
+        press(SDL_CONTROLLER_BUTTON_X);
+        auto* entry = root->findChild<QQuickItem*>("gameStreamProfileButton");
+        QVERIFY(entry);
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        QTRY_VERIFY(entry->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_A);
+        auto* dialog = root->findChild<QObject*>("gameStreamProfile");
+        QVERIFY(dialog);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        auto* resolution = dialog->findChild<QQuickItem*>("gameProfileResolution");
+        auto* row = dialog->findChild<QQuickItem*>("gameProfileBitrateRow");
+        auto* bitrate = dialog->findChild<QQuickItem*>("gameProfileBitrate");
+        auto* editor = dialog->findChild<QObject*>("gameProfileBitrateEditor");
+        auto* resetBitrate = dialog->findChild<QQuickItem*>("gameProfileResetBitrate");
+        auto* hdr = dialog->findChild<QQuickItem*>("gameProfileHdr");
+        auto* resetHdr = dialog->findChild<QQuickItem*>("gameProfileResetHdr");
+        auto* save = dialog->findChild<QQuickItem*>("gameProfileSave");
+        QVERIFY(resolution && row && bitrate && editor && resetBitrate && hdr && resetHdr && save);
+        settleLayout(engine, root);
+        const QString capture = qEnvironmentVariable("CONSOLE_UI_CAPTURE_DIR");
+        if (!capture.isEmpty()) {
+            QTest::qWait(100);
+            QVERIFY(root->grabWindow().save(capture + "/profile-" + QTest::currentDataTag() + ".png"));
+        }
+        QCOMPARE(root->size(), size);
+        QCOMPARE(dialog->property("hostWindow").value<QObject*>(), root);
+        QVERIFY(!bitrate->property("desktop").toBool());
+        auto* track = bitrate->property("background").value<QQuickItem*>();
+        QVERIFY(track && !track->isVisible());
+        const qreal width = dialog->property("width").toReal();
+        QVERIFY2(width >= size.width() * 0.6 && width < size.width(),
+                 "The profile form should use the available controller window width");
+        auto* value = resolution->property("contentItem").value<QQuickItem*>();
+        QVERIFY(value && !value->property("truncated").toBool());
+        const int globalBitrate = prefs->bitrateKbps;
+        const bool globalHdr = prefs->enableHdr;
+        const auto host = dialog->property("hostUuid").toString();
+        const int appId = dialog->property("appId").toInt();
+        QVERIFY(!resetBitrate->isVisible() && !resetHdr->isVisible());
+        QTRY_VERIFY(resolution->hasActiveFocus());
+        // Open the profile's custom-width field through the controller UI.
+        resolution->setProperty("currentIndex", resolution->property("count").toInt() - 1);
+        auto* customWidth = dialog->findChild<QQuickItem*>("gameProfileWidth");
+        QVERIFY(customWidth);
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        QTRY_VERIFY(customWidth->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_A);
+        auto* keyboard = root->findChild<QObject*>("consoleKeyboard");
+        QVERIFY(keyboard);
+        QTRY_VERIFY(keyboard->property("opened").toBool());
+        auto* keys = keyboard->findChild<QQuickItem*>("keyboardKeys");
+        QVERIFY(keys);
+        QCOMPARE(keys->property("columns").toInt(), 3);
+        QVERIFY(keyboard->property("numberPad").toBool());
+        QVERIFY(keyboard->property("height").toReal() <= size.height());
+        if (!capture.isEmpty()) {
+            QTest::qWait(100);
+            QVERIFY(root->grabWindow().save(capture + "/keypad-" + QTest::currentDataTag() + ".png"));
+        }
+        keyboard->setProperty("draftText", "1440");
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+        auto* pad = virtualControllers.first();
+        QCOMPARE(SDL_JoystickSetVirtualAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, SDL_JOYSTICK_AXIS_MAX), 0);
+        QTRY_VERIFY(!keyboard->property("visible").toBool());
+        QCOMPARE(SDL_JoystickSetVirtualAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, SDL_JOYSTICK_AXIS_MIN), 0);
+#else
+        emit navigation->triggerPressed(1);
+#endif
+        QTRY_VERIFY(!keyboard->property("visible").toBool());
+        QCOMPARE(customWidth->property("text").toString(), QString("1440"));
+        QTRY_VERIFY(customWidth->hasActiveFocus());
+        resolution->setProperty("currentIndex", 0);
+        resolution->forceActiveFocus();
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        QTRY_VERIFY(row->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        QCOMPARE(editor->property("hostWindow").value<QObject*>(), root);
+        const int start = editor->property("pendingValue").toInt();
+        const int step = bitrate->property("stepSize").toInt();
+        press(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+        press(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+        const int edited = std::min(start + step + 10000, bitrate->property("to").toInt());
+        QCOMPARE(editor->property("pendingValue").toInt(), edited);
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(!editor->property("visible").toBool() && row->hasActiveFocus());
+        QCOMPARE(bitrate->property("value").toInt(), edited);
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        QTRY_VERIFY(resetBitrate->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        QTRY_VERIFY(hdr->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_A);
+        QCOMPARE(hdr->property("checked").toBool(), !globalHdr);
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        QTRY_VERIFY(resetHdr->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        QTRY_VERIFY(save->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(prefs->appVideoOverrides(host, appId), (QVariantMap{{"bitrateKbps", edited}, {"hdr", !globalHdr}}));
+        QTRY_VERIFY(entry->hasActiveFocus());
+
+        // An old override above the current slider limit must survive opening
+        // and canceling the editor, and saving edits to a different field.
+        prefs->saveAppVideoOverrides(host, appId, {{"bitrateKbps", 725501}, {"hdr", !globalHdr}});
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(bitrate->property("valueText").toString().contains("725.501"));
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        press(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+        press(SDL_CONTROLLER_BUTTON_B);
+        QTRY_VERIFY(!editor->property("visible").toBool() && row->hasActiveFocus());
+        QVERIFY(bitrate->property("valueText").toString().contains("725.501"));
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        QTRY_VERIFY(resetHdr->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(hdr->hasActiveFocus() && !resetHdr->isVisible());
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(prefs->appVideoOverrides(host, appId), (QVariantMap{{"bitrateKbps", 725501}}));
+
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        for (int i = 0; i < 3; ++i) press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        QTRY_VERIFY(resetBitrate->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(row->hasActiveFocus() && !resetBitrate->isVisible());
+        QCOMPARE(bitrate->property("value").toInt(), globalBitrate);
+        press(SDL_CONTROLLER_BUTTON_B);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(prefs->appVideoOverrides(host, appId), (QVariantMap{{"bitrateKbps", 725501}}));
+        QCOMPARE(prefs->bitrateKbps, globalBitrate);
+        QCOMPARE(prefs->enableHdr, globalHdr);
+        prefs->saveAppVideoOverrides(host, appId, {});
+        prefs->uiLastHostUuid = lastHost;
+    }
     void controllerFullscreenPreferenceDefaultsOnAndPersists() {
         QSettings().remove("ui/controllerFullscreen");
         prefs->reload();
@@ -506,8 +1441,6 @@ private slots:
         QTRY_COMPARE(QGuiApplication::focusWindow(), root);
         QTRY_VERIFY(navigation->connectedGamepads() > 0);
         QTRY_COMPARE(root->visibility(), QWindow::FullScreen);
-        auto* fullscreenButton = root->findChild<QQuickItem*>("uiFullscreenButton"); QVERIFY(fullscreenButton);
-        QCOMPARE(fullscreenButton->property("text").toString(), QString("Exit fullscreen"));
         QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, QPoint(5, 5));
         QTest::keyClick(root, Qt::Key_Shift);
         QTest::qWait(30);
@@ -522,8 +1455,15 @@ private slots:
         press(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
         QTest::qWait(20);
         QCOMPARE(root->visibility(), QWindow::FullScreen);
-        const auto exitPoint = fullscreenButton->mapToScene(QPointF(fullscreenButton->width()/2, fullscreenButton->height()/2)).toPoint();
-        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, exitPoint);
+        press(SDL_CONTROLLER_BUTTON_START);
+        auto* categories = root->findChild<QQuickItem*>("settingsCategories");
+        QTRY_VERIFY(categories && categories->hasActiveFocus());
+        for (int i = 0; i < 4; ++i) press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        press(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+        auto* fullscreenButton = root->findChild<QQuickItem*>("uiFullscreenButton");
+        QTRY_VERIFY(fullscreenButton && fullscreenButton->hasActiveFocus());
+        QCOMPARE(fullscreenButton->property("text").toString(), QString("Exit fullscreen"));
+        press(SDL_CONTROLLER_BUTTON_A);
         const auto desktopVisibility = desktopMode == StreamingPreferences::UI_MAXIMIZED ? QWindow::Maximized : QWindow::Windowed;
         QTRY_COMPARE(root->visibility(), desktopVisibility);
         QCOMPARE(root->property("uiFullscreenOverride").toInt(), 0);
@@ -710,6 +1650,638 @@ private slots:
         QVERIFY(all->hasActiveFocus()); QVERIFY(!page->property("detailsExpanded").toBool());
         QSettings().remove("ui/recentApps/host-one");
     }
+    void ultraLowLatencyFrameRateSetting_data() {
+        QTest::addColumn<int>("limit");
+        QTest::addColumn<int>("requestedFps");
+        QTest::addColumn<int>("shownFps");
+        QTest::addColumn<bool>("custom");
+        QTest::newRow("qualified") << 116 << 120 << 116 << false;
+        QTest::newRow("fallback") << 116 << 120 << 116 << false;
+        QTest::newRow("explicit 116") << 116 << 116 << 116 << false;
+        QTest::newRow("explicit 100") << 116 << 100 << 100 << false;
+        QTest::newRow("custom below refresh") << 116 << 90 << 90 << true;
+        QTest::newRow("custom above refresh") << 116 << 200 << 200 << true;
+        QTest::newRow("custom equal refresh") << 116 << 120 << 120 << true;
+    }
+    void ultraLowLatencyFrameRateSetting() {
+        QFETCH(int, limit);
+        QFETCH(int, requestedFps);
+        QFETCH(int, shownFps);
+        QFETCH(bool, custom);
+        const int savedFps = prefs->fps;
+        const int savedBitrate = prefs->bitrateKbps;
+        const bool savedCustomFps = prefs->customFps;
+        prefs->setProperty("customFps", custom);
+        const bool savedVrr = prefs->enableVrr;
+        const bool savedVsync = prefs->enableVsync;
+        const bool savedUltraLowLatency = prefs->ultraLowLatencyVrr;
+        prefs->setProperty("enableVsync", true);
+        prefs->setProperty("enableVrr", true);
+        prefs->setProperty("ultraLowLatencyVrr", false);
+        prefs->setProperty("fps", requestedFps);
+
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        const auto directory = QUrl::fromLocalFile(QStringLiteral(CONSOLE_GUI_PATH) + "/");
+        const QByteArray wrapper = R"(
+import QtQuick 2.9
+import QtQuick.Controls 2.5
+import SystemProperties 1.0
+import "." as Views
+ApplicationWindow {
+    width: 1280
+    height: 600
+    property bool pollingActive: false
+    property int probeLimit: 116
+    Component.onCompleted: SystemProperties.mockUltraLowLatencyVrrFpsLimit = probeLimit
+    onProbeLimitChanged: SystemProperties.mockUltraLowLatencyVrrFpsLimit = probeLimit
+    Item { id: stackView; property bool focusViewAfterDialog: false }
+    Views.SettingsView { anchors.fill: parent }
+}
+)";
+        engine.loadData(wrapper, directory.resolved(QUrl("FrameRateTest.qml")));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = engine.rootObjects().first();
+        QVERIFY(root->setProperty("probeLimit", limit));
+        auto* row = root->findChild<QObject*>("frameRateRow");
+        auto* toggle = root->findChild<QObject*>("ultraLowLatencyVrr");
+        QVERIFY(row && toggle);
+        auto* editor = row->property("editor").value<QObject*>();
+        QVERIFY(editor);
+
+        QVERIFY(QMetaObject::invokeMethod(toggle, "activateSetting"));
+        QVERIFY(prefs->ultraLowLatencyVrr);
+        QCOMPARE(editor->property("fpsLimit").toInt(), 1);
+        QVERIFY(editor->property("currentText").toString().contains(QString("%1 FPS").arg(shownFps)));
+        QCOMPARE(prefs->fps, shownFps);
+
+        QVERIFY(QMetaObject::invokeMethod(toggle, "activateSetting"));
+        QVERIFY(!prefs->ultraLowLatencyVrr);
+        QCOMPARE(editor->property("fpsLimit").toInt(), 0);
+        QVERIFY(editor->property("currentText").toString().contains(QString("%1 FPS").arg(shownFps)));
+        QCOMPARE(prefs->fps, shownFps);
+
+        prefs->setProperty("customFps", savedCustomFps);
+        prefs->setProperty("fps", savedFps);
+        prefs->setProperty("bitrateKbps", savedBitrate);
+        prefs->setProperty("enableVrr", savedVrr);
+        prefs->setProperty("enableVsync", savedVsync);
+        prefs->setProperty("ultraLowLatencyVrr", savedUltraLowLatency);
+    }
+    void pyrowaveCalibrationFromSettings_data() {
+        QTest::addColumn<bool>("controller");
+        QTest::addColumn<bool>("pyroWave");
+        QTest::newRow("controller-pyrowave") << true << true;
+        QTest::newRow("controller-hevc") << true << false;
+        QTest::newRow("desktop-pyrowave") << false << true;
+        QTest::newRow("desktop-hevc") << false << false;
+    }
+    void pyrowaveCalibrationFromSettings() {
+        QFETCH(bool, controller);
+        QFETCH(bool, pyroWave);
+        QScopedValueRollback<StreamingPreferences::VideoCodecConfig> codec(
+            prefs->videoCodecConfig, pyroWave ? StreamingPreferences::VCC_FORCE_PYROWAVE :
+                                              StreamingPreferences::VCC_FORCE_HEVC);
+        QScopedValueRollback<int> width(prefs->width), height(prefs->height), bitrate(prefs->bitrateKbps, 125000);
+        QScopedValueRollback<int> pace(prefs->pyroWavePaceMbps);
+        QScopedValueRollback<QString> lastPc(prefs->uiLastHostUuid, {});
+        QScopedValueRollback<bool> automatic(prefs->autoAdjustBitrate, false), hdr(prefs->enableHdr), chroma(prefs->enableYUV444);
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        if (controller) {
+            QQmlComponent environment(&engine);
+            environment.setData(R"(
+                import QtQml
+                import SystemProperties 1.0
+                QtObject { Component.onCompleted: SystemProperties.isGamescopeSession = true }
+            )", QUrl());
+            std::unique_ptr<QObject> environmentSetup(environment.create());
+            QVERIFY2(environmentSetup, qPrintable(environment.errorString()));
+        }
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        QVERIFY(root);
+        const int widthOverride = qEnvironmentVariableIntValue("CONSOLE_CALIBRATION_WIDTH");
+        const int heightOverride = qEnvironmentVariableIntValue("CONSOLE_CALIBRATION_HEIGHT");
+        root->resize(widthOverride > 0 ? widthOverride : 960, heightOverride > 0 ? heightOverride : 600);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        navigation->notifyWindowFocus(true);
+        QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired");
+        const auto press = [&](Uint8 key) {
+            button(SDL_CONTROLLERBUTTONDOWN, key);
+            button(SDL_CONTROLLERBUTTONUP, key);
+            settleLayout(engine, root);
+        };
+        const auto flushLayout = [&] {
+            settleLayout(engine, root);
+#if QT_VERSION < QT_VERSION_CHECK(6, 3, 0)
+            // Qt 6.2 needs a rendered frame to finish polishing the layout.
+            root->grabWindow();
+#endif
+        };
+        const auto click = [&](QQuickItem* item) {
+            flushLayout();
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                              item->mapToScene(item->boundingRect().center()).toPoint());
+        };
+        if (controller) {
+            press(SDL_CONTROLLER_BUTTON_START);
+        } else {
+            QQuickItem* settings = nullptr;
+            for (auto* item : root->findChildren<QQuickItem*>()) {
+                if (item->property("text").toString() == "Settings" && item->metaObject()->indexOfSignal("clicked()") >= 0) {
+                    settings = item;
+                    break;
+                }
+            }
+            QVERIFY(settings);
+            click(settings);
+        }
+        QTRY_VERIFY(root->findChild<QQuickItem*>("pyrowaveCalibrationOpen"));
+        auto* action = root->findChild<QQuickItem*>("pyrowaveCalibrationOpen");
+        auto* page = root->findChild<QQuickItem*>("settingsCategories")->parentItem();
+        QCOMPARE(page->property("desktopPreferences").toBool(), !controller);
+        if (!pyroWave) {
+            QVERIFY(!action->isVisible());
+            return;
+        }
+        QVERIFY(action->isVisible());
+        if (controller) {
+            press(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+            for (int i = 0; i < 24 && !action->hasActiveFocus(); ++i)
+                press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+            QTRY_VERIFY(action->hasActiveFocus());
+        } else {
+            auto* search = root->findChild<QQuickItem*>("desktopSettingsSearch");
+            QVERIFY(search);
+            click(search);
+            QTest::keyClick(root, Qt::Key_C);
+            QTest::keyClick(root, Qt::Key_A);
+            QTest::keyClick(root, Qt::Key_L);
+            QTest::keyClick(root, Qt::Key_I);
+            QTest::keyClick(root, Qt::Key_Return);
+            QTRY_VERIFY(action->hasActiveFocus());
+        }
+        const auto capture = [&](const QString& name) {
+            const auto dir = qEnvironmentVariable("CONSOLE_UI_CAPTURE_DIR");
+            if (!dir.isEmpty()) {
+                QTest::qWait(150);
+                QVERIFY(root->grabWindow().save(dir + (controller ? "/calibration-controller-" : "/calibration-desktop-") + name + ".png"));
+            }
+        };
+        capture("settings");
+        prefs->setProperty("uiLastHostUuid", QStringLiteral("host-two"));
+        if (controller) {
+            press(SDL_CONTROLLER_BUTTON_A);
+        } else {
+            // Search focuses the row before its deferred scroll into view.
+            // Check the rendered scroll viewport before clicking the result.
+            flushLayout();
+            auto* viewport = page->findChild<QQuickItem*>("settingsContent");
+            QVERIFY(viewport);
+            QTRY_VERIFY(viewport->contains(action->mapToItem(viewport, action->boundingRect().center())));
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                              action->mapToScene(action->boundingRect().center()).toPoint());
+        }
+        auto* dialog = root->findChild<QObject*>("pyrowaveCalibrationDialog");
+        QTRY_VERIFY(dialog && dialog->property("opened").toBool());
+        QCOMPARE(dialog->property("hostWindow").value<QObject*>(), root);
+        if (controller) {
+            const auto scale = qBound(0.75, qMin(root->width() / 1280.0, root->height() / 720.0), 3.0);
+            QCOMPARE(dialog->property("width").toInt(), qRound(780 * scale));
+            QCOMPARE(dialog->property("height").toInt(), qRound(440 * scale));
+        }
+        capture("connection");
+        auto* run = visualItem(root->contentItem(), "pyrowaveCalibrationRun");
+        auto* host = visualItem(root->contentItem(), "pyrowaveCalibrationHost");
+        QVERIFY(run && host);
+        QCOMPARE(host->property("currentText").toString(), "Studio PC");
+        QTRY_VERIFY(run->hasActiveFocus());
+        auto* target = visualItem(root->contentItem(), "pyrowaveCalibrationTarget");
+        auto* next = visualItem(root->contentItem(), "pyrowaveCalibrationNext");
+        auto* apply = visualItem(root->contentItem(), "pyrowaveCalibrationApply");
+        auto* results = visualItem(root->contentItem(), "pyrowaveCalibrationResults");
+        auto* status = visualItem(root->contentItem(), "pyrowaveCalibrationStatus");
+        QVERIFY(target && next && apply && results && status);
+        auto* service = QQmlExpression(qmlContext(dialog), dialog, "PyroWaveCalibrator").evaluate().value<QObject*>();
+        QVERIFY(service);
+        auto* discovery = dialog->findChild<ConsoleHostModel*>();
+        QVERIFY(discovery);
+        const auto availableHosts = discovery->calibrationHosts;
+        discovery->setProperty("hostsMissingCalibrationProtocol", QStringList{"Streaming PC"});
+        discovery->setProperty("calibrationHosts", QVariantList{});
+        QTRY_VERIFY(status->property("text").toString().contains("Streaming PC"));
+        QVERIFY(!run->isEnabled());
+        discovery->setProperty("calibrationHosts", availableHosts);
+        host->forceActiveFocus();
+        QTRY_VERIFY(host->hasActiveFocus());
+        // Change the host through the popup, preserving the UUID from the displayed row.
+        QTest::keyClick(root, Qt::Key_Return);
+        QTest::keyClick(root, Qt::Key_Up);
+        QTest::keyClick(root, Qt::Key_Return);
+        QTRY_COMPARE(host->property("currentText").toString(), "Gaming PC");
+        QTest::keyClick(root, Qt::Key_Tab);
+        QTRY_VERIFY(target->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Tab);
+        QTRY_VERIFY(run->hasActiveFocus());
+        if (controller) press(SDL_CONTROLLER_BUTTON_A);
+        else click(run);
+        QTRY_VERIFY(service->property("running").toBool());
+        QCOMPARE(service->property("requestedHost").toString(), "host-one");
+        QCOMPARE(service->property("requestedFps").toInt(), prefs->fps);
+        QCOMPARE(service->property("requestedTarget").toInt(), 1); // Recommended
+        QVERIFY(service->property("displayWidth").toInt() > 0 && service->property("displayHeight").toInt() > 0);
+        QVERIFY(!next->isEnabled());
+        discovery->setProperty("calibrationHosts", QVariantList{});
+        QTRY_VERIFY(!run->isEnabled() && !service->property("running").toBool());
+        discovery->setProperty("calibrationHosts", availableHosts);
+        QTRY_VERIFY(run->isEnabled() && !next->isEnabled());
+        click(run);
+        QTRY_VERIFY(service->property("running").toBool());
+        QCOMPARE(service->property("requestedHost").toString(), "host-one");
+        QVERIFY(QMetaObject::invokeMethod(service, "finishBandwidth", Q_ARG(QVariant, false)));
+        QTRY_VERIFY(status->property("text").toString().contains("UDP"));
+        QVERIFY(!next->isEnabled());
+        press(SDL_CONTROLLER_BUTTON_A); // retry
+        QTRY_VERIFY(service->property("running").toBool());
+        press(SDL_CONTROLLER_BUTTON_A); // stop
+        QTRY_VERIFY(!service->property("running").toBool() && !next->isEnabled());
+        QCOMPARE(prefs->bitrateKbps, 125000);
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, run->mapToScene(run->boundingRect().center()).toPoint());
+        QTRY_VERIFY(service->property("running").toBool());
+        QVERIFY(QMetaObject::invokeMethod(service, "finishBandwidth", Q_ARG(QVariant, true)));
+        QTRY_VERIFY(next->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_COMPARE(service->property("decoderStarts").toInt(), 1);
+        QVERIFY(QMetaObject::invokeMethod(service, "reportDecoderSamples"));
+        QCOMPARE(results->property("count").toInt(), 2);
+        QVERIFY(!apply->isEnabled());
+        click(run);
+        QTRY_VERIFY(!service->property("running").toBool());
+        results->setProperty("currentIndex", 1);
+        QVERIFY(!apply->isEnabled());
+        QCOMPARE(prefs->bitrateKbps, 125000);
+        auto* back = visualItem(root->contentItem(), "pyrowaveCalibrationBack");
+        QVERIFY(back);
+        click(back);
+        click(run);
+        QTRY_VERIFY(service->property("running").toBool());
+        QVERIFY(QMetaObject::invokeMethod(service, "finishBandwidth", Q_ARG(QVariant, true)));
+        QTRY_VERIFY(next->isEnabled());
+        click(next);
+        QTRY_COMPARE(service->property("decoderStarts").toInt(), 2);
+        QVERIFY(QMetaObject::invokeMethod(service, "finishDecoder"));
+        QTRY_VERIFY(results->hasActiveFocus());
+        QCOMPARE(results->property("currentIndex").toInt(), 1);
+        auto* selectedResult = results->property("currentItem").value<QQuickItem*>();
+        QVERIFY(selectedResult);
+        const auto minimumResultsHeight = 2 * selectedResult->height() + results->property("spacing").toReal();
+        QTRY_VERIFY(results->height() >= minimumResultsHeight);
+        const auto resultsBottom = results->mapToScene(QPointF(0, results->height())).y();
+        QVERIFY(resultsBottom <= apply->mapToScene(QPointF()).y());
+        QVERIFY(QRect(QPoint(), root->size()).contains(
+            apply->mapToScene(apply->boundingRect().center()).toPoint()));
+        capture("results");
+        auto* detailsButton = visualItem(root->contentItem(), "pyrowaveCalibrationDetails");
+        QVERIFY(detailsButton);
+        click(detailsButton);
+        auto* detailDialog = root->findChild<QObject*>("pyrowaveMeasurementDetails");
+        QTRY_VERIFY(detailDialog && detailDialog->property("opened").toBool());
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(!detailDialog->property("visible").toBool());
+        QTRY_VERIFY(detailsButton->hasActiveFocus());
+        results->forceActiveFocus();
+        if (controller) press(SDL_CONTROLLER_BUTTON_DPAD_UP);
+        else QTest::keyClick(root, Qt::Key_Up);
+        QTRY_COMPARE(results->property("currentIndex").toInt(), 0);
+        QVERIFY(!apply->isEnabled());
+        QCOMPARE(prefs->bitrateKbps, 125000);
+        if (controller) press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        else QTest::keyClick(root, Qt::Key_Down);
+        QTRY_VERIFY(apply->isEnabled());
+        if (controller) press(SDL_CONTROLLER_BUTTON_A);
+        else QTest::keyClick(root, Qt::Key_Right);
+        QTRY_VERIFY(apply->hasActiveFocus());
+        if (controller) press(SDL_CONTROLLER_BUTTON_A);
+        else QTest::keyClick(root, Qt::Key_Return);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(action->hasActiveFocus());
+        QCOMPARE(prefs->bitrateKbps, 312501);
+        QCOMPARE(prefs->pyroWavePaceMbps, 750);
+        QCOMPARE(prefs->width, 1920);
+        QCOMPARE(prefs->height, 1080);
+        QVERIFY(!prefs->autoAdjustBitrate && !prefs->enableHdr && !prefs->enableYUV444);
+        QSettings saved;
+        QCOMPARE(saved.value("bitrate").toInt(), 312501);
+        QCOMPARE(saved.value("pyrowavepacembps").toInt(), 750);
+        QVERIFY(!saved.value("autoadjustbitrate", true).toBool());
+        // Restore automatic bitrate from the same settings page, then change
+        // the resolution. Its recommendation must follow the new format.
+        auto* reset = root->findChild<QQuickItem*>("resetBitrateRow");
+        auto* resRow = root->findChild<QQuickItem*>("resolutionRow");
+        QVERIFY(reset && resRow && reset->isVisible());
+        auto selectResolution = [&](Qt::Key direction) {
+            resRow->forceActiveFocus();
+            QTest::keyClick(root, Qt::Key_Return);
+            QTest::keyClick(root, direction);
+            QTest::keyClick(root, Qt::Key_Return);
+            settleLayout(engine, root);
+        };
+        selectResolution(Qt::Key_Up);
+        QVERIFY(prefs->width != 1920);
+        QCOMPARE(prefs->bitrateKbps, 312501);
+        reset->forceActiveFocus();
+        QTest::keyClick(root, Qt::Key_Return);
+        QTRY_VERIFY(prefs->autoAdjustBitrate);
+        const auto recommended = [&] {
+            return prefs->getDefaultPyroWaveBitrate(prefs->width, prefs->height, prefs->fps,
+                                                   prefs->enableYUV444, prefs->enableHdr);
+        };
+        QCOMPARE(prefs->bitrateKbps, recommended());
+        int previousWidth = prefs->width;
+        selectResolution(Qt::Key_Down);
+        QVERIFY(prefs->width != previousWidth);
+        QCOMPARE(prefs->bitrateKbps, recommended());
+    }
+
+    void settingsPresentation_data() {
+        QTest::addColumn<bool>("fullscreen");
+        QTest::addColumn<bool>("controller");
+        QTest::addColumn<bool>("gamescope");
+        QTest::newRow("desktop-windowed") << false << false << false;
+        QTest::newRow("desktop-fullscreen") << true << false << false;
+        QTest::newRow("controller-fullscreen") << true << true << false;
+        QTest::newRow("gamescope-pointer") << false << false << true;
+        QTest::newRow("gamescope-warning-toggle") << false << true << true;
+    }
+    void settingsPresentation() {
+        QFETCH(bool, fullscreen);
+        QFETCH(bool, controller);
+        QFETCH(bool, gamescope);
+        QScopedValueRollback<bool> warningEnabled(prefs->steamPerformanceOverlayWarning, true);
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        QScopedValueRollback<QString> host(prefs->uiLastHostUuid, {});
+        QScopedValueRollback<StreamingPreferences::UIDisplayMode> mode(prefs->uiDisplayMode, fullscreen ? StreamingPreferences::UI_FULLSCREEN : StreamingPreferences::UI_WINDOWED);
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        if (gamescope) {
+            QQmlComponent environment(&engine);
+            environment.setData(R"(
+                import QtQml
+                import SystemProperties 1.0
+                QtObject {
+                    Component.onCompleted: {
+                        SystemProperties.isGamescopeSession = true
+                        SystemProperties.supportsSteamPerformanceOverlayWarning = true
+                    }
+                }
+            )", QUrl());
+            std::unique_ptr<QObject> environmentSetup(environment.create());
+            QVERIFY2(environmentSetup, qPrintable(environment.errorString()));
+        }
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        QVERIFY(root);
+        QTRY_COMPARE(root->visibility(), fullscreen ? QWindow::FullScreen : QWindow::Windowed);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        auto center = [](QQuickItem* item) { return item->mapToScene(item->boundingRect().center()).toPoint(); };
+        QQuickItem* settingsButton = nullptr;
+        for (auto* item : root->findChildren<QQuickItem*>()) {
+            if (item->property("text").toString() == "Settings" &&
+                    item->metaObject()->indexOfSignal("clicked()") >= 0) {
+                settingsButton = item;
+                break;
+            }
+        }
+        QVERIFY(settingsButton);
+        auto press = [&](Uint8 code) {
+            button(SDL_CONTROLLERBUTTONDOWN, code); button(SDL_CONTROLLERBUTTONUP, code);
+            settleLayout(engine, root);
+        };
+        if (controller) {
+            navigation->notifyWindowFocus(true);
+            QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired");
+            press(SDL_CONTROLLER_BUTTON_START);
+        } else QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, center(settingsButton));
+        auto* rail = root->findChild<QQuickItem*>("settingsCategories");
+        QTRY_VERIFY(rail && rail->hasActiveFocus());
+        settleLayout(engine, root);
+        auto* resolution = root->findChild<QQuickItem*>("resolutionRow");
+        QVERIFY(resolution);
+        auto* pane = root->findChild<QQuickItem*>("settingsContent");
+        QVERIFY(pane);
+        auto* overlayWarning = root->findChild<QQuickItem*>("steamPerformanceOverlayWarning");
+        QVERIFY(overlayWarning);
+        QCOMPARE(overlayWarning->isVisible(), gamescope);
+        if (qstrcmp(QTest::currentDataTag(), "gamescope-warning-toggle") == 0) {
+            press(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+            for (int i = 0; i < 40 && !overlayWarning->hasActiveFocus(); ++i)
+                press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+            QVERIFY(overlayWarning->hasActiveFocus());
+            QVERIFY(overlayWarning->property("checked").toBool());
+            press(SDL_CONTROLLER_BUTTON_A);
+            QVERIFY(!prefs->steamPerformanceOverlayWarning);
+            prefs->save();
+            QCOMPARE(QSettings().value("steamperformanceoverlaywarning").toBool(), false);
+            press(SDL_CONTROLLER_BUTTON_A);
+            QVERIFY(prefs->steamPerformanceOverlayWarning);
+            prefs->save();
+            return;
+        }
+        const auto capture = [&](const QString& state) {
+            const QString dir = qEnvironmentVariable("CONSOLE_UI_CAPTURE_DIR");
+            if (dir.isEmpty()) return;
+            QTest::qWait(250);
+            const auto shot = root->grabWindow();
+            QVERIFY(!shot.isNull());
+            QVERIFY(shot.save(dir + QString("/%1-%2-%3.png").arg(fullscreen ? "fullscreen" : "windowed").arg(root->width()).arg(state)));
+        };
+        auto* page = rail->parentItem();
+        QCOMPARE(page->property("desktopPreferences").toBool(), !(controller || gamescope));
+        if (controller || gamescope) {
+            navigation->notifyWindowFocus(true);
+            QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired");
+            press(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+            QTRY_COMPARE(root->activeFocusItem(), resolution);
+            capture("controller");
+            press(SDL_CONTROLLER_BUTTON_X);
+            auto* help = root->findChild<QObject*>("settingsHelpDialog");
+            QTRY_VERIFY(help && help->property("visible").toBool());
+            press(SDL_CONTROLLER_BUTTON_B);
+            QTRY_COMPARE(root->activeFocusItem(), resolution);
+            return;
+        }
+        auto* frameRate = root->findChild<QQuickItem*>("frameRateRow");
+        auto* search = root->findChild<QQuickItem*>("desktopSettingsSearch");
+        auto* results = root->findChild<QQuickItem*>("desktopSettingsResults");
+        auto* dialog = root->findChild<QObject*>("settingsHelpDialog");
+        QVERIFY(frameRate && search && results && dialog);
+        const int savedWidth = prefs->width;
+        QTest::mouseMove(root, resolution->mapToScene(QPointF(35, 15)).toPoint());
+        QTRY_COMPARE(page->property("hoverRow").value<QQuickItem*>(), resolution);
+        auto* summary = visualItem(resolution, "inlineSettingSummary");
+        QVERIFY(summary && summary->isVisible());
+        QVERIFY(!summary->property("text").toString().isEmpty());
+        capture("hover");
+        auto* combo = resolution->property("editor").value<QQuickItem*>();
+        auto* choices = combo ? combo->property("popup").value<QObject*>() : nullptr;
+        QVERIFY(choices);
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, center(combo));
+        QTRY_VERIFY(choices->property("visible").toBool());
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(!choices->property("visible").toBool());
+        QTRY_COMPARE(root->activeFocusItem(), resolution);
+        QCOMPARE(prefs->width, savedWidth);
+        QTest::keyClick(root, Qt::Key_Left);
+        QTRY_VERIFY(rail->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Tab);
+        QTRY_COMPARE(root->activeFocusItem(), resolution);
+        QTest::keyClick(root, Qt::Key_Down);
+        QTRY_COMPARE(root->activeFocusItem(), frameRate);
+        capture("focus");
+        QTest::keyClick(root, Qt::Key_Tab, Qt::ShiftModifier);
+        QTRY_COMPARE(root->activeFocusItem()->objectName(), QString("inlineMoreHelp"));
+        QTest::keyClick(root, Qt::Key_Tab);
+        QTRY_COMPARE(root->activeFocusItem(), frameRate);
+        auto* more = visualItem(resolution, "inlineMoreHelp");
+        QVERIFY(more && more->isVisible());
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, center(more));
+        QTRY_VERIFY(dialog->property("visible").toBool());
+        QCOMPARE(dialog->property("text").toString(), resolution->property("settingsHelp").toString());
+        capture("help");
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_COMPARE(root->activeFocusItem(), resolution);
+        QTest::keyClick(root, Qt::Key_F1);
+        QTRY_VERIFY(dialog->property("visible").toBool());
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_COMPARE(root->activeFocusItem(), resolution);
+
+        auto* bitrateRow = root->findChild<QQuickItem*>("bitrateRow");
+        QVERIFY(bitrateRow);
+        for (int i = 0; i < 5 && root->activeFocusItem() != bitrateRow; ++i)
+            QTest::keyClick(root, Qt::Key_Down);
+        QTRY_COMPARE(root->activeFocusItem(), bitrateRow);
+        auto* slider = bitrateRow->property("editor").value<QQuickItem*>();
+        QVERIFY(slider && slider->property("desktop").toBool());
+        const int bitrateBefore = prefs->bitrateKbps;
+        const bool automaticBefore = prefs->autoAdjustBitrate;
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                          slider->mapToScene(QPointF(slider->width() * 0.7, slider->height() * 0.75)).toPoint());
+        QTRY_VERIFY(prefs->bitrateKbps != bitrateBefore);
+        QVERIFY(!prefs->autoAdjustBitrate);
+        prefs->setProperty("bitrateKbps", bitrateBefore);
+        prefs->setProperty("autoAdjustBitrate", automaticBefore);
+
+        QTest::keyClick(root, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(search->hasActiveFocus());
+        auto type = [&](const QByteArray& text) {
+            for (char ch : text) QTest::keyClick(root, static_cast<Qt::Key>(ch == ' ' ? Qt::Key_Space : Qt::Key_A + ch - 'a'));
+        };
+        type("frametime");
+        QTRY_VERIFY(results->isVisible() && results->property("count").toInt() > 0);
+        capture("search");
+        QTest::keyClick(root, Qt::Key_Return);
+        QTRY_COMPARE(page->property("category").toInt(), 6);
+        QTRY_COMPARE(root->activeFocusItem()->property("settingsLabel").toString(), QString("Show frametime graph while streaming"));
+        QTest::keyClick(root, Qt::Key_F1);
+        QTRY_VERIFY(dialog->property("visible").toBool());
+        QVERIFY(dialog->property("text").toString().contains("Ctrl+Alt+Shift+F"));
+        capture("full-help");
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(prefs->width, savedWidth);
+        QTest::keyClick(root, Qt::Key_F, Qt::ControlModifier);
+        type("zzzzzz");
+        QTRY_COMPARE(results->property("count").toInt(), 0);
+        QTest::keyClick(root, Qt::Key_Escape);
+        QVERIFY(!results->isVisible());
+        QVERIFY(search->hasActiveFocus());
+        const bool vrrBefore = prefs->enableVrr;
+        prefs->setProperty("enableVrr", true);
+        type("buffer allowance");
+        QTRY_VERIFY(results->property("count").toInt() > 0);
+        QTest::keyClick(root, Qt::Key_Return);
+        auto* spin = root->findChild<QQuickItem*>("vrrBuffer");
+        QTRY_VERIFY(spin && spin->isVisible() && spin->property("desktopControl").toBool());
+        QTRY_COMPARE(root->activeFocusItem(), spin->property("settingsRowHost").value<QQuickItem*>());
+        settleLayout(engine, root);
+        auto* input = spin->property("contentItem").value<QQuickItem*>();
+        QVERIFY(input);
+        QTRY_VERIFY(pane->contains(input->mapToItem(pane, input->boundingRect().center())));
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, center(input));
+        QTRY_VERIFY(input->hasActiveFocus() || spin->hasActiveFocus());
+        const int bufferValue = spin->property("value").toInt();
+        QTest::keyClick(root, Qt::Key_Left);
+        QTest::keyClick(root, Qt::Key_Right);
+        QCOMPARE(spin->property("value").toInt(), bufferValue);
+        QTest::keyClick(root, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(search->hasActiveFocus());
+        prefs->setProperty("enableVrr", vrrBefore);
+        // Selecting a search result must show the live disabled proxy and its
+        // explanation. Merely browsing it must leave the preference untouched.
+        const bool vsyncBefore = prefs->enableVsync;
+        prefs->setProperty("enableVsync", false);
+        type("frame pacing");
+        QTRY_VERIFY(results->property("count").toInt() > 0);
+        QTest::keyClick(root, Qt::Key_Return);
+        QTRY_VERIFY(root->activeFocusItem()->property("disabledSettingProxy").toBool());
+        QVERIFY(root->activeFocusItem()->property("settingsHelp").toString().contains("V-Sync"));
+        QTest::keyClick(root, Qt::Key_Return);
+        QTRY_VERIFY(dialog->property("visible").toBool());
+        QVERIFY(!prefs->enableVsync);
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(root->activeFocusItem()->property("disabledSettingProxy").toBool());
+        prefs->setProperty("enableVsync", vsyncBefore);
+        auto* done = root->findChild<QQuickItem*>("desktopSettingsDone");
+        QVERIFY(done);
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, center(done));
+        QTRY_VERIFY(!root->findChild<QQuickItem*>("settingsCategories") || !root->findChild<QQuickItem*>("settingsCategories")->isVisible());
+    }
+
+    void benqDockUsesMoreHelp() {
+        QScopedValueRollback<bool> enabledVrr(prefs->enableVrr, true);
+        QScopedValueRollback<bool> enabledVsync(prefs->enableVsync, true);
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        const auto directory = QUrl::fromLocalFile(QStringLiteral(CONSOLE_GUI_PATH) + "/");
+        const QByteArray wrapper = R"(
+import QtQuick 2.9
+import QtQuick.Controls 2.5
+import SystemProperties 1.0
+import "." as Views
+ApplicationWindow {
+    visible: true; width: 1280; height: 800
+    property bool pollingActive: false
+    Component.onCompleted: SystemProperties.mockGr10State = SystemProperties.Gr10NeedsHelper
+    Item { id: stackView; property bool focusViewAfterDialog: false }
+    Views.SettingsView { objectName: "dockSettings"; anchors.fill: parent }
+}
+)";
+        engine.loadData(wrapper, directory.resolved(QUrl("DockSettingsTest.qml")));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        auto* settings = root->findChild<QQuickItem*>("dockSettings");
+        auto* dock = root->findChild<QQuickItem*>("benqGr10VrrRestart");
+        auto* dialog = root->findChild<QObject*>("settingsHelpDialog");
+        QVERIFY(settings && dock && dialog);
+        QVERIFY(settings->setProperty("desktopPreferences", false));
+        root->requestActivate();
+        QTRY_VERIFY(dock->isVisible());
+        dock->forceActiveFocus();
+        QTRY_VERIFY(settings->property("helpDialogOnly").toBool());
+        QVERIFY(QMetaObject::invokeMethod(settings, "optionsAction"));
+        QTRY_VERIFY(dialog->property("visible").toBool());
+        QVERIFY(dialog->property("text").toString().contains("Install or update the SteamOS GR10 recovery helper"));
+    }
+
     void settingsCategoriesAndFocus() {
         QQmlApplicationEngine engine;
         engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
@@ -840,24 +2412,24 @@ private slots:
         if (!capture.isEmpty()) QVERIFY(root->grabWindow().save(capture+"/pcs.png"));
         QTest::keyClick(root,Qt::Key_Return);
         QTRY_VERIFY(root->findChild<QQuickItem*>("gameShelf"));
-        auto* shelf=root->findChild<QQuickItem*>("gameShelf");
-        QTRY_VERIFY(shelf->isVisible());
+        const QPointer<QQuickItem> shelf(root->findChild<QQuickItem*>("gameShelf"));
+        QTRY_VERIFY(shelf && shelf->isVisible());
         QKeyEvent settingsPress(QEvent::KeyPress,Qt::Key_Hangup,Qt::NoModifier);
         QCoreApplication::sendEvent(root,&settingsPress);
         QKeyEvent settingsRelease(QEvent::KeyRelease,Qt::Key_Hangup,Qt::NoModifier);
         QCoreApplication::sendEvent(root,&settingsRelease);
-        auto* categories=root->findChild<QQuickItem*>("settingsCategories");
+        const QPointer<QQuickItem> categories(root->findChild<QQuickItem*>("settingsCategories"));
         QTRY_VERIFY(categories && categories->isVisible());
         QTest::qWait(60);
         if (!capture.isEmpty()) QVERIFY(root->grabWindow().save(capture+"/settings-main.png"));
         QTest::keyClick(root,Qt::Key_Escape);
-        QTRY_VERIFY(shelf->isVisible());
+        QTRY_VERIFY(shelf && shelf->isVisible());
         QTest::keyClick(root,Qt::Key_Menu);
         auto* play=root->findChild<QQuickItem*>("gamePlayButton");
         QTRY_VERIFY(play && play->hasActiveFocus());
         QTest::keyClick(root,Qt::Key_Menu);
-        QTRY_VERIFY(shelf->hasActiveFocus());
-        QVERIFY(!categories->isVisible());
+        QTRY_VERIFY(shelf && shelf->hasActiveFocus());
+        QTRY_VERIFY(!categories || !categories->isVisible());
         QTest::keyClick(root,Qt::Key_Menu);
         QTRY_VERIFY(play->hasActiveFocus());
         for (int i=0;i<10;++i) QTest::keyClick(root,Qt::Key_Down);
@@ -865,7 +2437,7 @@ private slots:
         QVERIFY(lastAction != play);
         QTest::keyClick(root,Qt::Key_Down); QCOMPARE(root->activeFocusItem(),lastAction);
         QTest::keyClick(root,Qt::Key_Escape);
-        QTRY_VERIFY(shelf->hasActiveFocus());
+        QTRY_VERIFY(shelf && shelf->hasActiveFocus());
         QTest::keyClick(root,Qt::Key_Menu);
         for (const QSize size : {QSize(800,500),QSize(1280,720),QSize(1920,1080),QSize(3840,2160)}) {
             root->resize(size);
@@ -907,6 +2479,64 @@ private slots:
         QTRY_VERIFY(error->property("opened").toBool());
         if (!capture.isEmpty()) QVERIFY(root->grabWindow().save(capture+"/error.png"));
         QVERIFY(QMetaObject::invokeMethod(error,"reject"));
+    }
+    void settingsBackReturnsToRememberedLibraryFromPcs() {
+        prefs->uiLastHostUuid.clear();
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        QVERIFY(root);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        navigation->notifyWindowFocus(true);
+        QVERIFY(QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired"));
+        const auto press = [&](Uint8 code) { button(SDL_CONTROLLERBUTTONDOWN, code); button(SDL_CONTROLLERBUTTONUP, code); };
+
+        auto* pcs = root->findChild<QQuickItem*>("Computers");
+        QTRY_VERIFY(pcs && pcs->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(!root->property("selectedHostName").toString().isEmpty());
+        const QString host = root->property("selectedHostName").toString();
+        const auto libraryFocused = [&] {
+            for (auto* item = root->activeFocusItem(); item; item = item->parentItem()) {
+                if (item->objectName() == host) return true;
+            }
+            return false;
+        };
+        QTRY_VERIFY(libraryFocused());
+
+        QVERIFY(QMetaObject::invokeMethod(root, "focusNavigation"));
+        const auto focusedText = [&] {
+            auto* focused = root->activeFocusItem();
+            return focused ? focused->property("text").toString() : QString();
+        };
+        QCOMPARE(focusedText(), QString("Home"));
+        press(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+        QTRY_COMPARE(focusedText(), QString("Settings"));
+        press(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+        QTRY_COMPARE(focusedText(), QString("PCs"));
+        press(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        QTRY_VERIFY(libraryFocused());
+
+        const auto settingsFocused = [&] {
+            auto* categories = root->findChild<QQuickItem*>("settingsCategories");
+            return categories && categories->hasActiveFocus();
+        };
+        press(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+        QTRY_VERIFY(settingsFocused());
+        press(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+        QTRY_VERIFY(pcs->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+        QTRY_VERIFY(settingsFocused());
+        const QPointer<QQuickItem> categories(root->findChild<QQuickItem*>("settingsCategories"));
+        press(SDL_CONTROLLER_BUTTON_B);
+        QTRY_COMPARE(root->property("selectedHostName").toString(), host);
+        QTRY_VERIFY(libraryFocused());
+        QTRY_VERIFY(!categories || !categories->isVisible());
     }
     void settingsControllerBrowseEditAndReturn() {
         QQmlApplicationEngine engine;
@@ -1035,6 +2665,14 @@ private slots:
         auto* edit=root->findChild<QObject*>("settingsValueEditor"); QVERIFY(edit);
         QTRY_VERIFY(edit->property("visible").toBool());
         const double oldValue=edit->property("pendingValue").toDouble();
+        // Accepting an unchanged suggestion keeps automatic adjustment active.
+        prefs->setProperty("autoAdjustBitrate", true);
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(!edit->property("visible").toBool());
+        QVERIFY(prefs->autoAdjustBitrate);
+        QTRY_COMPARE(root->activeFocusItem(), bitrateRow);
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(edit->property("visible").toBool());
         captureState("range-editor");
         press(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
         QVERIFY(edit->property("pendingValue").toDouble()>oldValue);
@@ -1141,11 +2779,30 @@ private slots:
         QTest::keyClick(root,Qt::Key_Escape);
         QTRY_VERIFY(!edit->property("visible").toBool());
         QTRY_COMPARE(root->activeFocusItem(),numberRow);
-        press(SDL_CONTROLLER_BUTTON_X);
-        auto* help=root->findChild<QObject*>("settingsHelpDialog"); QVERIFY(help);
-        QTRY_VERIFY(help->property("visible").toBool());
-        press(SDL_CONTROLLER_BUTTON_B); QTRY_VERIFY(!help->property("visible").toBool());
-        QTRY_COMPARE(root->activeFocusItem(),numberRow);
+        auto* latencyRow = root->findChild<QQuickItem*>("ultraLowLatencyVrr");
+        auto* help = root->findChild<QObject*>("settingsHelpDialog");
+        QVERIFY(latencyRow && help);
+        for (const QSize size : {QSize(800, 500), QSize(1280, 720)}) {
+            root->resize(size);
+            settleLayout(engine, root);
+            latencyRow->forceActiveFocus();
+            press(SDL_CONTROLLER_BUTTON_X);
+            QTRY_VERIFY(help->property("opened").toBool());
+            QVERIFY(help->property("text").toString().contains("Latency savings depend on the display"));
+
+            auto* background = help->property("background").value<QQuickItem*>();
+            auto* message = visualItem(root->contentItem(), "messageScroll");
+            QVERIFY(background && message);
+            const QPointF center = background->mapToScene(QPointF(background->width() / 2, background->height() / 2));
+            QVERIFY(QLineF(center, QPointF(size.width() / 2, size.height() / 2)).length() <= 1);
+            QVERIFY(background->height() < size.height());
+            QVERIFY(qAbs(message->width() - help->property("availableWidth").toReal()) <= 1);
+            captureState(QString("latency-more-help-%1").arg(size.width()));
+
+            press(SDL_CONTROLLER_BUTTON_B);
+            QTRY_VERIFY(!help->property("visible").toBool());
+            QTRY_COMPARE(root->activeFocusItem(), latencyRow);
+        }
         QVERIFY(!navigation->currentUiNavMode());
         auto* resetRow=root->findChild<QQuickItem*>("resetBitrateRow"); QVERIFY(resetRow && resetRow->isVisible());
         resetRow->forceActiveFocus(); press(SDL_CONTROLLER_BUTTON_A);
@@ -1187,6 +2844,52 @@ private slots:
         QCOMPARE(snapshot(), disabledSnapshot);
         press(SDL_CONTROLLER_BUTTON_DPAD_UP); QCOMPARE(root->activeFocusItem(),vsyncRow);
         press(SDL_CONTROLLER_BUTTON_A); QVERIFY(prefs->enableVsync);
+#ifdef Q_OS_WIN
+        QQuickItem* vrrSetting = nullptr;
+        for (auto* item : root->findChildren<QQuickItem*>()) {
+            if (item->isVisible() && item->property("settingsLabel").toString() == "VRR") {
+                vrrSetting = item;
+                break;
+            }
+        }
+        QVERIFY(vrrSetting);
+        auto* frameRateRow = root->findChild<QQuickItem*>("frameRateRow");
+        QVERIFY(frameRateRow);
+        auto* frameRate = frameRateRow->property("editor").value<QObject*>();
+        QVERIFY(frameRate);
+        const int savedFps = prefs->fps;
+        const int savedBitrate = prefs->bitrateKbps;
+        prefs->setProperty("fps", 116);
+        vrrSetting->forceActiveFocus();
+        press(SDL_CONTROLLER_BUTTON_A);
+        QVERIFY(!prefs->enableVrr);
+        QCOMPARE(prefs->fps, 120);
+        QCOMPARE(frameRate->property("currentText").toString(), QString("120 FPS"));
+        press(SDL_CONTROLLER_BUTTON_A);
+        QVERIFY(prefs->enableVrr);
+        QCOMPARE(prefs->fps, 116);
+        QCOMPARE(frameRate->property("currentText").toString(), QString("116 FPS"));
+        prefs->setProperty("fps", 100);
+        press(SDL_CONTROLLER_BUTTON_A);
+        QCOMPARE(prefs->fps, 100);
+        press(SDL_CONTROLLER_BUTTON_A);
+        QCOMPARE(frameRate->property("currentText").toString(), QString("100 FPS (Low-latency VRR)"));
+        prefs->setProperty("fps", 120);
+        auto* ultraLowLatency = root->findChild<QQuickItem*>("ultraLowLatencyVrr");
+        QVERIFY(ultraLowLatency);
+        ultraLowLatency->forceActiveFocus();
+        press(SDL_CONTROLLER_BUTTON_A);
+        QVERIFY(prefs->ultraLowLatencyVrr);
+        QCOMPARE(frameRate->property("fpsLimit").toInt(), 1);
+        QCOMPARE(frameRate->property("currentText").toString(), QString("116 FPS"));
+        QCOMPARE(prefs->fps, 116);
+        press(SDL_CONTROLLER_BUTTON_A);
+        QVERIFY(!prefs->ultraLowLatencyVrr);
+        QCOMPARE(frameRate->property("fpsLimit").toInt(), 0);
+        QCOMPARE(frameRate->property("currentText").toString(), QString("116 FPS"));
+        prefs->setProperty("fps", savedFps);
+        prefs->setProperty("bitrateKbps", savedBitrate);
+#endif
         page->setProperty("category",4); rail->forceActiveFocus(); QTest::qWait(30);
         auto* motion=root->findChild<QQuickItem*>("reduceMotionRow"); QVERIFY(motion && motion->isVisible());
         const bool previousMotion=prefs->uiReducedMotion;
@@ -1204,7 +2907,15 @@ private slots:
         prefs->swapFaceButtons=true;
         press(SDL_CONTROLLER_BUTTON_B); QVERIFY(!rail->hasActiveFocus());
         press(SDL_CONTROLLER_BUTTON_A); QVERIFY(rail->hasActiveFocus());
-        press(SDL_CONTROLLER_BUTTON_A); QTRY_VERIFY(!rail->isVisible());
+        // StackView owns the Settings page and can destroy it during Back.
+        const QPointer<QQuickItem> settingsRail(rail);
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(!settingsRail || !settingsRail->isVisible());
+        const auto hostsVisible = [root] {
+            auto* hosts = root->findChild<QQuickItem*>("Computers");
+            return hosts && hosts->isVisible();
+        };
+        QTRY_VERIFY(hostsVisible());
         prefs->swapFaceButtons=false;
         prefs->uiDisplayMode=savedUiMode;
         navigation->notifyWindowFocus(false);
@@ -1293,7 +3004,9 @@ private slots:
         navigation->notifyWindowFocus(true);
         QVERIFY(QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired"));
         const auto press=[&](Uint8 code) { button(SDL_CONTROLLERBUTTONDOWN,code); button(SDL_CONTROLLERBUTTONUP,code); };
-        auto* add=root->findChild<QQuickItem*>("addPcTile"); QVERIFY(add); add->forceActiveFocus();
+        const QPointer<QQuickItem> add(root->findChild<QQuickItem*>("addPcTile"));
+        QVERIFY(add);
+        add->forceActiveFocus();
         press(SDL_CONTROLLER_BUTTON_DPAD_LEFT); press(SDL_CONTROLLER_BUTTON_A);
         auto* shelf=root->findChild<QQuickItem*>("gameShelf"); QTRY_VERIFY(shelf && shelf->isVisible());
         auto* page=shelf->parentItem(); while(page && !page->property("appModel").isValid()) page=page->parentItem(); QVERIFY(page);
@@ -1301,8 +3014,8 @@ private slots:
         model->setProperty("appListLoading",true);
         for(int id : QList<int>(model->ids)) model->removeApp(id);
         QTRY_VERIFY(!page->property("hasGames").toBool());
-        auto* choose=root->findChild<QQuickItem*>("emptyLibraryChoosePc"); QVERIFY(choose);
-        QTRY_VERIFY(choose->hasActiveFocus());
+        const QPointer<QQuickItem> choose(root->findChild<QQuickItem*>("emptyLibraryChoosePc"));
+        QTRY_VERIFY(choose && choose->hasActiveFocus());
         QCOMPARE(page->property("primaryVerb").toString(),QString("Choose PC"));
         auto* emptySleep = root->findChild<QQuickItem*>("emptyHostSleepAction"); QVERIFY(emptySleep);
         // Expose the optional host capability without performing a power action.
@@ -1315,6 +3028,7 @@ private slots:
         QTest::keyClick(root, Qt::Key_Escape);
         QTRY_VERIFY(!sleepConfirmation->property("visible").toBool());
         emptySleep->setProperty("visible", false);
+        QVERIFY(choose);
         choose->forceActiveFocus();
         auto* title=root->findChild<QObject*>("emptyLibraryTitle"); QVERIFY(title);
         QTRY_COMPARE(title->property("text").toString(),QString::fromUtf8("Loading games…"));
@@ -1332,9 +3046,10 @@ private slots:
         press(SDL_CONTROLLER_BUTTON_X); QTRY_VERIFY(page->property("detailsExpanded").toBool());
         press(SDL_CONTROLLER_BUTTON_X); QTRY_VERIFY(!page->property("detailsExpanded").toBool());
         QTRY_VERIFY(shelf->hasActiveFocus());
-        model->removeApp(2); QTRY_VERIFY(choose->hasActiveFocus());
-        press(SDL_CONTROLLER_BUTTON_A); QTRY_VERIFY(!choose->isVisible());
-        QVERIFY(root->findChild<QQuickItem*>("addPcTile")->isVisible());
+        model->removeApp(2); QTRY_VERIFY(choose && choose->hasActiveFocus());
+        press(SDL_CONTROLLER_BUTTON_A);
+        QTRY_VERIFY(!choose || !choose->isVisible());
+        QTRY_VERIFY(add && add->isVisible());
         navigation->notifyWindowFocus(false);
     }
     void desktopLaunchWithoutControllerAndControllerHotplug() {
@@ -1363,7 +3078,7 @@ private slots:
         QCOMPARE(navigation->connectedGamepads(), 0);
         QCOMPARE(navigation->inputMethod(), QString("keyboard"));
         QCOMPARE(navigation->controllerFamily(), QString("xbox"));
-        prefs->uiControllerFullscreen = true;
+        prefs->uiControllerFullscreen = false;
         prefs->uiDisplayMode = StreamingPreferences::UI_WINDOWED;
         prefs->uiLastHostUuid.clear();
         QQmlApplicationEngine engine;
@@ -1373,11 +3088,21 @@ private slots:
         engine.load(QUrl("qrc:/gui/main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first()); QVERIFY(root);
-        root->requestActivate();
+        // Let the launcher activate itself at startup without a controller.
         QTRY_COMPARE(QGuiApplication::focusWindow(), root);
         QTRY_COMPARE(root->visibility(), QWindow::Windowed);
+        QVERIFY(root->property("compactDesktop").toBool());
+        QCOMPARE(root->property("uiScale").toReal(), 0.75);
         QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, QPoint(5, 5));
         QCOMPARE(root->visibility(), QWindow::Windowed);
+#ifdef Q_OS_WIN
+        // Leave the launcher visible in the background. Its own timer must
+        // see the hotplug and activate it even with automatic fullscreen off.
+        window.requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), &window);
+        QVERIFY(!navigation->m_HasFocus);
+        QVERIFY(navigation->m_PollingTimer->isActive());
+#endif
         for (int i = 0; i < 2; ++i) {
             const int index = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER,
                 SDL_CONTROLLER_AXIS_MAX, SDL_CONTROLLER_BUTTON_MAX, 0);
@@ -1385,9 +3110,27 @@ private slots:
             auto* joystick = SDL_JoystickOpen(index); QVERIFY(joystick);
             virtualControllers.append(joystick);
         }
+#ifdef Q_OS_WIN
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        QCOMPARE(root->visibility(), QWindow::Windowed);
+#else
         QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired");
+#endif
         QTRY_COMPARE(navigation->connectedGamepads(), 2);
+#ifdef Q_OS_WIN
+        window.requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), &window);
+        button(SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_A);
+        button(SDL_CONTROLLERBUTTONUP, SDL_CONTROLLER_BUTTON_A);
+        QVERIFY(window.keys.isEmpty());
+        QCOMPARE(QGuiApplication::focusWindow(), &window);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+#endif
+        prefs->uiControllerFullscreen = true;
+        emit prefs->uiControllerFullscreenChanged();
         QTRY_COMPARE(root->visibility(), QWindow::FullScreen);
+        QVERIFY(!root->property("compactDesktop").toBool());
         QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, QPoint(5, 5));
         QTest::qWait(20);
         QCOMPARE(root->visibility(), QWindow::FullScreen);
@@ -1400,5 +3143,6 @@ private slots:
         SDL_Quit();
     }
 };
+
 QTEST_MAIN(ControllerNavigationTest)
 #include "tst_controllernavigation.moc"

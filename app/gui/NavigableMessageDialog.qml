@@ -8,6 +8,12 @@ NavigableDialog {
     id: dialog
     tabNavigation: false
 
+    property int preferredMessageWidth: 496
+    readonly property real overlayWidth: Overlay.overlay ? Overlay.overlay.width : 800
+    readonly property real overlayHeight: Overlay.overlay ? Overlay.overlay.height : 720
+    width: Math.min(Style.px(preferredMessageWidth, hostWindow) + leftPadding + rightPadding,
+                    overlayWidth - Style.px(32, hostWindow))
+
     property alias text: dialogLabel.dialogText
     property alias showSpinner: dialogSpinner.visible
     property alias imageSrc: dialogImage.source
@@ -19,13 +25,7 @@ NavigableDialog {
     property string rejectText: ""
     property int initialFocusButton: Dialog.NoButton
 
-    onOpened: {
-        // Button ordering varies by platform, so select an explicit button
-        // when the dialog has a preferred action.
-        var focusButton = initialFocusButton !== Dialog.NoButton ?
-                    dialogButtonBox.standardButton(initialFocusButton) : null
-        if (!focusButton && (standardButtons & Dialog.No)) focusButton = dialogButtonBox.standardButton(Dialog.No)
-        if (!focusButton && (standardButtons & Dialog.Cancel)) focusButton = dialogButtonBox.standardButton(Dialog.Cancel)
+    onAboutToShow: {
         if (acceptText.length) {
             var accept = dialogButtonBox.standardButton(Dialog.Yes) || dialogButtonBox.standardButton(Dialog.Ok)
             if (accept) accept.text = acceptText
@@ -34,6 +34,15 @@ NavigableDialog {
             var reject = dialogButtonBox.standardButton(Dialog.No) || dialogButtonBox.standardButton(Dialog.Cancel)
             if (reject) reject.text = rejectText
         }
+    }
+
+    onOpened: {
+        // Button ordering varies by platform, so select an explicit button
+        // when the dialog has a preferred action.
+        var focusButton = initialFocusButton !== Dialog.NoButton ?
+                    dialogButtonBox.standardButton(initialFocusButton) : null
+        if (!focusButton && (standardButtons & Dialog.No)) focusButton = dialogButtonBox.standardButton(Dialog.No)
+        if (!focusButton && (standardButtons & Dialog.Cancel)) focusButton = dialogButtonBox.standardButton(Dialog.Cancel)
         if (!focusButton && dialogButtonBox.count > 0) {
             focusButton = dialogButtonBox.itemAt(dialogButtonBox.count - 1)
         }
@@ -42,7 +51,7 @@ NavigableDialog {
         }
     }
 
-    RowLayout {
+    contentItem: RowLayout {
         spacing: Style.px(24, dialog.hostWindow)
 
         BusyIndicator {
@@ -66,13 +75,25 @@ NavigableDialog {
 
         ScrollView {
             id: messageScroll
-            Layout.preferredWidth: Math.max(240, Math.min(Style.px(496, dialog.hostWindow), (Overlay.overlay ? Overlay.overlay.width : 800) - 2 * dialog.padding))
-            Layout.preferredHeight: Math.min(dialogLabel.implicitHeight, Math.max(120, (Overlay.overlay ? Overlay.overlay.height : 720) - Style.px(240, dialog.hostWindow)))
+            objectName: "messageScroll"
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            Layout.preferredHeight: Math.min(dialogLabel.implicitHeight, Math.max(0,
+                dialog.overlayHeight - Style.px(48, dialog.hostWindow) -
+                dialog.implicitHeaderHeight - dialog.implicitFooterHeight - dialog.topPadding - dialog.bottomPadding))
             clip: true
+            // A fixed gutter keeps line wrapping stable when the scroll bar appears.
+            rightPadding: Style.px(16, dialog.hostWindow)
+            contentWidth: availableWidth
+            contentHeight: dialogLabel.implicitHeight
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
             ConsoleText {
                 property string dialogText
                 id: dialogLabel
+                objectName: "dialogMessage"
                 width: messageScroll.availableWidth
+                lineHeight: 1.2
                 text: dialogText + ((helpText && (standardButtons & Dialog.Help)) ? (helpTextSeparator + helpText) : "")
                 wrapMode: Text.Wrap
                 activeFocusOnTab: implicitHeight > messageScroll.height
@@ -95,6 +116,8 @@ NavigableDialog {
 
             Keys.onRightPressed: nextItemInFocusChain(true).forceActiveFocus(Qt.TabFocus)
             Keys.onLeftPressed: nextItemInFocusChain(false).forceActiveFocus(Qt.TabFocus)
+            Keys.onUpPressed: messageScroll.ScrollBar.vertical.decrease()
+            Keys.onDownPressed: messageScroll.ScrollBar.vertical.increase()
         }
 
         onHelpRequested: {

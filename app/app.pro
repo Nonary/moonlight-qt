@@ -1,4 +1,5 @@
 QT += core quick network quickcontrols2 svg
+win32:greaterThan(QT_MAJOR_VERSION, 5): QT += gui-private
 CONFIG += c++17
 
 unix:!macx {
@@ -35,6 +36,10 @@ DEFINES += QT_DEPRECATED_WARNINGS
 # You can also select to disable deprecated APIs only up to a certain version of Qt.
 DEFINES += QT_DISABLE_DEPRECATED_BEFORE=0x060000    # disables all the APIs deprecated before Qt 6.0.0
 
+!isEmpty(MOONLIGHT_PACKAGE_SOURCE) {
+    DEFINES += MOONLIGHT_PACKAGE_SOURCE=\\\"$$MOONLIGHT_PACKAGE_SOURCE\\\"
+}
+
 BASE_VERSION = $$cat(version.txt)
 MOONLIGHT_VERSION = $$(CI_VERSION)
 isEmpty(MOONLIGHT_VERSION) {
@@ -70,6 +75,10 @@ macx:!disable-prebuilts {
 unix:if(!macx|disable-prebuilts) {
     CONFIG += link_pkgconfig
     PKGCONFIG += openssl sdl2 SDL2_ttf
+    linux:packagesExist(alsa) {
+        PKGCONFIG += alsa
+        DEFINES += HAVE_DUALSENSE_ALSA
+    }
 
     # We have our own optimized libopus.a for Steam Link
     if(!config_SL|disable-prebuilts) {
@@ -233,6 +242,7 @@ HEADERS += \
     streaming/video/videothreadpriority.h \
     streaming/video/timinggraph.h \
     streaming/input/dualsensehid.h \
+    streaming/input/dualsensebtaudio.h \
     streaming/input/steamcontroller/steamcontrollerprotocol.h \
     streaming/input/steamcontroller/steamcontrollerattributes.h \
     streaming/input/steamcontroller/steamcontrollercore.h \
@@ -268,6 +278,7 @@ HEADERS += \
     cli/startstream.h \
     settings/streamingpreferences.h \
     settings/vrrtimingoptions.h \
+    diagnostics/asynclogwriter.h \
     diagnostics/diagnosticcapture.h \
     diagnostics/gputrace.h \
     diagnostics/diagnosticzip.h \
@@ -333,6 +344,7 @@ ffmpeg {
         streaming/video/ffmpeg-renderers/pacer/vrr/vrrtypes.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/inputbuffer.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/inputgoalbuffer.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/intervalscore.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/phasetrajectory.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/presentationtiming.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/prediction.h \
@@ -440,6 +452,9 @@ libplacebo {
         streaming/video/ffmpeg-renderers/plvkpresentation.h \
         streaming/video/ffmpeg-renderers/plvkswapchain.h
     linux {
+        # Granite builds against its own Vulkan headers in the PyroWave
+        # subproject. Use the package's libplacebo headers only here.
+        !isEmpty(MOONLIGHT_VULKAN_INCLUDE): INCLUDEPATH += $$MOONLIGHT_VULKAN_INCLUDE
         SOURCES += streaming/video/ffmpeg-renderers/vulkantiming.cpp
         HEADERS += streaming/video/ffmpeg-renderers/vulkantiming.h
     }
@@ -734,6 +749,15 @@ unix:!macx: {
     appstream.path = $$PREFIX/$$DATADIR/metainfo/
 
     INSTALLS += target desktop icons appstream
+    linux {
+        gr10Recovery.files = ../scripts/steamos/gr10-vrr/install.sh \
+                             ../scripts/steamos/gr10-vrr/gr10-preflight.py \
+                             ../scripts/steamos/gr10-vrr/gr10-vrr-reset \
+                             ../scripts/steamos/gr10-vrr/benq-gr10-vrr.socket \
+                             ../scripts/steamos/gr10-vrr/benq-gr10-vrr@.service
+        gr10Recovery.path = $$PREFIX/$$DATADIR/moonlight/gr10-vrr
+        INSTALLS += gr10Recovery
+    }
 }
 win32 {
     RC_ICONS = moonlight.ico

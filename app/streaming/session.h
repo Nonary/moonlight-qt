@@ -3,6 +3,8 @@
 #include <QSemaphore>
 #include <QQuickWindow>
 
+class QLocalSocket;
+
 #include <Limelight.h>
 #include <opus_multistream.h>
 #include "settings/streamingpreferences.h"
@@ -12,6 +14,9 @@
 #include "video/overlaymanager.h"
 #include "video/clientpacingwarning.h"
 #include "diagnostics/diagnosticcapture.h"
+#if defined(Q_OS_DARWIN) && defined(HAVE_FFMPEG)
+#include "video/ffmpeg-renderers/macdisplaytiming.h"
+#endif
 #ifdef HAVE_KWIN_SCANOUT_GUARD
 #include "streaming/kwinscanoutguard.h"
 #endif
@@ -110,6 +115,9 @@ public:
     explicit Session(NvComputer* computer, NvApp& app, StreamingPreferences *preferences = nullptr);
     virtual ~Session();
 
+    Q_INVOKABLE bool recoverDockVrr(QQuickWindow* window);
+    Q_INVOKABLE void cancelDockVrrRecovery();
+    Q_INVOKABLE bool checkSteamPerformanceOverlay(QQuickWindow* window);
     Q_INVOKABLE bool initialize(QQuickWindow* qtWindow);
     Q_INVOKABLE void start();
     Q_INVOKABLE void interrupt();
@@ -146,6 +154,7 @@ public:
     void setShouldExit(bool quitHostApp = false);
 
 signals:
+    void dockVrrChecked();
     void stageStarting(QString stage);
 
     void stageFailed(QString stage, int errorCode, QString failingPorts);
@@ -162,6 +171,7 @@ signals:
     void readyForDeletion();
 
     void launchWarningsChanged();
+    void steamPerformanceOverlayChecked(bool off);
 
 private:
     void exec();
@@ -172,9 +182,14 @@ private:
 
     void emitLaunchWarning(QString text);
 
-    bool populateDecoderProperties(SDL_Window* window);
+    bool populateDecoderProperties(SDL_Window* window, int frameRate, bool probeMacUltraLowLatency = false);
 
     void snapshotPresentationSettings(SDL_Window* window);
+
+#if defined(Q_OS_DARWIN) && defined(HAVE_FFMPEG)
+    void qualifyMacUltraLowLatencyVrr();
+    bool invalidateMacUltraLowLatencyVrrIfDisplayChanged();
+#endif
 
     IAudioRenderer* createAudioRenderer(const POPUS_MULTISTREAM_CONFIGURATION opusConfig);
 
@@ -184,8 +199,8 @@ private:
 
     int getAudioRendererCapabilities(int audioConfiguration);
 
-    void getWindowDimensions(int& x, int& y,
-                             int& width, int& height);
+    int getWindowDimensions(int& x, int& y, int& width, int& height);
+    SDL_Window* createStreamWindow(int x, int y, int width, int height, Uint32 flags);
 
     void toggleFullscreen();
 
@@ -215,8 +230,7 @@ private:
                        bool* effectiveVrr = nullptr, bool smoothVrrFrameTiming = true,
                        bool gamescopeMailbox = false, int vrrLatencyMode = 0,
                        bool gamescopeRepaint = false,
-                       VrrTimingOptions vrrTimingOptions = {},
-                       bool absorbVrrMicrostutter = false);
+                       VrrTimingOptions vrrTimingOptions = {}, bool ultraLowLatencyVrr = false);
 
     static
     void clStageStarting(int stage);
@@ -275,12 +289,12 @@ private:
         bool effectiveVsync = false;
         bool enableFramePacing = false;
         bool enableVrr = false;
+        bool ultraLowLatencyVrr = false;
         int vrrLatencyMode = 0;
         VrrTimingOptions vrrTimingOptions;
         bool gamescopeMailbox = false;
         bool gamescopeRepaint = false;
         bool smoothVrrFrameTiming = true;
-        bool absorbVrrMicrostutter = false;
         int refreshRate = 0;
         StreamingPreferences::WindowMode effectiveWindowMode = StreamingPreferences::WM_WINDOWED;
         StreamingPreferences::VideoDecoderSelection decoderSelection = StreamingPreferences::VDS_AUTO;
@@ -288,8 +302,13 @@ private:
     };
 
     StreamingPreferences* m_Preferences;
+    const StreamingPreferences::StreamVideoSettings m_RequestedVideo;
     ClientPacingWarning m_ClientPacingWarning;
+    QLocalSocket* m_DockVrrSocket = nullptr;
     PresentationSettings m_PresentationSettings;
+#if defined(Q_OS_DARWIN) && defined(HAVE_FFMPEG)
+    MacDisplayTiming m_MacUltraLowLatencyTarget;
+#endif
     std::unique_ptr<DiagnosticCapture> m_DiagnosticCapture;
 #ifdef HAVE_KWIN_SCANOUT_GUARD
     std::unique_ptr<KWinScanoutGuard> m_ScanoutGuard;

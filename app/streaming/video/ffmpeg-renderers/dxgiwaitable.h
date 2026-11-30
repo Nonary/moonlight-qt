@@ -8,13 +8,21 @@
 // worker acquires/consumes a permit; interruption is safe on the UI/owner thread.
 namespace DxgiWaitable {
 constexpr unsigned MaximumFrameLatency = 2;
-inline bool compositionRequested(bool vrr, const char* overrideValue)
+constexpr uint64_t AdmissionTimeoutUs = 50000;
+inline bool compositionRequested(bool vrr, int streamFps, int displayHz, const char* overrideValue)
 {
-    return vrr && overrideValue && std::strcmp(overrideValue, "1") == 0;
+    if (!vrr) return false;
+    if (overrideValue && std::strcmp(overrideValue, "0") == 0) return false;
+    if (overrideValue && std::strcmp(overrideValue, "1") == 0) return true;
+    return streamFps > 0 && streamFps < displayHz;
 }
-constexpr bool requested(bool vrr, bool vsync, bool testOnly, bool composition)
+constexpr bool eligible(bool vrr, bool vsync, bool testOnly)
 {
-    return vrr && vsync && !testOnly && !composition;
+    return vrr && vsync && !testOnly;
+}
+constexpr bool useAdmission(bool waitableCreated, bool compositionActive)
+{
+    return waitableCreated && !compositionActive;
 }
 enum class Status { Admitted, Interrupted, Timeout, Failed };
 enum class Wake { Signalled, Timeout, Failed };
@@ -41,7 +49,7 @@ public:
             if (interrupted(expected)) return Status::Interrupted;
             if (m_Held) return Status::Admitted;
             const auto now = clock();
-            if (now < start || now - start >= 50000) return Status::Timeout;
+            if (now < start || now - start >= AdmissionTimeoutUs) return Status::Timeout;
             const auto wake = wait(1); // Never hold presentation/decode locks here.
             if (wake == Wake::Failed) return Status::Failed;
             if (wake == Wake::Signalled) {

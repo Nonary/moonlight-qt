@@ -1340,13 +1340,10 @@ and covers 4:2:0/4:4:4 and R8/R16. Windows runtime performance is unverified.
 moonlight-common-c asks for an 8192-packet receive buffer on PyroWave video
 sockets. Linux silently clamps SO_RCVBUF to `net.core.rmem_max` (208 KB by
 default on SteamOS), and the kernel drops packets that overflow it; the library
-logs a warning when the buffer falls short. `NetworkBuffers` reads the limit:
-Settings shows a warning under the PyroWave codec options with a button that
-runs `pkexec` on the host (through `distrobox-host-exec`/`host-spawn` inside a
-container) to set 32 MB now and in `/etc/sysctl.d/60-moonlight-pyrowave.conf`,
-plus a copyable command. Flatpak builds cannot run host commands, so they offer
-only the command. Launching a PyroWave stream with the low limit adds a launch
-warning.
+logs a warning when the buffer falls short. The Linux settings and launch
+warning introduced in `6a7bfd90` offered to raise the limit to 32 MB. That
+workaround has been removed from Moonlight. The common library still requests
+its normal socket receive buffer.
 
 On Windows the same `NetworkBuffers` checks the receive rings of every
 connected wired adapter (2026-09-26): the standard NDIS `*ReceiveBuffers` and
@@ -1432,14 +1429,14 @@ Calibration (2026-10-02, reviewed against client `92119295` and host
 `6d8fc5ac` plus these changes) requires an online paired PyroWave host advertising
 UDP probe v1 and wire budget v1. Calibrate PyroWave opens a two-step modal card.
 Step one selects the host and bitrate target and runs only the bandwidth test.
-The calibration host dropdown uses `ComputerModel.onlineHosts`, a snapshot of
-hosts whose current discovery state is `CS_ONLINE`; unknown/offline hosts are
-hidden without modifying saved computers, pairings, or cached app lists. Online
-hosts remain listed even with no apps. `CalibrationHostSelection.qml` preserves
-selection by UUID across discovery refreshes and renames; a disappeared selection
-falls back to the first online host, or clears when none remain. Loss of the tested
-host invalidates its results and requests cancellation of an active calibration;
-returning online requires a fresh test before continuing or applying results.
+The calibration host dropdown uses `ComputerModel.calibrationHosts`. Discovery must
+confirm that the host is online, paired and idle and advertises PyroWave and the
+calibration protocol. Selection follows the host UUID across refreshes and
+renames. Loss of eligibility cancels the test and invalidates its results.
+The decoder uses the bandwidth measured for the selected host and target.
+Selecting a result shows its measurements. Apply format saves the tested video
+settings and packet speed and switches bitrate to manual. Use Default restores
+automatic bitrate adjustment.
 The UDP handshake receives the sender port from progressive HTTPS headers and
 sends its token from the receiving socket. Some handshake-v1 hosts send the
 complete probe XML with `Connection: close` but retain the HTTP socket. For this

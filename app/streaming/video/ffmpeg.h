@@ -37,6 +37,9 @@ public:
     virtual bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info) override;
 
     virtual IFFmpegRenderer* getBackendRenderer();
+#ifdef Q_OS_DARWIN
+    bool probeUltraLowLatencyVrr() const;
+#endif
 
 private:
     enum class TestMode {
@@ -64,6 +67,7 @@ private:
     bool finishRenderInitialization(PDECODER_PARAMETERS params);
 
     void stringifyVideoStats(VIDEO_STATS& stats, char* output, int length, bool detailed = false);
+    void stringifyVideoStatsBody(VIDEO_STATS& stats, char* output, int length, bool detailed);
 
     void logVideoStats(VIDEO_STATS& stats, const char* title);
 

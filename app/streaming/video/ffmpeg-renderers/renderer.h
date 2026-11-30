@@ -3,6 +3,7 @@
 #include "SDL_compat.h"
 
 #include <array>
+#include <functional>
 
 #include "streaming/video/decoder.h"
 #include "streaming/video/overlaymanager.h"
@@ -142,6 +143,9 @@ class IPyroWaveSurfacePool;
 class IPyroWaveVulkanPool;
 
 class GpuTrace;
+struct VrrPresentFeedback;
+using CapturePresentObserver = std::function<void(const VrrPresentFeedback&)>;
+
 class IFFmpegRenderer : public Overlay::IOverlayRenderer {
 public:
     enum class RendererType {
@@ -165,6 +169,12 @@ public:
     virtual bool initialize(PDECODER_PARAMETERS params) = 0;
     virtual bool prepareDecoderContext(AVCodecContext* context, AVDictionary** options) = 0;
     virtual void renderFrame(AVFrame* frame) = 0;
+
+    // Renderers opt in only when they can report a successful native
+    // submission. Asynchronous renderers may retain the observer.
+    virtual void renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver&) {
+        renderFrame(frame);
+    }
     virtual GpuTrace* gpuDiagnosticTrace() { return nullptr; }
 
     enum class InitFailureReason

@@ -1,11 +1,17 @@
 #pragma once
 
+#include "Limelight.h"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
+#include <memory>
 
 #include <QMutex>
+
+#include "capturelatency.h"
 #include "vrr/readinesswindow.h"
 #include "../../timinggraph.h"
 
@@ -114,14 +120,120 @@ struct VrrTelemetrySample {
     uint64_t bufferCapUs = 0, gpuReadinessLeadUs = 0;
 };
 
+// Fixed-refresh renderers can deliver feedback after renderFrame() returns.
+// Their callbacks hold a weak reference and carry the output epoch.
+class CapturePresentationHistory {
+public:
+    using ClockReader = bool (*)(uint64_t, LI_CAPTURE_CLOCK_ESTIMATE*);
+    explicit CapturePresentationHistory(ClockReader clock) : m_ReadClock(clock) {}
+
+    uint64_t epoch() const
+    {
+        QMutexLocker lock(&m_Lock);
+        return m_Epoch;
+    }
+
+    void reset()
+    {
+        QMutexLocker lock(&m_Lock);
+        ++m_Epoch;
+        clearClockHistory();
+    }
+
+    void close()
+    {
+        QMutexLocker lock(&m_Lock);
+        m_Closed = true;
+    }
+
+    CaptureLatencyStats stats(uint64_t nowUs)
+    {
+        QMutexLocker lock(&m_Lock);
+        LI_CAPTURE_CLOCK_ESTIMATE clock;
+        if (m_Closed || !m_ReadClock(0, &clock)) {
+            clearClockHistory();
+            return {};
+        }
+        if (m_ClockAtUs && clock.generation != m_ClockGeneration) {
+            clearClockHistory();
+        }
+        return m_Latency.stats(nowUs);
+    }
+
+    void record(const Overlay::TimingGraphInput& event, uint64_t captureStartHostUs,
+                uint64_t displayUncertaintyUs, Vrr13::PresentationTimeKind displayKind,
+                uint64_t epoch = 0, bool discontinuity = false)
+    {
+        if (!captureStartHostUs && !event.displayValid && !discontinuity) return;
+
+        QMutexLocker lock(&m_Lock);
+        if (m_Closed || (epoch && epoch != m_Epoch)) return;
+        if (discontinuity) clearClockHistory();
+
+        LI_CAPTURE_CLOCK_ESTIMATE clock{};
+        if (event.submitted && captureStartHostUs) {
+            if (!m_ReadClock(captureStartHostUs, &clock)) {
+                clearClockHistory();
+                captureStartHostUs = 0;
+            }
+            else {
+                // Clear old samples when offsets disagree beyond both
+                // uncertainty bounds and common-c's 500 ppm drift allowance.
+                const uint64_t captureDistance = captureStartHostUs < m_LastClockCaptureUs ?
+                    m_LastClockCaptureUs - captureStartHostUs : captureStartHostUs - m_LastClockCaptureUs;
+                if (m_ClockAtUs && (clock.generation != m_ClockGeneration ||
+                        event.submissionUs < m_ClockAtUs ||
+                        std::abs(static_cast<long double>(clock.offsetUs) - m_ClockOffsetUs) >
+                            clock.uncertaintyUs + m_ClockUncertaintyUs + captureDistance / 2000.0L)) {
+                    clearClockHistory();
+                }
+                m_ClockAtUs = event.submissionUs;
+                m_ClockOffsetUs = clock.offsetUs;
+                m_ClockUncertaintyUs = clock.uncertaintyUs;
+                m_ClockGeneration = clock.generation;
+                m_LastClockCaptureUs = captureStartHostUs;
+            }
+        }
+        m_Latency.record(event, captureStartHostUs, clock.offsetUs, clock.uncertaintyUs,
+                         displayUncertaintyUs, displayKind);
+    }
+
+private:
+    void clearClockHistory()
+    {
+        m_Latency.clear();
+        m_ClockAtUs = 0;
+    }
+
+    ClockReader m_ReadClock;
+    mutable QMutex m_Lock;
+    uint64_t m_Epoch = 1;
+    bool m_Closed = false;
+    uint64_t m_ClockAtUs = 0, m_ClockUncertaintyUs = 0;
+    uint64_t m_ClockGeneration = 0, m_LastClockCaptureUs = 0;
+    int64_t m_ClockOffsetUs = 0;
+    CaptureLatency m_Latency;
+};
+
 class PacerTelemetry {
 public:
+    explicit PacerTelemetry(CapturePresentationHistory::ClockReader clock = nullptr)
+        : m_CaptureHistory(clock ? std::make_shared<CapturePresentationHistory>(clock) : nullptr) {}
+
     Overlay::TimingGraphSnapshot timingGraphSnapshot(uint64_t atUs = 0) const
     {
         Overlay::TimingGraphSnapshot points;
         points.points.reserve(Overlay::TimingGraphHistory::Capacity); // Allocate before locking.
         QMutexLocker lock(&m_Lock);
         m_TimingGraph.copyTo(points, atUs);
+        const auto& readiness = m_Snapshot.vrrReadiness;
+        const auto& interval = readiness.interval;
+        points.intervalPolicy = readiness.intervalPolicy;
+        points.clientTimingValid = interval.clientEvaluatedUs != 0;
+        points.clientTimingPercent = interval.clientQualityPercent();
+        points.toleranceUs = interval.toleranceUs;
+        points.nowUs = atUs;
+        points.present = interval.present;
         return points;
     }
     PacerTelemetrySnapshot snapshot() const
@@ -131,6 +243,27 @@ public:
         populatePrepareLatenessPercentilesLocked(snapshot);
         populateSubmitErrorPercentilesLocked(snapshot);
         return snapshot;
+    }
+
+    CaptureLatencyStats captureLatencyStats(uint64_t nowUs) const
+    {
+        return m_CaptureHistory ? m_CaptureHistory->stats(nowUs) : CaptureLatencyStats{};
+    }
+
+    std::weak_ptr<CapturePresentationHistory> captureHistory() const { return m_CaptureHistory; }
+
+    void resetCaptureLatency()
+    {
+        if (m_CaptureHistory) m_CaptureHistory->reset();
+    }
+
+    void recordCapturePresentation(const Overlay::TimingGraphInput& event,
+                                   uint64_t captureStartHostUs, uint64_t displayUncertaintyUs,
+                                   Vrr13::PresentationTimeKind displayKind = Vrr13::PresentationTimeKind::Unavailable)
+    {
+        if (m_CaptureHistory) {
+            m_CaptureHistory->record(event, captureStartHostUs, displayUncertaintyUs, displayKind);
+        }
     }
 
     void beginVrrSession()
@@ -371,6 +504,7 @@ private:
     mutable QMutex m_Lock;
     PacerTelemetrySnapshot m_Snapshot;
     Overlay::TimingGraphHistory m_TimingGraph;
+    std::shared_ptr<CapturePresentationHistory> m_CaptureHistory;
     uint64_t m_LastMotionSubmissionUs = 0;
     uint64_t m_LastMotionIntervalUs = 0;
     std::array<uint64_t, kPrepareLatenessSampleCount> m_PrepareLatenessSamples {};

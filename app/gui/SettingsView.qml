@@ -1,4 +1,4 @@
-import QtQuick 2.9
+import QtQuick 2.12
 import QtQuick.Controls 2.2
 import QtQuick.Layouts 1.3
 import QtQuick.Window 2.2
@@ -6,7 +6,6 @@ import QtQuick.Window 2.2
 import StreamingPreferences 1.0
 import AutoUpdateChecker 1.0
 import ComputerManager 1.0
-import ComputerModel 1.0
 import SdlGamepadKeyNavigation 1.0
 import SystemProperties 1.0
 import PyroWaveCalibrator 1.0
@@ -22,9 +21,56 @@ FocusScope {
     readonly property bool categoryMenuFocused: categoryList.activeFocus
     readonly property string primaryVerb: categoryMenuFocused ? qsTr("Open") : activeRow && activeRow.disabledSettingProxy === true ? qsTr("Help") : activeRow && activeRow.settingsAction === true ? qsTr("Select") : qsTr("Change")
     readonly property bool optionsAvailable: !categoryMenuFocused && !!activeRow && !!activeRow.settingsHelp
+    readonly property bool helpDialogOnly: optionsAvailable && activeRow.helpDialogOnly === true
     property var activeRow: null
     property var rememberedRows: ({})
     property var categoryRows: []
+    // Select an input presentation on entry. Opening a dropdown or moving a
+    // pointer across a controller session must not rearrange the focused form.
+    property bool desktopPreferences: false
+    readonly property int formMargin: width < 1000 ? 12 : 24
+    readonly property bool searching: desktopPreferences && searchField.text.trim().length > 0
+    property bool indexing: false
+    property var catalog: []
+    property var categoryNames: [qsTr("Video"), qsTr("Audio"), qsTr("Input & Controllers"), qsTr("Host"), qsTr("Interface"), qsTr("Diagnostics"), qsTr("Advanced"), qsTr("About")]
+    property Item hoverRow
+    function choosePresentation() {
+        desktopPreferences = Style.useDesktopSettings(SystemProperties, SdlGamepadKeyNavigation)
+    }
+    function buildSearchCatalog() {
+        // Sample the live controls in one pass before painting. Category is
+        // unchanged; conditional sections still obey device and codec availability.
+        indexing = true
+        var rows = settingsFocusItems()
+        var result = []
+        for (var i = 0; i < rows.length; ++i) {
+            var row = rows[i].disabledSettingProxy === true ? rows[i].target : rows[i]
+            var group = row
+            while (group && group.settingsCategory === undefined) group = group.parent
+            if (group) result.push({ row: row, label: row.settingsLabel, help: row.settingsHelp,
+                                     category: group.settingsCategory, group: categoryNames[group.settingsCategory] })
+        }
+        indexing = false
+        catalog = result
+    }
+    function jumpTo(entry) {
+        searchField.clear()
+        category = entry.category
+        Qt.callLater(function() {
+            var rows = settingsFocusItems()
+            var target = rows.indexOf(entry.row) >= 0 ? entry.row : entry.row.disabledSettingsProxy
+            if (rows.indexOf(target) >= 0) {
+                focusRow(target)
+                Qt.callLater(reflowAndReveal)
+            } else focusContent()
+        })
+    }
+    function searchFocus() { searchField.forceActiveFocus(Qt.ShortcutFocusReason); searchField.selectAll() }
+    function showHelp(row) {
+        if (!row || !row.settingsHelp) return
+        helpDialog.subject = row
+        helpDialog.open()
+    }
     Material.theme: Material.Dark
     Material.accent: Style.accent
     Material.background: Style.surface
@@ -88,6 +134,7 @@ FocusScope {
         if (activeRow && (activeRow.activeFocus || activeRow.rowFocused === true)) ensureRowVisible(activeRow)
     }
     function rowFocused(row) {
+        hoverRow = null
         activeRow = row
         rememberedRows[category] = row
         ensureRowVisible(row)
@@ -133,8 +180,32 @@ FocusScope {
         })
     }
     function openValueEditor(row, control, range) { valueEditor.openFor(row, control, range) }
-    function optionsAction() { if (optionsAvailable) helpDialog.open() }
+    function optionsAction() { if (optionsAvailable) showHelp(activeRow) }
+    function tabInForm(current, backwards) {
+        var stops = []
+        var rows = settingsFocusItems()
+        for (var i = 0; i < rows.length; ++i) {
+            stops.push(rows[i])
+            if (rows[i].desktopHelpLink) stops.push(rows[i].desktopHelpLink)
+        }
+        var next = stops.indexOf(current) + (backwards ? -1 : 1)
+        if (next < 0) focusCategories()
+        else if (next >= stops.length) doneButton.forceActiveFocus(Qt.TabFocusReason)
+        else stops[next].forceActiveFocus(backwards ? Qt.BacktabFocusReason : Qt.TabFocusReason)
+    }
     function handleRowKey(row, event) {
+        if (desktopPreferences) {
+            // Inline spin editors own text and arrow keys while editing.
+            if (row.editor && row.editor.desktopEditing === true && event.key !== Qt.Key_Tab && event.key !== Qt.Key_Backtab)
+                return false
+            if (event.key === Qt.Key_F1) { showHelp(row); return true }
+            if (event.key === Qt.Key_Backtab || event.key === Qt.Key_Tab) {
+                tabInForm(row, event.key === Qt.Key_Backtab || !!(event.modifiers & Qt.ShiftModifier))
+                return true
+            } else if (event.key === Qt.Key_Escape && typeof window !== "undefined" && window.showHome) {
+                window.showHome(); return true
+            }
+        }
         switch (event.key) {
         case Qt.Key_Up: case Qt.Key_Backtab: return navigateSettings(-1)
         case Qt.Key_Down: return navigateSettings(1)
@@ -164,29 +235,36 @@ FocusScope {
         return true
     }
     StackView.onActivated: {
+        choosePresentation()
         focusCategories()
     }
     StackView.onDeactivating: {
         SdlGamepadKeyNavigation.setUiNavMode(false)
         StreamingPreferences.save()
     }
-    onCategoryChanged: { settingsPage.contentY = 0; categoryList.currentIndex = category; activeRow = null; Qt.callLater(settingsFocusItems) }
+    onCategoryChanged: { settingsPage.contentY = 0; categoryList.currentIndex = category; hoverRow = null; activeRow = null; Qt.callLater(settingsFocusItems) }
     Component.onCompleted: Qt.callLater(settingsFocusItems)
     // A sibling focus target keeps disabled controls inert while making their
     // explanation reachable. It sits outside Columns so it adds no layout gap.
     Component {
         id: unavailableRow
         Item {
+            id: unavailableEntry
             property Item target
             readonly property bool disabledSettingProxy: true
             readonly property bool settingsEntry: true
             readonly property string settingsLabel: target ? target.settingsLabel : ""
+            readonly property bool helpDialogOnly: !!target && target.helpDialogOnly === true
             readonly property string settingsHelp: qsTr("Unavailable with the current settings or device.") +
                 (target && target.settingsHelp ? "\n" + target.settingsHelp : "")
             visible: !!target && target.visible && (!target.editor || target.editor.visible) && (!target.enabled || !!target.editor && !target.editor.enabled)
-            activeFocusOnTab: visible
+            activeFocusOnTab: true
             onVisibleChanged: if (visible && target) Qt.callLater(syncGeometry)
             z: 2
+            Accessible.role: Accessible.Button
+            Accessible.name: settingsLabel
+            Accessible.description: settingsHelp
+            Accessible.onPressAction: settingsShell.showHelp(unavailableEntry)
             function syncGeometry() {
                 if (!target) return
                 var point = target.mapToItem(parent, 0, 0)
@@ -202,35 +280,117 @@ FocusScope {
     NavigableMessageDialog {
         id: helpDialog
         objectName: "settingsHelpDialog"
-        title: settingsShell.activeRow ? settingsShell.activeRow.settingsLabel : ""
-        text: settingsShell.activeRow ? settingsShell.activeRow.settingsHelp : ""
+        property Item subject
+        title: subject ? subject.settingsLabel : ""
+        text: subject ? subject.settingsHelp : ""
         standardButtons: Dialog.Close
-        width: Math.min(Style.px(720, settingsShell.Window.window), settingsShell.width - Style.px(48, settingsShell.Window.window))
-        onClosed: Qt.callLater(function() { if (settingsShell.activeRow) settingsShell.activeRow.forceActiveFocus() })
+        width: Math.min(Style.px(560, hostWindow), hostWindow ? hostWindow.width - Style.px(48, hostWindow) : 560)
+        height: hostWindow ? Math.min(implicitHeight, Math.max(0, hostWindow.height - Style.px(48, hostWindow))) : implicitHeight
+        onClosed: Qt.callLater(function() { var rows = settingsShell.settingsFocusItems(); if (rows.indexOf(subject) >= 0) settingsShell.focusRow(subject); else settingsShell.focusContent() })
     }
     ConsoleBackdrop { anchors.fill: parent }
+    Rectangle {
+        id: form
+        visible: settingsShell.desktopPreferences
+        x: (parent.width - width) / 2
+        y: parent.height >= 650 ? 16 : 4
+        width: Math.min(1320, parent.width - 2 * settingsShell.formMargin)
+        height: parent.height - 2 * y
+        radius: 10
+        color: "#191c22"
+        border.color: "#383d47"
+    }
+    Item {
+        id: formHeader
+        visible: settingsShell.desktopPreferences
+        x: form.x + 1; y: form.y + 1
+        width: form.width - 2; height: settingsShell.height >= 650 ? 74 : 58
+        Label {
+            anchors.left: parent.left; anchors.leftMargin: 24; anchors.verticalCenter: parent.verticalCenter
+            text: qsTr("Settings"); font.pixelSize: 25; font.weight: Font.DemiBold
+        }
+        TextField {
+            id: searchField
+            objectName: "desktopSettingsSearch"
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.right: doneButton.left; anchors.rightMargin: 14
+            width: Math.min(320, parent.width * 0.35); height: 38
+            leftPadding: 12; rightPadding: 40
+            font.pixelSize: 15; verticalAlignment: Text.AlignVCenter
+            Label {
+                visible: !searchField.text
+                anchors.left: parent.left; anchors.leftMargin: 12; anchors.verticalCenter: parent.verticalCenter
+                text: qsTr("Find a setting…"); color: "#b4becb"; font.pixelSize: 15
+            }
+            Accessible.name: qsTr("Find a setting")
+            background: Rectangle { radius: 5; color: "#101319"; border.color: searchField.activeFocus ? "#9bcfff" : "#4a515c" }
+            Label {
+                anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
+                visible: !searchField.text && !searchField.activeFocus
+                text: Qt.platform.os === "osx" ? "⌘F" : "Ctrl+F"; color: "#9ba4af"; font.pixelSize: 12
+            }
+            onTextChanged: {
+                if (text.trim() && !settingsShell.catalog.length) settingsShell.buildSearchCatalog()
+                else if (!text.trim()) settingsShell.catalog = []
+            }
+            Keys.onDownPressed: if (settingsShell.searching) results.step(1); else settingsShell.focusCategories()
+            Keys.onUpPressed: if (settingsShell.searching) results.step(-1)
+            Keys.onReturnPressed: if (settingsShell.searching) results.choose(); else settingsShell.focusContent()
+            Keys.onEnterPressed: if (settingsShell.searching) results.choose(); else settingsShell.focusContent()
+            Keys.onEscapePressed: { if (text.length) clear(); else settingsShell.focusCategories() }
+            Keys.onTabPressed: { if (settingsShell.searching) results.forceActiveFocus(Qt.TabFocusReason); else settingsShell.focusCategories() }
+        }
+        Button {
+            id: doneButton
+            objectName: "desktopSettingsDone"
+            anchors.right: parent.right; anchors.rightMargin: 20; anchors.verticalCenter: parent.verticalCenter
+            height: 38; width: Math.max(76, implicitWidth); text: qsTr("Done"); font.pixelSize: 15
+            background: Rectangle {
+                radius: 5; color: doneButton.down ? "#364253" : doneButton.hovered ? "#34404e" : "#292f38"
+                border.color: doneButton.visualFocus ? "#9bcfff" : "#4a515c"
+            }
+            onClicked: if (settingsShell.Window.window && settingsShell.Window.window.showHome) settingsShell.Window.window.showHome()
+            Keys.onTabPressed: settingsShell.searchFocus()
+            Keys.onBacktabPressed: if (settingsShell.searching) results.forceActiveFocus(Qt.BacktabFocusReason); else if (settingsShell.activeRow) settingsShell.focusRow(settingsShell.activeRow); else settingsShell.focusContent()
+        }
+        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: "#383d47" }
+    }
+    Shortcut {
+        sequences: [StandardKey.Find]
+        enabled: settingsShell.visible && settingsShell.desktopPreferences && (!settingsShell.Window.window.popupHasFocus || !settingsShell.Window.window.popupHasFocus())
+        onActivated: settingsShell.searchFocus()
+    }
+    Rectangle {
+        visible: settingsShell.desktopPreferences
+        x: form.x + 1; y: formHeader.y + formHeader.height
+        width: categoryList.width + 20; height: form.y + form.height - y - 1
+        color: "#20242b"
+        Rectangle { anchors.right: parent.right; height: parent.height; width: 1; color: "#343942" }
+    }
     ListView {
         id: categoryList
         objectName: "settingsCategories"
-        anchors.left: parent.left; anchors.leftMargin: Style.px(64, settingsShell.Window.window)
-        anchors.top: parent.top; anchors.topMargin: Style.px(24, settingsShell.Window.window)
-        anchors.bottom: parent.bottom; anchors.bottomMargin: 16
-        width: Style.px(260, settingsShell.Window.window)
+        anchors.left: parent.left; anchors.leftMargin: settingsShell.desktopPreferences ? form.x + 10 : Style.px(64, settingsShell.Window.window)
+        anchors.top: parent.top; anchors.topMargin: settingsShell.desktopPreferences ? formHeader.y + formHeader.height + 14 : Style.px(24, settingsShell.Window.window)
+        anchors.bottom: parent.bottom; anchors.bottomMargin: settingsShell.desktopPreferences ? form.y + 10 : 16
+        width: settingsShell.desktopPreferences ? (settingsShell.width < 960 ? 164 : 202) : Style.px(260, settingsShell.Window.window)
         spacing: Style.px(4, settingsShell.Window.window); clip: true; focus: true
-        model: [qsTr("Video"), qsTr("Audio"), qsTr("Input & Controllers"), qsTr("Host"), qsTr("Interface"), qsTr("Diagnostics"), qsTr("Advanced"), qsTr("About")]
+        model: settingsShell.categoryNames
         currentIndex: settingsShell.category
         delegate: ConsoleListRow {
-            width: categoryList.width; height: Style.px(48, settingsShell.Window.window)
-            text: modelData; selected: settingsShell.category === index; textOnly: true; rail: true; textAlignment: Text.AlignLeft
-            Keys.onTabPressed: function(event) { categoryList.moveCategory(event.modifiers & Qt.ShiftModifier ? -1 : 1) }
-            Keys.onBacktabPressed: categoryList.moveCategory(-1)
+            width: categoryList.width
+            height: settingsShell.desktopPreferences ? 40 : Style.px(48, settingsShell.Window.window)
+            font.pixelSize: settingsShell.desktopPreferences ? 15 : Style.typeSize("body", settingsShell.Window.window)
+            text: modelData; selected: !settingsShell.searching && settingsShell.category === index; textOnly: true; rail: true; textAlignment: Text.AlignLeft
+            Keys.onTabPressed: function(event) { if (settingsShell.desktopPreferences) settingsShell.focusContent(); else categoryList.moveCategory(event.modifiers & Qt.ShiftModifier ? -1 : 1) }
+            Keys.onBacktabPressed: if (settingsShell.desktopPreferences) settingsShell.searchFocus(); else categoryList.moveCategory(-1)
             Keys.onUpPressed: categoryList.moveCategory(-1)
             Keys.onDownPressed: categoryList.moveCategory(1)
             Keys.onRightPressed: settingsShell.focusContent()
             Keys.onReturnPressed: settingsShell.focusContent()
             Keys.onEnterPressed: settingsShell.focusContent()
             Keys.onSpacePressed: settingsShell.focusContent()
-            onClicked: { settingsShell.category = index; categoryList.currentIndex = index; settingsShell.focusCategories() }
+            onClicked: { searchField.clear(); settingsShell.category = index; categoryList.currentIndex = index; settingsShell.focusCategories() }
         }
         function moveCategory(delta) {
             settingsShell.category = Math.max(0, Math.min(count - 1, settingsShell.category + delta))
@@ -239,8 +399,8 @@ FocusScope {
         }
         Keys.onUpPressed: moveCategory(-1)
         Keys.onDownPressed: moveCategory(1)
-        Keys.onBacktabPressed: moveCategory(-1)
-        Keys.onTabPressed: function(event) { moveCategory(event.modifiers & Qt.ShiftModifier ? -1 : 1) }
+        Keys.onBacktabPressed: if (settingsShell.desktopPreferences) settingsShell.searchFocus(); else moveCategory(-1)
+        Keys.onTabPressed: function(event) { if (settingsShell.desktopPreferences) settingsShell.focusContent(); else moveCategory(event.modifiers & Qt.ShiftModifier ? -1 : 1) }
         Keys.onRightPressed: settingsShell.focusContent()
         Keys.onReturnPressed: settingsShell.focusContent()
         Keys.onEnterPressed: settingsShell.focusContent()
@@ -248,13 +408,35 @@ FocusScope {
     }
     Flickable {
     id: settingsPage
+    visible: !settingsShell.searching || settingsShell.indexing
+    HoverHandler {
+        onPointChanged: {
+            if (!hovered || helpDialog.visible) return
+            // A Flickable attaches declarative pointer handlers to its content item.
+            var viewportPoint = parent.mapToItem(settingsPage, point.position.x, point.position.y)
+            if (!settingsPage.contains(viewportPoint)) {
+                settingsShell.hoverRow = null
+                return
+            }
+            for (var i = 0; i < settingsShell.categoryRows.length; ++i) {
+                var row = settingsShell.categoryRows[i]
+                if (row.visible && row.contains(settingsPage.mapToItem(row, viewportPoint.x, viewportPoint.y))) {
+                    settingsShell.hoverRow = row
+                    return
+                }
+            }
+            settingsShell.hoverRow = null
+        }
+        onHoveredChanged: if (!hovered) settingsShell.hoverRow = null
+    }
     onWidthChanged: Qt.callLater(settingsShell.reflowAndReveal)
     onHeightChanged: Qt.callLater(settingsShell.reflowAndReveal)
-    onContentHeightChanged: Qt.callLater(settingsShell.reflowRows)
-    anchors.left: categoryList.right; anchors.leftMargin: Style.px(40, settingsShell.Window.window)
-    width: Math.min(Style.px(760, settingsShell.Window.window), settingsShell.width - x - Style.px(64, settingsShell.Window.window))
-    anchors.top: parent.top; anchors.topMargin: Style.px(24, settingsShell.Window.window)
-    anchors.bottom: helpPanel.top
+    onContentHeightChanged: Qt.callLater(settingsShell.desktopPreferences ? settingsShell.reflowAndReveal : settingsShell.reflowRows)
+    anchors.left: categoryList.right; anchors.leftMargin: settingsShell.desktopPreferences ? 28 : Style.px(40, settingsShell.Window.window)
+    width: settingsShell.desktopPreferences ? form.x + form.width - x - 20 : Math.min(Style.px(760, settingsShell.Window.window), settingsShell.width - x - Style.px(64, settingsShell.Window.window))
+    anchors.top: parent.top; anchors.topMargin: settingsShell.desktopPreferences ? formHeader.y + formHeader.height + 18 : Style.px(24, settingsShell.Window.window)
+    anchors.bottom: settingsShell.desktopPreferences ? parent.bottom : helpPanel.top
+    anchors.bottomMargin: settingsShell.desktopPreferences ? form.y + 12 : 0
     clip: true
     Keys.onTabPressed: function(event) { event.accepted = settingsShell.navigateSettings(event.modifiers & Qt.ShiftModifier ? -1 : 1) }
     Keys.onBacktabPressed: function(event) { event.accepted = settingsShell.navigateSettings(-1) }
@@ -267,22 +449,6 @@ FocusScope {
         categoryList.forceActiveFocus()
     }
     Keys.onBackPressed: categoryList.forceActiveFocus()
-    ComputerModel {
-        id: calibrationHosts
-        Component.onCompleted: initialize(ComputerManager)
-    }
-    CalibrationHostSelection {
-        id: calibrationSelection
-        hosts: calibrationHosts.onlineHosts
-        testedUuid: calibrationDialog.testedHostUuid
-        onTestedHostUnavailable: {
-            calibrationDialog.hasStarted = false
-            if (PyroWaveCalibrator.running) {
-                calibrationDialog.stopRequested = true
-                PyroWaveCalibrator.cancel()
-            }
-        }
-    }
     objectName: "settingsContent"
 
     signal languageChanged()
@@ -333,7 +499,8 @@ FocusScope {
 
         ConsoleSettingsSection {
             id: basicSettingsGroupBox
-            visible: settingsShell.category === 0
+            readonly property int settingsCategory: 0
+            visible: settingsShell.indexing || settingsShell.category === settingsCategory
             width: (parent.width - (parent.leftPadding + parent.rightPadding))
             padding: Style.px(0, settingsShell.Window.window)
             title: qsTr("Video")
@@ -351,7 +518,8 @@ FocusScope {
                     ConsoleSettingRow {
                         width: parent.width
                         objectName: "resolutionRow"
-                        description: qsTr("Setting values too high for your PC or network connection may cause lag, stuttering, or errors.")
+                        description: (settingsShell.desktopPreferences ? qsTr("Choose the image size requested from the host.") + "\n\n" : "") +
+                                     qsTr("Setting values too high for your PC or network connection may cause lag, stuttering, or errors.")
                         labelItem: ConsoleText { text: qsTr("Resolution") }
                         editor: AutoResizingComboBox {
                         property int lastIndexValue
@@ -668,14 +836,17 @@ FocusScope {
                     ConsoleSettingRow {
                         width: parent.width
                         objectName: "frameRateRow"
+                        description: settingsShell.desktopPreferences ? qsTr("Choose how many frames per second the host should send.") : ""
                         labelItem: ConsoleText { text: qsTr("Frame rate") }
                         editor: AutoResizingComboBox {
                         property int lastIndexValue
+                        property int fpsLimit: 0
 
                         function updateBitrateForSelection() {
                             var selectedFps = parseInt(model.get(fpsComboBox.currentIndex).video_fps)
                             var fpsChanged = StreamingPreferences.fps !== selectedFps
                             StreamingPreferences.fps = selectedFps
+                            StreamingPreferences.customFps = model.get(fpsComboBox.currentIndex).is_custom
 
                             if (fpsChanged && StreamingPreferences.autoAdjustBitrate) {
                                 StreamingPreferences.bitrateKbps = slider.defaultBitrate();
@@ -757,7 +928,8 @@ FocusScope {
                                         id: fpsField
                                         maximumLength: 4
                                         inputMethodHints: Qt.ImhDigitsOnly
-                                        placeholderText: fpsListModel.get(fpsComboBox.currentIndex).video_fps
+                                        placeholderText: fpsComboBox.currentIndex >= 0 && fpsComboBox.currentIndex < fpsListModel.count ?
+                                                             fpsListModel.get(fpsComboBox.currentIndex).video_fps : ""
                                         validator: IntValidator{bottom:10; top:9999}
                                         focus: true
 
@@ -798,6 +970,8 @@ FocusScope {
 
                         function choiceText(choice) {
                             switch (choice.kind) {
+                            case "low-latency-vrr":
+                                return qsTr("%1 FPS (Low-latency VRR)").arg(choice.video_fps)
                             case "custom":
                                 return qsTr("Custom (%1 FPS)").arg(choice.video_fps)
                             default:
@@ -805,8 +979,37 @@ FocusScope {
                             }
                         }
 
+                        function swapVrrRate(enabled) {
+                            if (StreamingPreferences.customFps) return
+                            var fastestRefresh = Math.max.apply(null, getRefreshRates())
+                            if (!isFinite(fastestRefresh)) return
+
+                            var targetFps = StreamingPreferences.fpsAfterVrrToggle(fastestRefresh, enabled)
+                            if (targetFps === StreamingPreferences.fps) return
+
+                            StreamingPreferences.fps = targetFps
+                            if (StreamingPreferences.autoAdjustBitrate) {
+                                StreamingPreferences.bitrateKbps = slider.defaultBitrate()
+                            }
+                            reinitialize()
+                        }
+
                         function reinitialize() {
-                            var choices = StreamingPreferences.getFpsChoices(getRefreshRates())
+                            if (StreamingPreferences.enableVrr && StreamingPreferences.enableVsync &&
+                                    StreamingPreferences.ultraLowLatencyVrr && !StreamingPreferences.customFps) {
+                                var refresh = Math.max.apply(null, getRefreshRates())
+                                if (isFinite(refresh)) {
+                                    var recommended = StreamingPreferences.fpsAfterVrrToggle(refresh, true)
+                                    if (recommended !== StreamingPreferences.fps) {
+                                        StreamingPreferences.fps = recommended
+                                        if (StreamingPreferences.autoAdjustBitrate)
+                                            StreamingPreferences.bitrateKbps = slider.defaultBitrate()
+                                    }
+                                }
+                            }
+                            fpsLimit = StreamingPreferences.enableVrr && StreamingPreferences.enableVsync &&
+                                       StreamingPreferences.ultraLowLatencyVrr ? 1 : 0
+                            var choices = StreamingPreferences.getFpsChoices(getRefreshRates(), fpsLimit)
                             model.clear()
                             var hasCustomChoice = false
 
@@ -855,6 +1058,9 @@ FocusScope {
                         Component.onCompleted: {
                             reinitialize()
                             languageChanged.connect(reinitialize)
+                            StreamingPreferences.enableVsyncChanged.connect(reinitialize)
+                            StreamingPreferences.enableVrrChanged.connect(reinitialize)
+                            StreamingPreferences.ultraLowLatencyVrrChanged.connect(reinitialize)
                         }
 
                         model: ListModel {
@@ -879,6 +1085,8 @@ FocusScope {
 
                 ConsoleSettingRow {
                     width: parent.width
+                    description: settingsShell.desktopPreferences ?
+                        qsTr("Automatic selects a compatible codec for the host and client.") + "\n\n" + codecComboBox.ToolTip.text : ""
                     labelItem: ConsoleText {
                     width: parent.width
                     id: resVCCTitle
@@ -954,7 +1162,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 8000
-                    ToolTip.visible: hovered && slider.pyroWave
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered && slider.pyroWave
                     ToolTip.text: qsTr("PyroWave is a GPU wavelet codec. It needs a wired connection with hundreds of Mbps to spare and a host with PyroWave support; other hosts fall back to H.264. On Linux, GPU readback and upload may limit frame rate.")
                 }
                 }
@@ -979,7 +1187,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: enabled ?
                                       qsTr("Good for streaming desktop and text-heavy games, but not recommended for fast-paced games.")
                                     :
@@ -991,10 +1199,8 @@ FocusScope {
                     objectName: "bitrateRow"
                     labelItem: ConsoleText { text: qsTr("Video bitrate") }
                     description: qsTr("Lower the bitrate on slower connections. Raise it to increase image quality. Changes apply to the next stream.")
-                    editor: ConsoleSlider {
+                    editor: VideoBitrateSlider {
                         id: slider
-
-                        readonly property bool pyroWave: StreamingPreferences.videoCodecConfig === StreamingPreferences.VCC_FORCE_PYROWAVE
 
                         // PyroWave needs several hundred Mbps, up to multi-gigabit LANs
                         function defaultBitrate() {
@@ -1013,21 +1219,12 @@ FocusScope {
 
                         value: StreamingPreferences.bitrateKbps
 
-                        stepSize: pyroWave ? 5000 : 500
-                        from : pyroWave ? 5000 : 500
-                        to: pyroWave ? 3000000 : (StreamingPreferences.unlockBitrate ? 500000 : 150000)
-
-                        snapMode: "SnapOnRelease"
-
-
-                        onValueChanged: {
-                            StreamingPreferences.bitrateKbps = value
-                        }
-
                         onMoved: {
+                            StreamingPreferences.bitrateKbps = value
                             StreamingPreferences.autoAdjustBitrate = false
                         }
                         onSettingsCommitted: function(newValue) {
+                            if (newValue === StreamingPreferences.bitrateKbps) return
                             StreamingPreferences.bitrateKbps = newValue
                             StreamingPreferences.autoAdjustBitrate = false
                         }
@@ -1042,7 +1239,7 @@ FocusScope {
                         id: resetBitrateButton
                         objectName: "resetBitrateRow"
                         text: qsTr("Use Default (%1 Mbps)").arg(slider.defaultBitrate() / 1000.0)
-                        visible: StreamingPreferences.bitrateKbps !== slider.defaultBitrate()
+                        visible: !StreamingPreferences.autoAdjustBitrate || StreamingPreferences.bitrateKbps !== slider.defaultBitrate()
                         onClicked: {
                             var defaultBitrate = slider.defaultBitrate()
                             StreamingPreferences.bitrateKbps = defaultBitrate
@@ -1061,9 +1258,13 @@ FocusScope {
                 Column {
                     width: parent.width
                     spacing: Style.px(12, settingsShell.Window.window)
-                    visible: slider.pyroWave && (Qt.platform.os === "linux" || Qt.platform.os === "windows")
+                    visible: slider.pyroWave && Qt.platform.os === "windows"
 
-                    Component.onCompleted: NetworkBuffers.refresh()
+                    Component.onCompleted: {
+                        if (Qt.platform.os === "windows") {
+                            NetworkBuffers.refresh()
+                        }
+                    }
 
                     ConsoleText {
                         width: parent.width
@@ -1080,13 +1281,12 @@ FocusScope {
 
                         ConsoleListRow {
                             text: qsTr("Fix it")
-                            visible: NetworkBuffers.canApply
                             enabled: !NetworkBuffers.busy
                             onClicked: NetworkBuffers.apply()
 
                             ToolTip.delay: 1000
                             ToolTip.timeout: 10000
-                            ToolTip.visible: hovered
+                            ToolTip.visible: !settingsShell.desktopPreferences && hovered
                             ToolTip.text: NetworkBuffers.fixDescription
                         }
 
@@ -1099,228 +1299,31 @@ FocusScope {
                     ConsoleText {
                         width: parent.width
                         wrapMode: Text.Wrap
-                        visible: NetworkBuffers.needsFix && !NetworkBuffers.canApply
-                        text: NetworkBuffers.manualHint + "\n" + NetworkBuffers.manualCommand
-                    }
-
-                    ConsoleText {
-                        width: parent.width
-                        wrapMode: Text.Wrap
                         visible: NetworkBuffers.message !== ""
                         text: NetworkBuffers.message
                     }
                 }
 
-                CalibrationButton {
+                ConsoleListRow {
+                    id: calibrationAction
                     objectName: "pyrowaveCalibrationOpen"
                     text: qsTr("Calibrate PyroWave…")
-                    visible: SystemProperties.hasPyroWave && slider.pyroWave
+                    visible: SystemProperties.hasPyroWave &&
+                             StreamingPreferences.videoCodecConfig === StreamingPreferences.VCC_FORCE_PYROWAVE
                     enabled: !PyroWaveCalibrator.running
                     onClicked: calibrationDialog.open()
                 }
 
-                NavigableDialog {
+                PyroWaveCalibrationDialog {
                     id: calibrationDialog
-                    objectName: "pyrowaveCalibrationDialog"
-                    property int step: 0
-                    property int targetIndex: 1
-                    property bool decoderWasRunning: false
-                    property int testFps: 60
-                    property int testedTarget: -1
-                    property string testedHostUuid: ""
-                    property bool hasStarted: false
-                    property bool stopRequested: false
-                    readonly property int selectedTarget: targets[targetIndex].value
-                    readonly property string selectedHostUuid: calibrationSelection.selectedUuid
-                    readonly property bool resultsMatch: hasStarted && testedTarget === selectedTarget && testedHostUuid === selectedHostUuid
-                    readonly property var targets: [
-                        { text: qsTr("Minimum"), summary: qsTr("Half recommendation"), value: PyroWaveCalibrator.Minimum,
-                          description: qsTr("Half the developer's recommended image bitrate. Uses less bandwidth.") },
-                        { text: qsTr("Recommended"), summary: qsTr("Developer choice"), value: PyroWaveCalibrator.Recommended,
-                          description: qsTr("The developer's recommended image bitrate for each format.") },
-                        { text: qsTr("Moderate"), summary: qsTr("60% of link speed"), value: PyroWaveCalibrator.Moderate,
-                          description: qsTr("Aim for 60% of the link speed including overhead, never below Recommended. Calibration lowers it to what the connection sustains.") },
-                        { text: qsTr("Maximum"), summary: qsTr("Full measured budget"), value: PyroWaveCalibrator.Maximum,
-                          description: qsTr("Find the highest tested bitrate the connection and this device can sustain, with network headroom.") }
-                    ]
-                    readonly property bool canContinue: resultsMatch && PyroWaveCalibrator.bandwidthReady
-                    title: step === 0 ? qsTr("1 of 2 · Connection & quality") : qsTr("2 of 2 · Decoder stress test")
-                    width: Math.min(settingsPage.width - 24, step === 0 ? 850 : 1100)
-                    height: Math.min(settingsPage.height - 24, step === 0 ? 480 : 760)
-                    standardButtons: Dialog.NoButton
-                    focus: true
-                    background: Rectangle {
-                        color: Style.raised
-                        radius: Style.px(12, settingsShell.Window.window)
-                        border.color: Style.outline
-                    }
-                    onAboutToShow: {
-                        PyroWaveCalibrator.reset()
-                        step = 0
-                        decoderWasRunning = false
-                        testFps = StreamingPreferences.fps
-                        testedTarget = -1
-                        hasStarted = false
-                        stopRequested = false
-                    }
-                    onOpened: { SdlGamepadKeyNavigation.setUiNavMode(true); focusTarget() }
-                    onAboutToHide: PyroWaveCalibrator.reset()
-
-                    function focusTarget() {
-                        var card = calibrationTargets.itemAt(targetIndex)
-                        if (card) card.forceActiveFocus(Qt.TabFocusReason)
-                    }
-                    function changeTarget(index) {
-                        if (PyroWaveCalibrator.running) return
-                        targetIndex = Math.max(0, Math.min(targets.length - 1, index))
-                        focusTarget()
-                    }
-                    function nextStep() {
-                        if (!canContinue) return
-                        step = 1
-                        stopRequested = false
-                        PyroWaveCalibrator.startDecoderTest(testedHostUuid, testedTarget)
-                        calibrationRunButton.forceActiveFocus(Qt.TabFocusReason)
-                    }
-                    Connections {
-                        target: PyroWaveCalibrator
-                        function onChanged() {
-                            if (calibrationDialog.step !== 1 || !calibrationDialog.opened) return
-                            if (PyroWaveCalibrator.running) calibrationDialog.decoderWasRunning = true
-                            else if (calibrationDialog.decoderWasRunning) {
-                                calibrationDialog.decoderWasRunning = false
-                                Qt.callLater(function() {
-                                    if (calibrationDialog.opened && calibrationDialog.step === 1 && !PyroWaveCalibrator.running)
-                                        calibrationDialog.focusOption(0, 0, 1)
-                                })
-                            }
-                        }
-                    }
-
-                    function testTarget() {
-                        if (PyroWaveCalibrator.running || calibrationSelection.currentIndex < 0) return
-                        testedTarget = selectedTarget
-                        testedHostUuid = selectedHostUuid
-                        hasStarted = true
-                        stopRequested = false
-                        PyroWaveCalibrator.start(ComputerManager,
-                                                 testedHostUuid,
-                                                 testFps,
-                                                 Math.round(Screen.width * Screen.devicePixelRatio),
-                                                 Math.round(Screen.height * Screen.devicePixelRatio),
-                                                 testedTarget)
-                        calibrationRunButton.forceActiveFocus(Qt.TabFocusReason)
-                    }
-
-                    function focusOption(row, mode, direction) {
-                        // Up/down follows one chroma column; left/right changes
-                        // chroma without changing HDR/SDR. Skip unavailable formats.
-                        var chroma = mode < 2 ? 0 : 2
-                        var position = row * 2 + mode % 2
-                        for (var attempt = 0; attempt < rows.length * 2; ++attempt) {
-                            if (position < 0) { calibrationRunButton.forceActiveFocus(Qt.TabFocusReason); return }
-                            if (position >= rows.length * 2) { calibrationCloseButton.forceActiveFocus(Qt.TabFocusReason); return }
-                            var rowItem = calibrationRows.itemAt(Math.floor(position / 2))
-                            var columnItem = rowItem ? rowItem.columns.itemAt(chroma / 2) : null
-                            var button = columnItem ? columnItem.formats.itemAt(position % 2) : null
-                            if (button && button.enabled) { button.forceActiveFocus(Qt.TabFocusReason); return }
-                            if (!direction) return
-                            position += direction
-                        }
-                        calibrationCloseButton.forceActiveFocus(Qt.TabFocusReason)
-                    }
-
-                    readonly property var rows: (Qt.platform.os === "linux" ? [
-                        { name: "4K", width: 3840, height: 2160 },
-                        { name: "1440p", width: 2560, height: 1440 },
-                        { name: "1080p", width: 1920, height: 1080 },
-                        { name: "800p", width: 1280, height: 800 },
-                        { name: "720p", width: 1280, height: 720 }
-                    ] : [
-                        { name: "4K", width: 3840, height: 2160 },
-                        { name: "1440p", width: 2560, height: 1440 },
-                        { name: "1080p", width: 1920, height: 1080 },
-                        { name: "720p", width: 1280, height: 720 }
-                    ])
-                    readonly property var samples: resultsMatch ? PyroWaveCalibrator.results : []
-                    readonly property var tierColors: ({
-                        "any": "#66bb6a",
-                        "vrr": "#ffca28",
-                        "vrrLarge": "#ff9800",
-                        "slow": "#ef5350",
-                        "error": "#9e9e9e"
+                    // The popup overlay does not expose an attached Window in fullscreen.
+                    hostWindow: settingsShell.Window.window
+                    onClosed: Qt.callLater(function() {
+                        var row = calibrationAction.enabled ? calibrationAction : calibrationAction.disabledSettingsProxy
+                        if (row && row.visible) settingsShell.focusRow(row)
                     })
-
-                    // Results arrive in sweep order: per resolution, 4:4:4 HDR,
-                    // 4:4:4 SDR, 4:2:0 HDR, 4:2:0 SDR
-                    function sample(row, mode) {
-                        var offset = row * 4 + mode
-                        return offset < samples.length ? samples[offset] : null
-                    }
-
-                    function hdrUnavailable(option) {
-                        return option && option.hdr && !SystemProperties.supportsHdr
-                    }
-
-                    function canApply(option) {
-                        return step === 1 && !PyroWaveCalibrator.running && resultsMatch && option && option.valid && !hdrUnavailable(option)
-                    }
-
-                    function headline(option, hdr) {
-                        var format = hdr ? qsTr("HDR (10-bit)") : qsTr("SDR (8-bit)")
-                        if (option && option.valid) return format + " · " + qsTr("%1 Mbps").arg(option.bitrateKbps / 1000)
-                        return format
-                    }
-
-                    function tierText(option) {
-                        if (!option) return PyroWaveCalibrator.running ? qsTr("Testing…") : qsTr("Not tested")
-                        if (option.tier === "error") return option.error
-                        if (hdrUnavailable(option)) return qsTr("No HDR display")
-                        var text = option.tier === "slow" ? qsTr("Can't keep up") : option.tier === "any" ? qsTr("Any display") :
-                                   option.tier === "vrr" ? qsTr("Needs VRR") : qsTr("VRR · Smooth")
-                        if (option.quality === "reduced") text += " · " + qsTr("Reduced quality")
-                        else if (option.quality === "low") text += " · " + qsTr("Low quality")
-                        return text
-                    }
-
-                    function tierColor(option) {
-                        if (!option || hdrUnavailable(option)) return "#9e9e9e"
-                        if (option.tier !== "slow" && option.tier !== "error") {
-                            var minimum = Math.max(5000, Math.floor(option.guideKbps / 10000) * 5000)
-                            var required = selectedTarget === PyroWaveCalibrator.Minimum ? minimum : option.guideKbps
-                            if (option.imageKbps < minimum) return tierColors.slow
-                            if (option.imageKbps < required && option.tier === "any") return tierColors.vrr
-                        }
-                        return tierColors[option.tier]
-                    }
-
-                    function frameCost(option) {
-                        return qsTr("99% of frames take up to %1 ms to decode and draw, %2% of each frame at %3 FPS.")
-                                .arg(option.frameMs.toFixed(1)).arg(option.loadPercent).arg(testFps)
-                    }
-
-                    function optionDetail(option) {
-                        if (!option || !option.valid) return ""
-                        var details = [frameCost(option)]
-                        if (!option.keepsUp) {
-                            details.push(qsTr("A lower bitrate doesn't make this device fast enough, so the stream will stutter or fall behind. You can still use it."))
-                        }
-                        if (option.tier === "vrr") {
-                            details.push(qsTr("With VRR the occasional slow frame is shown slightly late; on a fixed-refresh display it would stutter."))
-                        }
-                        else if (option.tier === "vrrLarge") {
-                            details.push(qsTr("Slow frames use nearly the whole frame, so only the Smooth VRR latency mode's larger buffer hides them; other modes and fixed-refresh displays would stutter."))
-                        }
-                        details.push(qsTr("%1 Mbps of image data reaches %2 dB on the codec author's quality scale; he recommends %3 Mbps of image data (35 dB) for this format. The applied rate includes FEC and packet overhead.")
-                                     .arg(option.imageKbps / 1000).arg(option.qualityDb.toFixed(1))
-                                     .arg(option.guideKbps / 1000))
-                        if (option.deviceLimited) details.push(qsTr("The bitrate was lowered so this device keeps up."))
-                        if (option.linkLimited) details.push(qsTr("The tested network budget limits the image bitrate for this target."))
-                        return details.join(" ")
-                    }
-
-                    function applyChoice(option) {
-                        if (!canApply(option)) return
+                    onApplyFormat: function(option, paceMbps) {
+                        StreamingPreferences.autoAdjustBitrate = false
                         StreamingPreferences.videoCodecConfig = StreamingPreferences.VCC_FORCE_PYROWAVE
                         for (var codecIndex = 0; codecIndex < codecListModel.count; codecIndex++) {
                             if (codecListModel.get(codecIndex).val === StreamingPreferences.VCC_FORCE_PYROWAVE) {
@@ -1334,9 +1337,7 @@ FocusScope {
                         StreamingPreferences.enableHdr = option.hdr
                         StreamingPreferences.bitrateKbps = option.bitrateKbps
                         // The tested frame pace; 0 lets the host use its default.
-                        StreamingPreferences.pyroWavePaceMbps = PyroWaveCalibrator.paceMbps
-                        StreamingPreferences.autoAdjustBitrate = false
-
+                        StreamingPreferences.pyroWavePaceMbps = paceMbps
 
                         var found = false
                         for (var i = 0; i < resolutionListModel.count; i++) {
@@ -1360,506 +1361,15 @@ FocusScope {
                             resolutionComboBox.lastIndexValue = resolutionComboBox.currentIndex
                         }
                         StreamingPreferences.save()
-                        close()
-                    }
-
-                    footer: Pane {
-                        padding: Style.px(0, settingsShell.Window.window)
-                        contentItem: RowLayout {
-                            spacing: Style.px(8, settingsShell.Window.window)
-                            CalibrationButton {
-                                id: calibrationRunButton
-                                objectName: "pyrowaveCalibrationRun"
-                                text: PyroWaveCalibrator.running ? (calibrationDialog.stopRequested ? qsTr("Stopping…") : qsTr("Stop test")) :
-                                      calibrationDialog.step === 0 ? qsTr("Test bandwidth") : qsTr("Test decoder again")
-                                enabled: PyroWaveCalibrator.running ? !calibrationDialog.stopRequested :
-                                         calibrationDialog.step === 0 ? calibrationSelection.currentIndex >= 0 : calibrationDialog.canContinue
-                                implicitHeight: Style.px(44, settingsShell.Window.window)
-                                highlighted: calibrationDialog.step === 0 && !calibrationDialog.canContinue
-                                onClicked: {
-                                    if (PyroWaveCalibrator.running) {
-                                        calibrationDialog.stopRequested = true
-                                        PyroWaveCalibrator.cancel()
-                                    }
-                                    else if (calibrationDialog.step === 0) calibrationDialog.testTarget()
-                                    else {
-                                        calibrationDialog.stopRequested = false
-                                        PyroWaveCalibrator.startDecoderTest(calibrationDialog.testedHostUuid, calibrationDialog.testedTarget)
-                                    }
-                                }
-                                Keys.onPressed: function(event) {
-                                    if (event.key === Qt.Key_Backtab || event.key === Qt.Key_Up ||
-                                            (event.key === Qt.Key_Tab && (event.modifiers & Qt.ShiftModifier))) {
-                                        if (calibrationDialog.step === 0 && !PyroWaveCalibrator.running) calibrationDialog.focusTarget()
-                                        else calibrationCloseButton.forceActiveFocus(Qt.TabFocusReason)
-                                    }
-                                    else if (event.key === Qt.Key_Right && calibrationDialog.step === 1) {
-                                        calibrationDetails.forceActiveFocus(Qt.TabFocusReason)
-                                    }
-                                    else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Down || event.key === Qt.Key_Right) {
-                                        if (calibrationDialog.step === 1) calibrationDialog.focusOption(0, 0, 1)
-                                        else if (calibrationNextButton.enabled) calibrationNextButton.forceActiveFocus(Qt.TabFocusReason)
-                                        else calibrationCloseButton.forceActiveFocus(Qt.TabFocusReason)
-                                    }
-                                    else return
-                                    event.accepted = true
-                                }
-                            }
-                            CalibrationButton {
-                                id: calibrationDetails
-                                objectName: "pyrowaveCalibrationDetails"
-                                visible: calibrationDialog.step === 1
-                                text: qsTr("About results")
-                                checkable: true
-                                implicitHeight: Style.px(44, settingsShell.Window.window)
-                                KeyNavigation.left: calibrationRunButton
-                                KeyNavigation.right: calibrationCloseButton.enabled ? calibrationCloseButton : calibrationRunButton
-                                KeyNavigation.backtab: calibrationRunButton
-                                Keys.onTabPressed: calibrationDialog.focusOption(0, 0, 1)
-                                Keys.onDownPressed: calibrationDialog.focusOption(0, 0, 1)
-                            }
-                            Item { Layout.fillWidth: true }
-                            CalibrationButton {
-                                id: calibrationCloseButton
-                                objectName: "pyrowaveCalibrationBack"
-                                text: calibrationDialog.step === 0 ? qsTr("Cancel") : qsTr("Back")
-                                enabled: calibrationDialog.step === 0 || !PyroWaveCalibrator.running
-                                implicitHeight: Style.px(44, settingsShell.Window.window)
-                                onClicked: {
-                                    if (calibrationDialog.step === 0) calibrationDialog.close()
-                                    else { calibrationDialog.step = 0; calibrationDialog.focusTarget() }
-                                }
-                                Keys.onTabPressed: {
-                                    if (calibrationDialog.step === 0 && !PyroWaveCalibrator.running) calibrationHost.forceActiveFocus(Qt.TabFocusReason)
-                                    else calibrationRunButton.forceActiveFocus(Qt.TabFocusReason)
-                                }
-                            }
-                            CalibrationButton {
-                                id: calibrationNextButton
-                                objectName: "pyrowaveCalibrationNext"
-                                text: qsTr("Next →")
-                                visible: calibrationDialog.step === 0
-                                enabled: calibrationDialog.canContinue
-                                implicitHeight: Style.px(44, settingsShell.Window.window)
-                                highlighted: true
-                                onClicked: calibrationDialog.nextStep()
-                                KeyNavigation.backtab: calibrationRunButton
-                                KeyNavigation.tab: calibrationCloseButton
-                                KeyNavigation.left: calibrationRunButton
-                            }
-                        }
-                    }
-
-                    contentItem: StackLayout {
-                        currentIndex: calibrationDialog.step
-                        ScrollView {
-                            id: calibrationConnectionScroll
-                            objectName: "pyrowaveCalibrationConnectionScroll"
-                            clip: true
-                            contentWidth: availableWidth
-                            ColumnLayout {
-                                width: calibrationConnectionScroll.availableWidth
-                                height: Math.max(implicitHeight, calibrationConnectionScroll.availableHeight)
-                                spacing: Style.px(12, settingsShell.Window.window)
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    ConsoleText { text: qsTr("Host") }
-                                    AutoResizingComboBox {
-                                        id: calibrationHost
-                                        objectName: "pyrowaveCalibrationHost"
-                                        Layout.fillWidth: true
-                                        model: calibrationSelection.hosts
-                                        textRole: "name"
-                                        currentIndex: calibrationSelection.currentIndex
-                                        onActivated: calibrationSelection.select(index)
-                                        displayText: count > 0 ? currentText : qsTr("No online hosts available")
-                                        enabled: count > 0 && !PyroWaveCalibrator.running
-                                        // Closed selectors use Tab for controller focus traversal.
-                                        // An open popup owns arrow keys for selecting a host.
-                                        KeyNavigation.backtab: calibrationCloseButton
-                                        Keys.onTabPressed: function(event) {
-                                            if (popup.visible) {
-                                                event.accepted = false
-                                                return
-                                            }
-                                            if (event.modifiers & Qt.ShiftModifier)
-                                                calibrationCloseButton.forceActiveFocus(Qt.TabFocusReason)
-                                            else calibrationDialog.focusTarget()
-                                        }
-                                    }
-                                    ConsoleText { text: qsTr("%1 FPS").arg(calibrationDialog.testFps) }
-                                }
-                                ConsoleText {
-                                    Layout.fillWidth: true
-                                    font.bold: true
-                                    text: qsTr("Choose your quality target")
-                                    wrapMode: Text.Wrap
-                                }
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: Style.px(8, settingsShell.Window.window)
-                                    Repeater {
-                                        id: calibrationTargets
-                                        model: calibrationDialog.targets
-                                        delegate: CalibrationButton {
-                                            id: targetCard
-                                            objectName: "pyrowaveCalibrationTarget" + index
-                                            Layout.fillWidth: true
-                                            Layout.preferredWidth: Style.px(1, settingsShell.Window.window)
-                                            Layout.preferredHeight: Style.px(82, settingsShell.Window.window)
-                                            text: modelData.text
-                                            checked: calibrationDialog.targetIndex === index
-                                            enabled: !PyroWaveCalibrator.running
-                                            activeFocusOnTab: true
-                                            Accessible.name: modelData.text
-                                            Accessible.description: modelData.description
-                                            contentItem: Column {
-                                                spacing: Style.px(6, settingsShell.Window.window)
-                                                ConsoleText {
-                                                    width: parent.width
-                                                    text: (targetCard.checked ? "\u2713 " : "") + targetCard.text
-                                                    font.bold: targetCard.checked
-                                                    horizontalAlignment: Text.AlignHCenter
-                                                    elide: Text.ElideRight
-                                                    color: "#ffffff"
-                                                }
-                                                ConsoleText {
-                                                    width: parent.width
-                                                    text: modelData.summary
-                                                    horizontalAlignment: Text.AlignHCenter
-                                                    wrapMode: Text.Wrap
-                                                    color: "#c7c7c7"
-                                                }
-                                            }
-                                            opacity: targetCard.enabled ? 1 : 0.6
-                                            onClicked: calibrationDialog.changeTarget(index)
-                                            Keys.priority: Keys.BeforeItem
-                                            Keys.onPressed: function(event) {
-                                                if (event.key === Qt.Key_Left) calibrationDialog.changeTarget(index - 1)
-                                                else if (event.key === Qt.Key_Right) calibrationDialog.changeTarget(index + 1)
-                                                else if (event.key === Qt.Key_Backtab || event.key === Qt.Key_Up ||
-                                                         (event.key === Qt.Key_Tab && (event.modifiers & Qt.ShiftModifier)))
-                                                    calibrationHost.forceActiveFocus(Qt.TabFocusReason)
-                                                else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Down)
-                                                    (calibrationRunButton.enabled ? calibrationRunButton : calibrationCloseButton).forceActiveFocus(Qt.TabFocusReason)
-                                                else return
-                                                event.accepted = true
-                                            }
-                                        }
-                                    }
-                                }
-                                ConsoleText {
-                                    Layout.fillWidth: true
-                                    Layout.minimumHeight: Style.px(32, settingsShell.Window.window)
-                                    wrapMode: Text.Wrap
-                                    text: calibrationDialog.targets[calibrationDialog.targetIndex].description
-                                }
-                                ConsoleText {
-                                    Layout.fillWidth: true
-                                    text: qsTr("Test your connection first, then continue to test this device's decoder.")
-                                    wrapMode: Text.Wrap
-                                    opacity: 0.7
-                                }
-                                Item { Layout.fillHeight: true }
-                                Pane {
-                                    Layout.fillWidth: true
-                                    padding: Style.px(0, settingsShell.Window.window)
-                                    readonly property string grade: calibrationDialog.canContinue ? PyroWaveCalibrator.bandwidthQuality : ""
-                                    readonly property bool warning: grade === "reduced"
-                                    background: Rectangle {
-                                        color: parent.grade === "low" ? "#452b2b" : calibrationDialog.canContinue ? (parent.warning ? "#413824" : "#283b2e") : "#252525"
-                                        radius: Style.px(8, settingsShell.Window.window)
-                                        border.color: parent.grade === "low" ? "#b45c5c" : calibrationDialog.canContinue ? (parent.warning ? "#aa8542" : "#568260") : "#505050"
-                                    }
-                                    contentItem: RowLayout {
-                                        spacing: Style.px(12, settingsShell.Window.window)
-                                        // Keep the text width stable when the spinner appears.
-                                        Item {
-                                            Layout.preferredWidth: Style.px(28, settingsShell.Window.window)
-                                            Layout.preferredHeight: Style.px(28, settingsShell.Window.window)
-                                            BusyIndicator {
-                                                anchors.fill: parent
-                                                running: PyroWaveCalibrator.running
-                                                visible: running
-                                            }
-                                        }
-                                        ColumnLayout {
-                                            Layout.fillWidth: true
-                                            spacing: Style.px(4, settingsShell.Window.window)
-                                            ConsoleText {
-                                                id: calibrationStatusText
-                                                objectName: "pyrowaveCalibrationStatus"
-                                                Layout.fillWidth: true
-                                                Layout.minimumHeight: fontMetrics.height * 3
-                                                verticalAlignment: Text.AlignTop
-                                                wrapMode: Text.Wrap
-                                                text: PyroWaveCalibrator.running && !calibrationSelection.testedHostAvailable ? qsTr("Host went offline. Stopping test…") :
-                                                      calibrationSelection.currentIndex < 0 ? qsTr("No online hosts available. Waiting for discovery.") :
-                                                      !calibrationDialog.hasStarted ? qsTr("Ready to test your connection.") :
-                                                      !calibrationDialog.resultsMatch ? qsTr("Selection changed. Test bandwidth again to continue.") : PyroWaveCalibrator.message
-                                            }
-                                            ConsoleText {
-                                                Layout.fillWidth: true
-                                                Layout.minimumHeight: fontMetrics.height * 2
-                                                opacity: calibrationDialog.canContinue ? 1 : 0
-                                                verticalAlignment: Text.AlignTop
-                                                wrapMode: Text.Wrap
-                                                color: PyroWaveCalibrator.bandwidthQuality === "low" ? "#ef9a9a" :
-                                                       PyroWaveCalibrator.bandwidthQuality === "reduced" ? "#ffd180" : "#a5d6a7"
-                                                text: qsTr("Measured budget: %1 Mbps · Target needs: %2 Mbps including overhead")
-                                                    .arg(PyroWaveCalibrator.bandwidthKbps / 1000).arg(PyroWaveCalibrator.bandwidthTargetKbps / 1000)
-                                            }
-                                            FontMetrics { id: fontMetrics; font: calibrationStatusText.font }
-                                        }
-                                    }
-                                }
-                                ConsoleText {
-                                    Layout.fillWidth: true
-                                    color: "#bdbdbd"
-                                    wrapMode: Text.Wrap
-                                    text: qsTr("↑↓ Navigate  ·  ←→ Choose target  ·  %1 Select  ·  %2 Back")
-                                        .arg(StreamingPreferences.swapFaceButtons ? "B" : "A")
-                                        .arg(StreamingPreferences.swapFaceButtons ? "A" : "B")
-                                }
-                            }
-                        }
-                        ColumnLayout {
-                            spacing: Style.px(8, settingsShell.Window.window)
-                            ConsoleText {
-                                Layout.fillWidth: true
-                                font.bold: true
-                                text: calibrationDialog.targets[calibrationDialog.targetIndex].text + " · " + qsTr("%1 FPS").arg(calibrationDialog.testFps)
-                            }
-                            ConsoleText {
-                                objectName: "pyrowaveDecoderStatus"
-                                Layout.fillWidth: true
-                                wrapMode: Text.Wrap
-                                text: PyroWaveCalibrator.message
-                            }
-                            ProgressBar {
-                                Layout.fillWidth: true
-                                from: 0
-                                to: calibrationDialog.rows.length * 4
-                                value: calibrationDialog.samples.length
-                                visible: PyroWaveCalibrator.running
-                            }
-                            Row {
-                                id: calibrationHeaders
-                                Layout.fillWidth: true
-                                spacing: Style.px(6, settingsShell.Window.window)
-                                ConsoleText { width: Style.px(72, settingsShell.Window.window); text: qsTr("Resolution") }
-                                ConsoleText { width: (calibrationHeaders.width - 84) / 2; text: "4:4:4"; horizontalAlignment: Text.AlignHCenter }
-                                ConsoleText { width: (calibrationHeaders.width - 84) / 2; text: "4:2:0"; horizontalAlignment: Text.AlignHCenter }
-                            }
-                            Flickable {
-                                id: calibrationResults
-                                objectName: "pyrowaveCalibrationResults"
-                                Layout.fillWidth: true
-                                Layout.fillHeight: true
-                                clip: true
-                                contentWidth: width
-                                contentHeight: calibrationTable.height
-                                boundsBehavior: Flickable.StopAtBounds
-                                ScrollBar.vertical: ScrollBar {}
-                                function ensureFocusedVisible() {
-                                    var item = Window.activeFocusItem
-                                    if (!item) return
-                                    var ancestor = item
-                                    while (ancestor && ancestor !== contentItem) ancestor = ancestor.parent
-                                    if (!ancestor) return
-                                    var position = item.mapToItem(contentItem, 0, 0)
-                                    if (position.y < contentY) contentY = position.y
-                                    else if (position.y + item.height > contentY + height)
-                                        contentY = Math.min(Math.max(0, contentHeight - height), position.y + item.height - height)
-                                }
-                                Window.onActiveFocusItemChanged: ensureFocusedVisible()
-                                onHeightChanged: ensureFocusedVisible()
-                                Column {
-                                    id: calibrationTable
-                                    width: parent.width
-                                    spacing: Style.px(6, settingsShell.Window.window)
-                                    ConsoleText {
-                                        width: parent.width
-                                        visible: calibrationDetails.checked
-                                        wrapMode: Text.Wrap
-                                        text: PyroWaveCalibrator.linkSummary + " " +
-                                              qsTr("Rates include FEC and packet overhead. Quality is relative to the developer's recommended image bitrate. Every selected target is tested afresh.")
-                                    }
-                                    Flow {
-                                        width: parent.width
-                                        spacing: Style.px(12, settingsShell.Window.window)
-                                        Repeater {
-                                            model: [
-                                                { tier: "any", text: qsTr("Any display") },
-                                                { tier: "vrr", text: qsTr("Needs VRR") },
-                                                { tier: "vrrLarge", text: qsTr("VRR · Smooth") },
-                                                { tier: "slow", text: qsTr("Can't keep up") }
-                                            ]
-                                            delegate: Row {
-                                                spacing: Style.px(12, settingsShell.Window.window)
-                                                Rectangle {
-                                                    width: Style.px(8, settingsShell.Window.window); height: Style.px(8, settingsShell.Window.window); radius: Style.px(4, settingsShell.Window.window)
-                                                    anchors.verticalCenter: parent.verticalCenter
-                                                    color: calibrationDialog.tierColors[modelData.tier]
-                                                }
-                                                ConsoleText { text: modelData.text; font.pixelSize: Style.typeSize("body", settingsShell.Window.window) }
-                                            }
-                                        }
-                                    }
-                                    Repeater {
-                                        model: calibrationDetails.checked ? [
-                                            { tier: "any", text: qsTr("Any display: 99% of frames use at most 60% of each frame, leaving room for a live stream's extra work with or without VRR.") },
-                                            { tier: "vrr", text: qsTr("Needs VRR: slow frames use up to 80% of each frame. VRR hides the occasional late one; a fixed-refresh display may stutter.") },
-                                            { tier: "vrrLarge", text: qsTr("Needs VRR · Smooth mode: slow frames use nearly the whole frame. Only the Smooth VRR latency mode's larger buffer hides them.") },
-                                            { tier: "slow", text: qsTr("Can't keep up: at %1 FPS, more than 1 frame in 100 takes longer than a frame to decode and draw. Expect stutter; it can still be selected.").arg(calibrationDialog.testFps) }
-                                        ] : []
-                                        delegate: Row {
-                                            spacing: Style.px(6, settingsShell.Window.window)
-                                            Rectangle {
-                                                width: Style.px(10, settingsShell.Window.window)
-                                                height: Style.px(10, settingsShell.Window.window)
-                                                radius: Style.px(5, settingsShell.Window.window)
-                                                anchors.verticalCenter: parent.verticalCenter
-                                                color: calibrationDialog.tierColors[modelData.tier]
-                                            }
-                                            ConsoleText {
-                                                width: calibrationTable.width - 16
-                                                wrapMode: Text.Wrap
-                                                text: modelData.text
-                                            }
-                                        }
-                                    }
-
-                                    ConsoleText {
-                    role: "secondary"
-                                        width: parent.width
-                                        wrapMode: Text.Wrap
-                                        visible: calibrationDetails.checked
-                                        text: qsTr("Reduced or low quality means the image bitrate is below the developer's recommendation. This can follow your chosen target, network limits, or device limits.")
-                                    }
-
-
-
-                                    Repeater {
-                                        id: calibrationRows
-                                        model: calibrationDialog.rows
-                                        delegate: Row {
-                                            id: calibrationRow
-                                            width: calibrationTable.width
-                                            spacing: Style.px(6, settingsShell.Window.window)
-                                            readonly property int rowIndex: index
-                                            readonly property var rowData: modelData
-                                            property alias columns: calibrationChroma
-
-                                            ConsoleText {
-                                                width: Style.px(72, settingsShell.Window.window)
-                                                text: calibrationRow.rowData.name
-                                                anchors.verticalCenter: parent.verticalCenter
-                                            }
-
-                                            Repeater {
-                                                id: calibrationChroma
-                                                // 4:4:4 then 4:2:0, each HDR then SDR
-                                                model: [[0, 1], [2, 3]]
-                                                delegate: Column {
-                                                    id: chromaColumn
-                                                    readonly property var modes: modelData
-                                                    property alias formats: calibrationFormats
-                                                    width: (calibrationTable.width - 84) / 2
-                                                    spacing: Style.px(2, settingsShell.Window.window)
-
-                                                    Repeater {
-                                                        id: calibrationFormats
-                                                        model: chromaColumn.modes
-                                                        delegate: CalibrationButton {
-                                                            id: optionButton
-                                                            objectName: "pyrowaveCalibrationOption" + (calibrationRow.rowIndex * 4 + modelData)
-                                                            width: parent.width
-                                                            height: Style.px(44, settingsShell.Window.window)
-                                                            padding: Style.px(6, settingsShell.Window.window)
-                                                            topPadding: Style.px(4, settingsShell.Window.window)
-                                                            bottomPadding: Style.px(4, settingsShell.Window.window)
-                                                            topInset: 0
-                                                            bottomInset: 0
-                                                            leftInset: 0
-                                                            rightInset: 0
-                                                            readonly property var option: calibrationDialog.sample(calibrationRow.rowIndex, modelData)
-                                                            readonly property bool hdr: modelData % 2 === 0
-                                                            enabled: calibrationDialog.canApply(option)
-                                                            Accessible.name: calibrationDialog.headline(option, hdr)
-                                                            Accessible.description: option && option.valid ? calibrationDialog.frameCost(option) : ""
-                                                            ToolTip.delay: 400
-                                                            ToolTip.visible: hovered && ToolTip.text !== ""
-                                                            ToolTip.text: calibrationDialog.optionDetail(option)
-                                                            onClicked: calibrationDialog.applyChoice(option)
-                                                            Keys.onPressed: function(event) {
-                                                                var mode = modelData
-                                                                var row = calibrationRow.rowIndex
-                                                                if (event.key === Qt.Key_Left || event.key === Qt.Key_Right) {
-                                                                    calibrationDialog.focusOption(row, event.key === Qt.Key_Left ? mode % 2 : 2 + mode % 2, 0)
-                                                                }
-                                                                else if (event.key === Qt.Key_Up || event.key === Qt.Key_Backtab ||
-                                                                         (event.key === Qt.Key_Tab && (event.modifiers & Qt.ShiftModifier))) {
-                                                                    calibrationDialog.focusOption(mode % 2 ? row : row - 1,
-                                                                        mode % 2 ? mode - 1 : mode + 1, -1)
-                                                                }
-                                                                else if (event.key === Qt.Key_Down || event.key === Qt.Key_Tab) {
-                                                                    calibrationDialog.focusOption(mode % 2 ? row + 1 : row,
-                                                                        mode % 2 ? mode - 1 : mode + 1, 1)
-                                                                }
-                                                                else return
-                                                                event.accepted = true
-                                                            }
-
-                                                            contentItem: Column {
-                                                                spacing: Style.px(2, settingsShell.Window.window)
-                                                                opacity: !optionButton.enabled ? 0.6 : optionButton.activeFocus || optionButton.hovered ? 1.0 : optionButton.option && !optionButton.option.keepsUp ? 0.7 : 1.0
-
-                                                                ConsoleText {
-                                                                    width: parent.width
-                                                                    horizontalAlignment: Text.AlignHCenter
-                                                                    elide: Text.ElideRight
-                                                                    text: calibrationDialog.headline(optionButton.option, optionButton.hdr)
-                                                                }
-
-                                                                Row {
-                                                                    anchors.horizontalCenter: parent.horizontalCenter
-                                                                    spacing: Style.px(6, settingsShell.Window.window)
-
-                                                                    Rectangle {
-                                                                        width: Style.px(10, settingsShell.Window.window)
-                                                                        height: Style.px(10, settingsShell.Window.window)
-                                                                        radius: Style.px(5, settingsShell.Window.window)
-                                                                        anchors.verticalCenter: parent.verticalCenter
-                                                                        visible: !!optionButton.option
-                                                                        color: calibrationDialog.tierColor(optionButton.option)
-                                                                    }
-
-                                                                    ConsoleText {
-                                                                        width: Math.min(implicitWidth, optionButton.width - 30)
-                                                                        elide: Text.ElideRight
-                                                                        text: calibrationDialog.tierText(optionButton.option)
-
-                                                                        // Untested cells keep the style's text color
-                                                                        Binding on color {
-                                                                            when: !!optionButton.option
-                                                                            value: calibrationDialog.tierColor(optionButton.option)
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
 
+                Label {
+                    visible: settingsShell.desktopPreferences
+                    text: qsTr("Display & pacing")
+                    font.pixelSize: 19; font.weight: Font.DemiBold
+                    leftPadding: 12; topPadding: 22; bottomPadding: 10
+                }
                 ConsoleSettingRow {
                     visible: SystemProperties.hasDesktopEnvironment
                     width: parent.width
@@ -1954,7 +1464,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: vrrForced ?
                                       qsTr("Borderless windowed mode is required for active VRR streaming. Your saved display mode will be restored for non-VRR sessions.")
                                     :
@@ -1979,7 +1489,7 @@ FocusScope {
 
                         ToolTip.delay: 1000
                         ToolTip.timeout: 5000
-                        ToolTip.visible: hovered
+                        ToolTip.visible: !settingsShell.desktopPreferences && hovered
                         ToolTip.text: qsTr("Disabling V-Sync allows sub-frame rendering latency, but it can display visible tearing")
                     }
 
@@ -1997,8 +1507,8 @@ FocusScope {
                         }
                         ToolTip.delay: 1000
                         ToolTip.timeout: 5000
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Frame pacing reduces micro-stutter by delaying frames that come in too early")
+                        ToolTip.visible: !settingsShell.desktopPreferences && hovered
+                        ToolTip.text: !enabled && settingsShell.desktopPreferences ? qsTr("Enable V-Sync to change frame pacing.") : qsTr("Frame pacing reduces micro-stutter by delaying frames that come in too early")
                     }
 
                     ConsoleCheckBox {
@@ -2008,18 +1518,79 @@ FocusScope {
                         font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
                         enabled: StreamingPreferences.enableVsync
                         checked: StreamingPreferences.enableVrr
-                        onCheckedChanged: {
+                        onToggled: {
                             StreamingPreferences.enableVrr = checked
+                            if (Qt.platform.os === "windows" && !StreamingPreferences.ultraLowLatencyVrr) {
+                                fpsComboBox.swapVrrRate(checked)
+                            }
                         }
 
                         ToolTip.delay: 1000
                         ToolTip.timeout: 5000
-                        ToolTip.visible: hovered
+                        ToolTip.visible: !settingsShell.desktopPreferences && hovered
                         ToolTip.text: enabled ?
-                                          qsTr("VRR uses adaptive presentation in borderless fullscreen. Choose your display's full refresh rate, or a lower VRR option for more headroom or lower latency.")
-                                        :
+                                          qsTr("VRR uses adaptive presentation in borderless fullscreen.") :
                                           qsTr("VRR requires V-Sync. Enable V-Sync to change this setting.")
                     }
+
+                    Timer {
+                        id: gr10Detector
+                        property int dockState: SystemProperties.Gr10Absent
+                        interval: 2000
+                        repeat: true
+                        triggeredOnStart: true
+                        running: Qt.platform.os === "linux" && parent.visible
+                        onTriggered: dockState = SystemProperties.benqGr10State()
+                    }
+
+                    ConsoleCheckBox {
+                        objectName: "benqGr10VrrRestart"
+                        readonly property bool helpDialogOnly: true
+                        width: parent.width
+                        visible: gr10Detector.dockState !== SystemProperties.Gr10Absent
+                        enabled: StreamingPreferences.enableVrr && StreamingPreferences.enableVsync
+                        text: qsTr("Restart BenQ dock to restore VRR")
+                        font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
+                        checked: StreamingPreferences.benqGr10VrrRestart
+                        onToggled: StreamingPreferences.benqGr10VrrRestart = checked
+                        description: qsTr("When Moonlight detects a lost VRR range on the display connected through a supported BenQ GR10, it can restart the dock before streaming. USB and Ethernet briefly disconnect.") +
+                                     (gr10Detector.dockState === SystemProperties.Gr10NeedsHelper ?
+                                          "\n\n" + qsTr("Install or update the SteamOS GR10 recovery helper to use this setting.") : "")
+                    }
+
+                    ConsoleCheckBox {
+                        width: parent.width
+                        objectName: "ultraLowLatencyVrr"
+                        hoverEnabled: true
+                        text: qsTr("Ultra Low Latency VRR")
+                        visible: StreamingPreferences.enableVrr
+                        enabled: StreamingPreferences.enableVsync && StreamingPreferences.enableVrr
+                        checked: StreamingPreferences.ultraLowLatencyVrr
+                        onToggled: {
+                            if (checked) fpsComboBox.swapVrrRate(true)
+                            StreamingPreferences.ultraLowLatencyVrr = checked
+                        }
+
+                        ToolTip.delay: 1000
+                        ToolTip.timeout: 10000
+                        ToolTip.visible: !settingsShell.desktopPreferences && hovered
+                        ToolTip.text: qsTr("Ultra Low Latency uses scheduled presentation on supported systems. Latency savings depend on the display, frame rate, and adaptive buffer.") + "\n\n" +
+                                      qsTr("Uses low-latency presentation on supported Windows 11 systems, external Mac VRR displays in native Metal fullscreen, SteamOS 3.10 or later, and Linux Wayland displays that support scheduled Vulkan presentation. SteamOS Desktop Mode also requires compositor commit timing. Your VRR timing profile still controls Moonlight's adaptive buffer.") + "\n\n" +
+                                      qsTr("Recommends 116 FPS on a 120 Hz display while preserving custom frame rates. If low-latency presentation is unavailable, standard VRR and the configured buffer are used.")
+                    }
+                }
+
+                ConsoleCheckBox {
+                    width: parent.width
+                    objectName: "steamPerformanceOverlayWarning"
+                    text: qsTr("Warn when the Steam Performance Overlay is off")
+                    visible: SystemProperties.supportsSteamPerformanceOverlayWarning
+                    checked: StreamingPreferences.steamPerformanceOverlayWarning
+                    onToggled: StreamingPreferences.steamPerformanceOverlayWarning = checked
+
+                    ToolTip.delay: 1000
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
+                    ToolTip.text: qsTr("Gamescope bugs can prevent VRR from working with the Steam Performance Overlay off. The warning recommends setting the overlay to level 1 or higher.")
                 }
 
                 VrrTimingSettings {
@@ -2048,25 +1619,8 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 10000
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Leaves source frame-time variation within your tolerance unchanged. Corrects only the excess, with a total timing adjustment of at most one tolerance. Absorb microstutter allows more smoothing and delay. Does not blend images or eliminate game stalls.") + "\n\n" +
-                                  qsTr("Reconnect the stream after changing this setting.")
-                }
-
-                ConsoleCheckBox {
-                    hoverEnabled: true
-                    text: qsTr("Absorb microstutter (adds latency)")
-                    font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
-                    visible: StreamingPreferences.enableVrr
-                    enabled: StreamingPreferences.enableVsync && StreamingPreferences.enableVrr &&
-                             StreamingPreferences.smoothVrrFrameTiming
-                    checked: StreamingPreferences.absorbVrrMicrostutter
-                    onCheckedChanged: StreamingPreferences.absorbVrrMicrostutter = checked
-
-                    ToolTip.delay: 1000
-                    ToolTip.timeout: 10000
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Lets Reduce judder even out short frame-time spikes from the game or host. Keeps a small reserve and allows more delay while frame times are uneven. Requires Reduce judder. Large gaps remain visible.") + "\n\n" +
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
+                    ToolTip.text: qsTr("Adjusts when frames are shown to smooth small variations in frame timing. This can add a small amount of delay.") + "\n\n" +
                                   qsTr("Reconnect the stream after changing this setting.")
                 }
 
@@ -2080,7 +1634,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 10000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Holds an AMD GPU at its high-performance clocks for the whole stream so it cannot drop its clocks between frames, which can delay when the display shows a frame that was ready on time. Uses more power and reduces battery life. Has no effect if GPU clocks are already set manually.") + "\n\n" +
                                   qsTr("Takes effect at the start of the next stream.")
                 }
@@ -2108,7 +1662,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: enabled ?
                                       qsTr("The stream will be HDR-capable, but some games may require an HDR monitor on your host PC to enable HDR mode.")
                                     :
@@ -2120,7 +1674,8 @@ FocusScope {
         ConsoleSettingsSection {
             width: parent.width - (parent.leftPadding + parent.rightPadding)
             padding: Style.px(0, settingsShell.Window.window)
-            visible: settingsShell.category === 5
+            readonly property int settingsCategory: 5
+            visible: settingsShell.indexing || settingsShell.category === settingsCategory
             title: qsTr("VRR diagnostics")
             font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
 
@@ -2189,7 +1744,8 @@ FocusScope {
         ConsoleSettingsSection {
 
             id: audioSettingsGroupBox
-            visible: settingsShell.category === 1
+            readonly property int settingsCategory: 1
+            visible: settingsShell.indexing || settingsShell.category === settingsCategory
             width: (parent.width - (parent.leftPadding + parent.rightPadding))
             padding: Style.px(0, settingsShell.Window.window)
             title: qsTr("Audio")
@@ -2284,7 +1840,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("You must restart any game currently in progress for this setting to take effect")
                 }
 
@@ -2301,7 +1857,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Mutes Moonlight's audio when you Alt+Tab out of the stream or click on a different window.")
                 }
             }
@@ -2309,7 +1865,8 @@ FocusScope {
 
         ConsoleSettingsSection {
             id: hostSettingsGroupBox
-            visible: settingsShell.category === 3
+            readonly property int settingsCategory: 3
+            visible: settingsShell.indexing || settingsShell.category === settingsCategory
             width: (parent.width - (parent.leftPadding + parent.rightPadding))
             padding: Style.px(0, settingsShell.Window.window)
             title: qsTr("Host")
@@ -2342,7 +1899,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("This will close the app or game you are streaming when you end your stream. You will lose any unsaved progress!")
                 }
             }
@@ -2350,7 +1907,8 @@ FocusScope {
 
         ConsoleSettingsSection {
             id: uiSettingsGroupBox
-            visible: settingsShell.category === 4
+            readonly property int settingsCategory: 4
+            visible: settingsShell.indexing || settingsShell.category === settingsCategory
             width: (parent.width - (parent.leftPadding + parent.rightPadding))
             padding: Style.px(0, settingsShell.Window.window)
             title: qsTr("Interface")
@@ -2359,6 +1917,14 @@ FocusScope {
             Column {
                 anchors.fill: parent
                 spacing: 0
+
+                ConsoleButton {
+                    objectName: "uiFullscreenButton"
+                    visible: SystemProperties.hasDesktopEnvironment
+                    text: settingsShell.Window.window && settingsShell.Window.window.visibility === Window.FullScreen ? qsTr("Exit fullscreen") : qsTr("Enter fullscreen")
+                    textAlignment: Text.AlignLeft
+                    onClicked: settingsShell.Window.window.toggleUiFullscreen()
+                }
 
                 ConsoleCheckBox {
                     width: parent.width
@@ -2535,9 +2101,7 @@ FocusScope {
                                 ToolTip.show(qsTr("You must restart Moonlight for this change to take effect"), 5000)
                             }
                             else {
-                                // Force the back operation to pop any AppView pages that exist.
-                                // The AppView stops working after retranslate() for some reason.
-                                window.clearOnBack = true
+                                window.libraryNeedsReload = true
 
                                 // Signal other controls to adjust their text
                                 languageChanged()
@@ -2660,7 +2224,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Updates your Discord status to display the name of the game you're streaming.")
                 }
 
@@ -2676,7 +2240,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Prevents the screensaver from starting or the display from going to sleep while streaming.")
                 }
             }
@@ -2693,7 +2257,8 @@ FocusScope {
 
         ConsoleSettingsSection {
             id: inputSettingsGroupBox
-            visible: settingsShell.category === 2
+            readonly property int settingsCategory: 2
+            visible: settingsShell.indexing || settingsShell.category === settingsCategory
             width: (parent.width - (parent.leftPadding + parent.rightPadding))
             padding: Style.px(0, settingsShell.Window.window)
             title: qsTr("Mouse & keyboard")
@@ -2716,7 +2281,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 10000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("This enables seamless mouse control without capturing the client's mouse cursor. It is ideal for remote desktop usage but will not work in most games.") + " " +
                                   qsTr("You can toggle this while streaming using Ctrl+Alt+Shift+M.") + "\n\n" +
                                   qsTr("NOTE: Due to a bug in GeForce Experience, this option may not work properly if your host PC has multiple monitors.")
@@ -2759,7 +2324,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("When checked, the touchscreen acts like a trackpad. When unchecked, the touchscreen will directly control the mouse pointer.")
                 }
 
@@ -2791,7 +2356,8 @@ FocusScope {
 
         ConsoleSettingsSection {
             id: gamepadSettingsGroupBox
-            visible: settingsShell.category === 2
+            readonly property int settingsCategory: 2
+            visible: settingsShell.indexing || settingsShell.category === settingsCategory
             width: (parent.width - (parent.leftPadding + parent.rightPadding))
             padding: Style.px(0, settingsShell.Window.window)
             title: qsTr("Controllers")
@@ -2813,7 +2379,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("This switches gamepads into a Nintendo-style button layout")
                 }
 
@@ -2829,7 +2395,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Forces a single gamepad to always stay connected to the host, even if no gamepads are actually connected to this PC.") + " " +
                                   qsTr("Only enable this option when streaming a game that doesn't support gamepads being connected after startup.")
                 }
@@ -2859,7 +2425,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Allows Moonlight to capture gamepad inputs even if it's not the current window in focus")
                 }
 
@@ -2876,7 +2442,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 10000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Announces a Steam Controller (2026) on a USB cable or the wireless puck to the host as a Steam Controller with both trackpads, gyro, grip sensors, battery and Steam haptics, and relays its firmware attributes.") + " " +
                                   qsTr("A client PC running Steam owns the controller first; close Steam or stop Steam Input for it.") + "\n\n" +
                                   qsTr("NEVER start a controller firmware update from Steam while streaming. The update would target the virtual controller on the host, not the real controller; it cannot succeed and may leave Steam confused. Update firmware with the controller connected directly to a PC running Steam.")
@@ -2896,7 +2462,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Asks the firmware for the raw IMU and advertises motion to the host; the host decides when it wants the reports.")
                 }
 
@@ -2914,7 +2480,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Sends the left pad as finger 0 in the left half and the right pad as finger 1 in the right half of one touchpad, which a DualShock 4 emulation splits back.") + " " +
                                   qsTr("Turn it off only for a host that understands two touchpads.")
                 }
@@ -3024,7 +2590,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("A rumble from the host is refreshed on the controller every 40 ms until this time passes, then the motors stop; choose Unlimited only when the host reliably sends a stop.")
                 }
                 }
@@ -3043,7 +2609,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Divides each stick axis by the largest deflection seen this session and clamps to the unit circle. Off by default: Steam's own calibration expects the controller's native range.")
                 }
 
@@ -3098,7 +2664,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Bluetooth LE only: added to the gain of Steam's trackpad tick and click commands, clamped to the firmware's +6 dB ceiling. USB and puck links are not affected.")
                 }
                 }
@@ -3154,7 +2720,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Bluetooth LE only: Steam's slide texture is 400 us pulses with no gain field, so this lengthens their on-time instead. Stops are untouched.")
                 }
                 }
@@ -3206,7 +2772,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Bluetooth LE only: written as the firmware's haptic master gain setting (76) with the link's own settings and cleared at stream end. Steam never writes it; if the firmware honours it, everything gets stronger and the two knobs above are unnecessary.")
                 }
                 }
@@ -3215,7 +2781,8 @@ FocusScope {
 
         ConsoleSettingsSection {
             id: advancedSettingsGroupBox
-            visible: settingsShell.category === 6
+            readonly property int settingsCategory: 6
+            visible: settingsShell.indexing || settingsShell.category === settingsCategory
             width: (parent.width - (parent.leftPadding + parent.rightPadding))
             padding: Style.px(0, settingsShell.Window.window)
             title: qsTr("Advanced")
@@ -3333,31 +2900,12 @@ FocusScope {
                 }
 
                 ConsoleCheckBox {
-                    id: unlockBitrate
-                    width: parent.width
-                    text: qsTr("Unlock bitrate limit (Experimental)")
-                    font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
-
-                    checked: StreamingPreferences.unlockBitrate
-                    onCheckedChanged: {
-                        StreamingPreferences.unlockBitrate = checked
-                        StreamingPreferences.bitrateKbps = Math.min(StreamingPreferences.bitrateKbps, slider.to)
-
-                    }
-
-                    ToolTip.delay: 1000
-                    ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("This unlocks extremely high video bitrates for use with Sunshine hosts. It should only be used when streaming over an Ethernet LAN connection.")
-                }
-
-                ConsoleCheckBox {
                     width: parent.width
                     text: qsTr("Notify me about prerelease and nightly updates")
                     font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
                     checked: AutoUpdateChecker.notifyPrereleases
                     onClicked: AutoUpdateChecker.notifyPrereleases = checked
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Enabled by default. Turn off to receive only stable update notifications. Updates are never installed automatically.")
                 }
 
@@ -3405,7 +2953,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Display real-time stream performance information while streaming.") + "\n\n" +
                                   qsTr("You can toggle it at any time while streaming using Ctrl+Alt+Shift+S or Select+L1+R1+X.") + "\n\n" +
                                   qsTr("The performance overlay is not supported on Steam Link or Raspberry Pi.")
@@ -3423,7 +2971,7 @@ FocusScope {
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 10000
-                    ToolTip.visible: hovered
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
                     ToolTip.text: qsTr("Shows planned, submitted and displayed frame intervals in separate lanes during VRR streaming, so you can see where a stutter starts. Variation under 1 ms is drawn flat.") + "\n\n" +
                                   qsTr("You can toggle it at any time while streaming using Ctrl+Alt+Shift+F or Select+L1+R1+Y (Triangle).")
                 }
@@ -3431,7 +2979,8 @@ FocusScope {
         }
     Column {
         id: aboutColumn
-        visible: settingsShell.category === 7
+        readonly property int settingsCategory: 7
+        visible: settingsShell.indexing || settingsShell.category === settingsCategory
         width: settingsPage.width; spacing: Style.px(16, settingsShell.Window.window)
         ConsoleText { role: "heading"; text: qsTr("About Moonlight") }
         ConsoleText { role: "secondary"; text: qsTr("Version %1").arg(SystemProperties.versionString) }
@@ -3451,8 +3000,32 @@ FocusScope {
     }
     }
 }
+    DesktopSettingsResults {
+        id: results
+        objectName: "desktopSettingsResults"
+        x: settingsPage.x; y: settingsPage.y; width: settingsPage.width; height: settingsPage.height
+        visible: settingsShell.searching
+        catalog: settingsShell.catalog
+        query: searchField.text
+        onPicked: function(entry) { settingsShell.jumpTo(entry) }
+        Keys.onUpPressed: step(-1)
+        Keys.onDownPressed: step(1)
+        Keys.onReturnPressed: choose()
+        Keys.onEnterPressed: choose()
+        Keys.onEscapePressed: { searchField.clear(); settingsShell.searchFocus() }
+        Keys.onBacktabPressed: settingsShell.searchFocus()
+        Keys.onTabPressed: doneButton.forceActiveFocus(Qt.TabFocusReason)
+    }
+    Binding {
+        target: helpText
+        property: "text"
+        when: !settingsShell.desktopPreferences && !!settingsShell.hoverRow && !!settingsShell.hoverRow.settingsHelp &&
+              settingsShell.hoverRow.helpDialogOnly !== true && (!settingsShell.hoverRow.target || settingsShell.hoverRow.target.helpDialogOnly !== true)
+        value: settingsShell.hoverRow ? settingsShell.hoverRow.settingsHelp : ""
+    }
     Rectangle {
         id: helpPanel
+        visible: !settingsShell.desktopPreferences
         x: settingsPage.x; width: settingsPage.width
         height: Style.px(112, settingsShell.Window.window)
         anchors.bottom: parent.bottom
@@ -3466,6 +3039,7 @@ FocusScope {
             ConsoleText {
                 id: helpText; width: parent.width - Style.px(16, settingsShell.Window.window); role: "secondary"; wrapMode: Text.Wrap
                 text: settingsShell.categoryMenuFocused ? qsTr("Choose a category. Press Right or Confirm to open its settings.") :
+                      settingsShell.helpDialogOnly ? "" :
                       settingsShell.activeRow && settingsShell.activeRow.settingsHelp ? settingsShell.activeRow.settingsHelp : settingsShell.activeRow && settingsShell.activeRow.settingsAction === true ? qsTr("Confirm to select this action. Press Left to return to categories.") : qsTr("Confirm to change this setting. Press Left to return to categories.")
             }
         }
@@ -3474,7 +3048,7 @@ FocusScope {
             width: overflowLabel.implicitWidth + Style.px(16, settingsShell.Window.window)
             height: overflowLabel.implicitHeight + Style.px(8, settingsShell.Window.window)
             color: Style.control; radius: Style.px(4, settingsShell.Window.window)
-            visible: settingsShell.optionsAvailable && helpText.implicitHeight > helpViewport.height
+            visible: settingsShell.optionsAvailable && (settingsShell.helpDialogOnly || helpText.implicitHeight > helpViewport.height)
             ConsoleText { id: overflowLabel; anchors.centerIn: parent; role: "caption"; text: qsTr("More help…") }
             MouseArea { anchors.fill: parent; onClicked: settingsShell.optionsAction() }
         }

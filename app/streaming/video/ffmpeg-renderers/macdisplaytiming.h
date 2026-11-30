@@ -14,6 +14,7 @@ struct MacDisplayTiming {
     double displayUpdateGranularity = 0;
     unsigned int displayId = 0;
     bool nativeFullscreen = false;
+    bool externalDisplay = false;
 
     bool hasValidTiming() const
     {
@@ -30,6 +31,29 @@ struct MacDisplayTiming {
         // Fixed-refresh screens report equal minimum and maximum intervals.
         return hasValidTiming() &&
             maximumRefreshInterval - minimumRefreshInterval > 0.000001;
+    }
+
+    bool supportsExternalVariableRefresh() const
+    {
+        return displayId != 0 && externalDisplay && supportsVariableRefresh();
+    }
+
+    bool supportsExternalVariableRefreshRate(int fps) const
+    {
+        if (fps <= 0 || !supportsExternalVariableRefresh()) {
+            return false;
+        }
+        const double interval = 1.0 / fps;
+        return interval >= minimumRefreshInterval && interval <= maximumRefreshInterval;
+    }
+
+    bool matchesExternalVariableRefresh(const MacDisplayTiming& target) const
+    {
+        return supportsExternalVariableRefresh() && target.supportsExternalVariableRefresh() &&
+            displayId == target.displayId && maximumFramesPerSecond == target.maximumFramesPerSecond &&
+            std::abs(minimumRefreshInterval - target.minimumRefreshInterval) <= 1e-9 &&
+            std::abs(maximumRefreshInterval - target.maximumRefreshInterval) <= 1e-9 &&
+            std::abs(displayUpdateGranularity - target.displayUpdateGranularity) <= 1e-9;
     }
 };
 
