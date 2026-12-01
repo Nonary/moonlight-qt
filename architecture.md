@@ -1808,9 +1808,11 @@ that desktop presentation qualifies. The extension and surface features are
 queried at runtime.
 The Flatpak pins the same Vulkan headers as its libplacebo build and checks
 the shipped renderer for scheduled FIFO. Its x86-64 launcher tests whether the
-host Gamescope layer loads inside the sandbox. If it needs the host C++ runtime
-and that runtime is compatible, the launcher preloads just that library for the
-Moonlight process.
+host Gamescope layer loads inside the sandbox. A successful probe puts
+Moonlight's manifest ahead of runtime extensions so Vulkan uses the host layer.
+If the layer needs the host C++ runtime and the retry succeeds, the launcher
+preloads that library for Moonlight. An explicit implicit-layer search path
+takes precedence.
 
 The Vulkan dispatch bridge adds present IDs and absolute targets to libplacebo's
 existing swapchain operations and keeps its render-complete semaphore. The
