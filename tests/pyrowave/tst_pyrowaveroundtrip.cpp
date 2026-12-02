@@ -718,7 +718,7 @@ void runCase(pyrowave_device device, int width, int height, bool chroma444, size
         fillTestImage(source, frameIndex);
         auto input = source.buffer();
         pyrowave_rate_control rate = { budget };
-        if (pyrowave_encoder_encode_cpu_synchronous(encoder, &input, &rate) != PYROWAVE_SUCCESS) {
+        if (pyrowave_encoder_encode_cpu(encoder, &input, &rate) != PYROWAVE_SUCCESS) {
             expect(false, name + ": encode");
             break;
         }
@@ -864,7 +864,7 @@ void runChromaDetailCase(pyrowave_device device, int width, int height, size_t b
     const size_t shard = 1392 - 16;
     auto input = source.buffer();
     pyrowave_rate_control rate = { budget };
-    if (pyrowave_encoder_encode_cpu_synchronous(encoder, &input, &rate) != PYROWAVE_SUCCESS) {
+    if (pyrowave_encoder_encode_cpu(encoder, &input, &rate) != PYROWAVE_SUCCESS) {
         expect(false, name + ": encode");
     }
     else {
