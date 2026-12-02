@@ -2259,6 +2259,7 @@ ApplicationWindow {
     }
 
     void benqDockUsesMoreHelp() {
+#ifdef Q_OS_LINUX
         QScopedValueRollback<bool> enabledVrr(prefs->enableVrr, true);
         QScopedValueRollback<bool> enabledVsync(prefs->enableVsync, true);
         QQmlApplicationEngine engine;
@@ -2292,6 +2293,9 @@ ApplicationWindow {
         QVERIFY(QMetaObject::invokeMethod(settings, "optionsAction"));
         QTRY_VERIFY(dialog->property("visible").toBool());
         QVERIFY(dialog->property("text").toString().contains("Moonlight cannot access this dock directly"));
+#else
+        QSKIP("BenQ GR10 dock detection runs only on Linux");
+#endif
     }
 
     void settingsCategoriesAndFocus() {
