@@ -1,0 +1,148 @@
+diff --git a/shaders/block_packing.comp b/shaders/block_packing.comp
+--- a/shaders/block_packing.comp
++++ b/shaders/block_packing.comp
+@@ -11,6 +11,7 @@
+ #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+ #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+ #extension GL_EXT_shader_8bit_storage : require
++#extension GL_GOOGLE_include_directive : require
+ 
+ #include "constants.h"
+ 
+@@ -317,7 +318,8 @@
+     uint global_sign_offset = global_planes_offset + subgroupClusteredAdd(required_plane_bytes, 16);
+     global_planes_offset += local_planes_offset;
+ 
+-    uint total_sign_bytes = (subgroupShuffle(total_sign_bits, gl_SubgroupInvocationID | 15u) + 7) / 8;
++    uint total_block_sign_bits = subgroupShuffle(total_sign_bits, gl_SubgroupInvocationID | 15u);
++    uint total_sign_bytes = (total_block_sign_bits + 7) / 8;
+ 
+     // Followed by N code words which map to the local ballot of active 16x16 regions.
+     if (active_code_word)
+@@ -362,6 +364,12 @@
+     for (uint i = index & 15u; i < total_sign_bytes / 4; i += 16)
+     {
+         uint sign_word = shared_sign_bank[linear_block_32x32_index][i];
++        // The decoder consumes only significant coefficient sign bits. The
++        // remaining bits in the final word are unspecified shared memory and
++        // must not make identical coefficient records appear to have changed.
++        uint valid_bits = total_block_sign_bits - 32 * i;
++        if (valid_bits < 32)
++            sign_word &= (1u << valid_bits) - 1u;
+         uint offset_8b = global_sign_offset + 4 * i;
+         bitstream_data_8b.data[offset_8b + 0] = uint8_t(sign_word >> 0);
+         bitstream_data_8b.data[offset_8b + 1] = uint8_t(sign_word >> 8);
+@@ -374,6 +382,20 @@
+     {
+         uint sign_word = shared_sign_bank[linear_block_32x32_index][i / 4];
+         uint offset_8b = global_sign_offset + i;
+-        bitstream_data_8b.data[offset_8b] = uint8_t(sign_word >> (8 * (i & 3u)));
+-    }
+-}
++        uint sign_byte = (sign_word >> (8 * (i & 3u))) & 0xffu;
++        uint valid_bits = total_block_sign_bits - 8 * i;
++        if (valid_bits < 8)
++            sign_byte &= (1u << valid_bits) - 1u;
++        bitstream_data_8b.data[offset_8b] = uint8_t(sign_byte);
++    }
++
++    // Word alignment is part of the transmitted record but not the decoded
++    // coefficients. Clear at most three tail bytes without a CPU record walk.
++    if (payload_total_words != 0)
++    {
++        uint payload_end = 4 * (global_payload_offset + payload_total_words);
++        for (uint offset = global_sign_offset + total_sign_bytes + (index & 15u);
++             offset < payload_end; offset += 16)
++            bitstream_data_8b.data[offset] = uint8_t(0);
++    }
++}
+diff --git a/shaders/wavelet_dequant.comp b/shaders/wavelet_dequant.comp
+--- a/shaders/wavelet_dequant.comp
++++ b/shaders/wavelet_dequant.comp
+@@ -1,4 +1,5 @@
+ #version 450
++#extension GL_GOOGLE_include_directive : require
+ // Copyright (c) 2025 Hans-Kristian Arntzen
+ // SPDX-License-Identifier: MIT
+ #extension GL_KHR_shader_subgroup_basic : require
+@@ -14,6 +15,7 @@
+ #endif
+ 
+ layout(local_size_x = 128) in;
++layout(constant_id = 0) const bool CoalescedStores = false;
+ 
+ layout(set = 0, binding = 0) writeonly uniform image2DArray uDequantImg;
+ 
+@@ -218,6 +220,36 @@
+ }
+ 
+ 
++// Each decoder lane owns a 4x2 patch. Its eight scalar image stores otherwise
++// revisit widely spaced texels across the wave. Stage the tile at full precision
++// so neighboring lanes can write neighboring texels instead. The specialization
++// removes this storage and barrier on drivers using the original path.
++shared float output_values[32 * 32];
++
++void store_coefficients(ivec2 coord, uint local_index, mat2x4 values)
++{
++    if (CoalescedStores)
++    {
++        ivec2 tile_coord = coord & ivec2(31);
++        for (int j = 0; j < 2; j++)
++            for (int i = 0; i < 4; i++)
++                output_values[(tile_coord.y + j) * 32 + tile_coord.x + i] = values[j][i];
++        barrier();
++
++        for (uint i = local_index; i < 32 * 32; i += 128)
++        {
++            ivec2 pixel = ivec2(gl_WorkGroupID.xy) * 32 + ivec2(i % 32, i / 32);
++            imageStore(uDequantImg, ivec3(pixel, registers.output_layer), vec4(output_values[i]));
++        }
++    }
++    else
++    {
++        for (int j = 0; j < 2; j++)
++            for (int i = 0; i < 4; i++)
++                imageStore(uDequantImg, ivec3(coord + ivec2(i, j), registers.output_layer), vec4(values[j][i]));
++    }
++}
++
+ void main()
+ {
+     uint local_index = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+@@ -242,9 +274,22 @@
+ 
+     if (offset_u32 == ~0u)
+     {
+-        for (int j = 0; j < 2; j++)
+-            for (int i = 0; i < 4; i++)
+-                imageStore(uDequantImg, ivec3(coord + ivec2(i, j), registers.output_layer), vec4(0.0));
++        // No lane exchange is needed for a constant tile. Keep this early exit
++        // free of barriers; all lanes in the workgroup see the same offset.
++        if (CoalescedStores)
++        {
++            for (uint i = local_index; i < 32 * 32; i += 128)
++            {
++                ivec2 pixel = ivec2(gl_WorkGroupID.xy) * 32 + ivec2(i % 32, i / 32);
++                imageStore(uDequantImg, ivec3(pixel, registers.output_layer), vec4(0.0));
++            }
++        }
++        else
++        {
++            for (int j = 0; j < 2; j++)
++                for (int i = 0; i < 4; i++)
++                    imageStore(uDequantImg, ivec3(coord + ivec2(i, j), registers.output_layer), vec4(0.0));
++        }
+         return;
+     }
+ 
+@@ -406,7 +451,5 @@
+     }
+ 
+     // Write output.
+-    for (int j = 0; j < 2; j++)
+-        for (int i = 0; i < 4; i++)
+-            imageStore(uDequantImg, ivec3(coord + ivec2(i, j), registers.output_layer), vec4(v[j][i]));
+-}
++    store_coefficients(coord, local_index, v);
++}

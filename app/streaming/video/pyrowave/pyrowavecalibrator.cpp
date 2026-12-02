@@ -254,7 +254,7 @@ struct Renderer {
             const bool compatible = pyrowave_create_device_by_compat(
                 0, 0, nullptr, nullptr,
                 reinterpret_cast<const pyrowave_luid*>(&description.AdapterLuid),
-                &decodeDevice) == PYROWAVE_SUCCESS;
+                VK_QUEUE_GLOBAL_PRIORITY_MEDIUM, &decodeDevice) == PYROWAVE_SUCCESS;
             // Adapter selection accepts a usable plane family. Each SDR/HDR
             // FormatTester then validates its actual format in Decoder::initialize.
             const bool interop = compatible &&
@@ -539,7 +539,7 @@ private:
     {
         auto input = m_Source.buffer();
         pyrowave_rate_control rate = { size_t(double(bitrateKbps) * 1000.0 / m_Fps / 8.0) };
-        if (pyrowave_encoder_encode_cpu_synchronous(m_Encoder, &input, &rate) != PYROWAVE_SUCCESS) {
+        if (pyrowave_encoder_encode_cpu(m_Encoder, &input, &rate) != PYROWAVE_SUCCESS) {
             m_Error = QStringLiteral("Could not encode test image");
             return false;
         }

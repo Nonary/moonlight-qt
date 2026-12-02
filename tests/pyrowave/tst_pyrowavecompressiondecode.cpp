@@ -49,7 +49,7 @@ struct Source {
             input.plane_size_in_bytes[plane] = planes[plane].size();
         }
         pyrowave_rate_control rate = { 128 * 1024 };
-        if (pyrowave_encoder_encode_cpu_synchronous(encoder, &input, &rate) != PYROWAVE_SUCCESS) return {};
+        if (pyrowave_encoder_encode_cpu(encoder, &input, &rate) != PYROWAVE_SUCCESS) return {};
         size_t count = 0;
         if (pyrowave_encoder_compute_num_packets(encoder, 1376, &count) != PYROWAVE_SUCCESS) return {};
         std::vector<pyrowave_packet> packets(count);
