@@ -181,7 +181,7 @@ directory contains the common library.
 | Replay and its contract | [vrrreplay.cpp](tests/vrr/vrrreplay.cpp), [VRR test README](tests/vrr/README.md) |
 | Statistics | [decoder.h](app/streaming/video/decoder.h): `VIDEO_STATS`; overlay formatting in `ffmpeg.cpp` |
 
-For compute-decoded PyroWave 4:4:4, the decoder checks each component's three finest detail bands before dequantization. When all their records are absent, the final inverse wavelet pass uses zero detail coefficients directly. A received record in any of the three bands selects the ordinary reconstruction for that component on that frame.
+For compute-decoded PyroWave 4:4:4, the decoder checks each component's three finest detail bands before dequantization. When the same components have no finest-level records on consecutive frames, the final inverse wavelet pass supplies their zero detail coefficients directly. A change in which components qualify selects ordinary reconstruction for the whole frame. This avoids alternating preparation times and preserves presentation cadence when chroma detail changes every frame.
 
 For a timing change, start with the resolved session parameters, follow
 `VrrPacingWorker` into `schedule()`, then follow the actual presenter call and
