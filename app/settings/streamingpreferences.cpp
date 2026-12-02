@@ -1,5 +1,5 @@
 #include "streamingpreferences.h"
-#include "streaming/video/pyrowave/pyrowavebitrate.h"
+#include "streaming/video/pyrowave/pyrowavecalibrationpolicy.h"
 #include "utils.h"
 #include "streaming/vrrratepolicy.h"
 #include "diagnostics/diagnosticcapture.h"
@@ -274,6 +274,9 @@ void StreamingPreferences::reload()
                                                   static_cast<int>(AudioConfig::AC_STEREO)).toInt());
     videoCodecConfig = static_cast<VideoCodecConfig>(settings.value(SER_VIDEOCFG,
                                                   static_cast<int>(VideoCodecConfig::VCC_AUTO)).toInt());
+    if (autoAdjustBitrate && videoCodecConfig == VCC_FORCE_PYROWAVE) {
+        bitrateKbps = getDefaultPyroWaveBitrate(width, height, fps, enableYUV444, enableHdr);
+    }
     // Retired optional transports must not be restored by old settings.
     settings.remove("pyrowavecompression");
     settings.remove("pyrowavehybrid");
@@ -692,8 +695,7 @@ int StreamingPreferences::getDefaultBitrate(int width, int height, int fps, bool
 
 int StreamingPreferences::getDefaultPyroWaveBitrate(int width, int height, int fps, bool yuv444, bool hdr)
 {
-    // Match the author recommendation shown by calibration without running it.
-    return pyroWaveRecommendedKbps(width, height, fps, yuv444, hdr);
+    return PyroWaveCalibration::defaultWireKbps(width, height, fps, yuv444, hdr);
 }
 
 void StreamingPreferences::applyVrrPreset(int mode)

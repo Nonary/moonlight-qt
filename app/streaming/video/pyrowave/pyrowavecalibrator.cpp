@@ -684,9 +684,9 @@ Sample calibrateFormat(pyrowave_device device, Renderer& renderer, int width, in
     sample.height = height;
     sample.chroma444 = chroma444;
     sample.hdr = hdr;
-    sample.guideKbps = pyroWaveRecommendedKbps(width, height, fps, chroma444, hdr);
+    sample.guideKbps = pyroWaveRecommendedImageKbps(width, height, fps, chroma444, hdr);
     const int wireCapKbps = PyroWaveCalibration::wireTarget(target, linkCapKbps, linkSpeedKbps,
-        PyroWaveCalibration::roundUp(pyrowave::bandwidth::total_kbps(sample.guideKbps, fps, transport)));
+        PyroWaveCalibration::wireKbps(sample.guideKbps, fps, transport));
     const int imageCapKbps = PyroWaveCalibration::imageCapacity(wireCapKbps, fps, transport);
     if (imageCapKbps < 5000) {
         sample.error = QStringLiteral("Not enough stable bandwidth after FEC and packet overhead");
@@ -699,7 +699,7 @@ Sample calibrateFormat(pyrowave_device device, Renderer& renderer, int width, in
     sample.linkLimited = topKbps < (target <= PyroWaveCalibration::Recommended ?
                                    sample.targetKbps : sample.guideKbps);
     const auto wireKbps = [&](int imageKbps) {
-        return PyroWaveCalibration::roundUp(pyrowave::bandwidth::total_kbps(imageKbps, fps, transport));
+        return PyroWaveCalibration::wireKbps(imageKbps, fps, transport);
     };
     const auto quality = [&](int kbps) {
         return pyroWaveQualityDb(width, height, fps, chroma444, hdr, kbps);
@@ -859,7 +859,7 @@ int PyroWaveCalibrator::bandwidthTargetKbps() const
     const int image = PyroWaveCalibration::imageTarget(
         target == Minimum ? PyroWaveCalibration::Minimum : PyroWaveCalibration::Recommended,
         m_RecommendedImageKbps, m_RecommendedImageKbps);
-    return PyroWaveCalibration::roundUp(pyrowave::bandwidth::total_kbps(image, m_Fps, m_Transport));
+    return PyroWaveCalibration::wireKbps(image, m_Fps, m_Transport);
 }
 
 QString PyroWaveCalibrator::bandwidthQuality() const
@@ -868,7 +868,7 @@ QString PyroWaveCalibrator::bandwidthQuality() const
     const auto target = static_cast<PyroWaveCalibration::Target>(m_Target);
     const int image = PyroWaveCalibration::imageCapacity(
         PyroWaveCalibration::wireTarget(target, m_LinkCapKbps, m_LinkSpeedKbps,
-            PyroWaveCalibration::roundUp(pyrowave::bandwidth::total_kbps(m_RecommendedImageKbps, m_Fps, m_Transport))),
+            PyroWaveCalibration::wireKbps(m_RecommendedImageKbps, m_Fps, m_Transport)),
         m_Fps, m_Transport);
     switch (PyroWaveCalibration::imageQuality(target, image, m_RecommendedImageKbps)) {
     case PyroWaveCalibration::MeetsTarget: return QStringLiteral("target");
@@ -966,7 +966,7 @@ void PyroWaveCalibrator::start(ComputerManager* manager, const QString& hostUuid
     // Step one grades the video settings selected when this test starts.
     // Step two still evaluates each format independently.
     const auto prefs = StreamingPreferences::get();
-    m_RecommendedImageKbps = pyroWaveRecommendedKbps(prefs->width, prefs->height, fps,
+    m_RecommendedImageKbps = pyroWaveRecommendedImageKbps(prefs->width, prefs->height, fps,
                                                     prefs->enableYUV444, prefs->enableHdr);
     m_VideoDescription = tr("%1×%2 at %3 FPS, %4 %5")
         .arg(prefs->width).arg(prefs->height).arg(fps)
@@ -1008,14 +1008,9 @@ void PyroWaveCalibrator::start(ComputerManager* manager, const QString& hostUuid
                 throw std::runtime_error("Update Vibeshine to support the PyroWave UDP handshake for Windows calibration");
             }
 #endif
-            bool validFec = false, validParity = false;
-            const int fec = NvHTTP::getXmlString(serverInfo, "PyroWaveCriticalFecPercentage").toInt(&validFec);
-            const int parity = NvHTTP::getXmlString(serverInfo, "PyroWaveMinParityShards").toInt(&validParity);
-            if (!validFec || fec < 0 || fec > 100 || !validParity || parity < 0 || parity > 255) {
+            if (!NvHTTP::readPyroWaveTransport(serverInfo, transport)) {
                 throw std::runtime_error("Invalid host FEC budget");
             }
-            transport.critical_fec_percentage = fec;
-            transport.min_parity_shards = parity;
             hostLinkMbps = NvHTTP::getXmlString(serverInfo, "PyroWaveHostLinkMbps").toInt();
             int capKbps = PyroWaveLink::maximumKbps;
             if (hostLinkMbps > 0) capKbps = (std::min)(capKbps, int((std::min)(hostLinkMbps, 3000) * 1000));
@@ -1026,7 +1021,7 @@ void PyroWaveCalibrator::start(ComputerManager* manager, const QString& hostUuid
                 int neededKbps = 0;
                 for (const auto& resolution : kResolutions) {
                     for (bool chroma444 : {true, false}) for (bool hdr : {true, false}) {
-                        const int guide = pyroWaveRecommendedKbps(resolution[0], resolution[1], fps, chroma444, hdr);
+                        const int guide = pyroWaveRecommendedImageKbps(resolution[0], resolution[1], fps, chroma444, hdr);
                         const int image = PyroWaveCalibration::imageTarget(target, guide,
                             PyroWaveCalibration::imageCapacity(capKbps, fps, transport));
                         neededKbps = (std::max)(neededKbps,
@@ -1045,7 +1040,7 @@ void PyroWaveCalibrator::start(ComputerManager* manager, const QString& hostUuid
                 for (const auto& resolution : kResolutions) {
                     for (bool chroma444 : {true, false}) for (bool hdr : {true, false}) {
                         neededKbps = (std::max)(neededKbps, PyroWaveCalibration::qualityProbeCeiling(
-                            pyroWaveRecommendedKbps(resolution[0], resolution[1], fps, chroma444, hdr), fps, transport));
+                            pyroWaveRecommendedImageKbps(resolution[0], resolution[1], fps, chroma444, hdr), fps, transport));
                     }
                 }
                 capKbps = (std::min)(capKbps, neededKbps);
@@ -1106,10 +1101,10 @@ void PyroWaveCalibrator::start(ComputerManager* manager, const QString& hostUuid
                 if (recommendedImageKbps > 0) {
                     const auto selected = static_cast<PyroWaveCalibration::Target>(target);
                     const int wireCap = PyroWaveCalibration::wireTarget(selected, link.requestedKbps, linkSpeedKbps,
-                        PyroWaveCalibration::roundUp(pyrowave::bandwidth::total_kbps(recommendedImageKbps, fps, transport)));
+                        PyroWaveCalibration::wireKbps(recommendedImageKbps, fps, transport));
                     const int image = PyroWaveCalibration::imageTarget(selected, recommendedImageKbps,
                         PyroWaveCalibration::imageCapacity(wireCap, fps, transport));
-                    const int wire = PyroWaveCalibration::roundUp(pyrowave::bandwidth::total_kbps(image, fps, transport));
+                    const int wire = PyroWaveCalibration::wireKbps(image, fps, transport);
                     if (wire >= PyroWaveLink::minimumKbps) budgetKbps = (std::min)(budgetKbps, wire);
                 }
                 const int burstFps = std::clamp(fps, 10, 500);

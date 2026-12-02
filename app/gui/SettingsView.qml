@@ -1190,7 +1190,8 @@ FocusScope {
                     width: parent.width
                     objectName: "bitrateRow"
                     labelItem: ConsoleText { text: qsTr("Video bitrate") }
-                    description: qsTr("Lower the bitrate on slower connections. Raise it to increase image quality. Changes apply to the next stream.")
+                    description: slider.pyroWave ? qsTr("Total stream bandwidth, including error correction, packet headers, audio and control. Use calibration for this host and connection.") :
+                        qsTr("Lower the bitrate on slower connections. Raise it to increase image quality. Changes apply to the next stream.")
                     editor: VideoBitrateSlider {
                         id: slider
 

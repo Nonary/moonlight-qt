@@ -432,17 +432,6 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
         }
     }
 
-    // Resolve --bitrate option
-    if (parser.isSet("bitrate")) {
-        preferences->bitrateKbps = parser.getIntOption("bitrate");
-        if (!inRange(preferences->bitrateKbps, 500, 500000)) {
-            fprintf(stderr, "Warning: Bitrate is out of the supported range (500 - 500000 Kbps). Performance may suffer!\n");
-        }
-    } else if (displaySet || parser.isSet("fps")) {
-        preferences->bitrateKbps = preferences->getDefaultBitrate(
-            preferences->width, preferences->height, preferences->fps, preferences->enableYUV444);
-    }
-
     // Resolve --packet-size option
     if (parser.isSet("packet-size")) {
         preferences->packetSize = parser.getIntOption("packet-size");
@@ -546,9 +535,27 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
         preferences->captureSysKeysMode = mapValue(m_CaptureSysKeysModeMap, parser.getChoiceOptionValue("capture-system-keys"));
     }
 
+    const bool previouslyPyroWave = preferences->videoCodecConfig == StreamingPreferences::VCC_FORCE_PYROWAVE;
     // Resolve --video-codec option
     if (parser.isSet("video-codec")) {
         preferences->videoCodecConfig = mapValue(m_VideoCodecMap, parser.getChoiceOptionValue("video-codec"));
+    }
+
+    // Resolve bitrate after the codec, HDR and chroma overrides.
+    const bool pyroWave = preferences->videoCodecConfig == StreamingPreferences::VCC_FORCE_PYROWAVE;
+    if (parser.isSet("bitrate")) {
+        preferences->bitrateKbps = parser.getIntOption("bitrate");
+        preferences->autoAdjustBitrate = false;
+        const int maximum = pyroWave ? 3000000 : 500000;
+        if (!inRange(preferences->bitrateKbps, 500, maximum)) {
+            fprintf(stderr, "Warning: Bitrate is out of the supported range (500 - %d Kbps). Performance may suffer!\n", maximum);
+        }
+    } else if (pyroWave && preferences->autoAdjustBitrate) {
+        preferences->bitrateKbps = preferences->getDefaultPyroWaveBitrate(
+            preferences->width, preferences->height, preferences->fps, preferences->enableYUV444, preferences->enableHdr);
+    } else if (!pyroWave && (displaySet || parser.isSet("fps") || (previouslyPyroWave && preferences->autoAdjustBitrate))) {
+        preferences->bitrateKbps = preferences->getDefaultBitrate(
+            preferences->width, preferences->height, preferences->fps, preferences->enableYUV444);
     }
 
     // Resolve --video-decoder option

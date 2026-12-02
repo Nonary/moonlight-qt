@@ -213,7 +213,10 @@ and the window-mode setting shows it as locked.
 GUI launches snapshot resolution, frame rate, bitrate, and HDR for the selected
 host and game. Each unset field inherits its global preference. CLI launches
 snapshot the preferences supplied by the command line. `m_StreamConfig.fps`
-receives the resolved frame rate.
+receives the resolved frame rate. For automatic PyroWave bitrate, the settings
+screen estimates total bandwidth using the default LAN transport. Launch uses the
+host's advertised critical FEC and packet-size estimate. A manual bitrate,
+calibration result, or per-game bitrate override supplies the wire budget directly.
 
 For SteamOS Gaming Mode Flatpak launches, Start and Resume
 share an asynchronous performance-overlay check. The probe verifies Gamescope

@@ -164,6 +164,7 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
     pyrowaveCalibrationSupported &= NvHTTP::getXmlString(serverInfo, "PyroWaveUdpHandshakeVersion") == "1";
 #endif
 
+    NvHTTP::readPyroWaveTransport(serverInfo, pyrowaveTransport);
     bool validLink = false;
     const auto hostLink = NvHTTP::getXmlString(serverInfo, "PyroWaveHostLinkMbps").toUInt(&validLink);
     this->pyrowaveHostLinkMbps = validLink && hostLink <= 400000 ? hostLink : 0;
@@ -584,6 +585,8 @@ bool NvComputer::update(const NvComputer& that)
     ASSIGN_IF_CHANGED(externalPort);
     ASSIGN_IF_CHANGED(pairState);
     ASSIGN_IF_CHANGED(serverCodecModeSupport);
+    ASSIGN_IF_CHANGED(pyrowaveTransport.critical_fec_percentage);
+    ASSIGN_IF_CHANGED(pyrowaveTransport.min_parity_shards);
     ASSIGN_IF_CHANGED(pyrowaveHostLinkMbps);
     ASSIGN_IF_CHANGED(pyrowaveCalibrationSupported);
     ASSIGN_IF_CHANGED(pyrowaveCompressionVersion);

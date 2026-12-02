@@ -558,6 +558,17 @@ NvHTTP::getBoxArt(int appId)
     return image;
 }
 
+bool NvHTTP::readPyroWaveTransport(const QString& serverInfo, pyrowave::bandwidth::transport_t& transport)
+{
+    bool validFec, validParity;
+    const int fec = getXmlString(serverInfo, "PyroWaveCriticalFecPercentage").toInt(&validFec);
+    const int parity = getXmlString(serverInfo, "PyroWaveMinParityShards").toInt(&validParity);
+    if (!validFec || fec < 0 || fec > 255 || !validParity || parity < 0 || parity > 255) return false;
+    transport.critical_fec_percentage = fec;
+    transport.min_parity_shards = parity;
+    return true;
+}
+
 QByteArray
 NvHTTP::getXmlStringFromHex(QString xml,
                             QString tagName)

@@ -99,6 +99,7 @@ public:
     int maxLumaPixelsHEVC;
     int serverCodecModeSupport;
     // Optional paired-host /serverinfo extension; zero means unknown.
+    pyrowave::bandwidth::transport_t pyrowaveTransport;
     uint32_t pyrowaveHostLinkMbps = 0;
     bool pyrowaveCalibrationSupported = false;
     // Caller holds the computer lock while inspecting discovery state.

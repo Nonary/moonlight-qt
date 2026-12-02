@@ -180,6 +180,7 @@ private:
     bool startConnectionAsync();
 
     bool validateLaunch(SDL_Window* testWindow);
+    void applyAutoPyroWaveBitrate(int packetSize);
 
     void emitLaunchWarning(QString text);
 
