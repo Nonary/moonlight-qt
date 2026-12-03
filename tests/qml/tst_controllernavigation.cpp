@@ -1736,7 +1736,9 @@ private slots:
         QTest::keyClick(root, Qt::Key_Up);
         QVERIFY(!recent->hasActiveFocus());
         QVERIFY(root->property("toolbarFocused").toBool());
+        settleLayout(engine, root);
         auto* footerConfirm = visualItem(root->contentItem(), "footerHint_confirm"); QVERIFY(footerConfirm);
+        QVERIFY(footerConfirm->isVisible() && footerConfirm->width() > 0);
         bool selectHint = false;
         for (auto* item : footerConfirm->findChildren<QQuickItem*>())
             if (item->property("text").toString() == "Select") selectHint = true;

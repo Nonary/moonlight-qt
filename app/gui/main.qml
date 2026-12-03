@@ -133,7 +133,11 @@ ApplicationWindow {
         if (!toolBar.visible) return
         var library = libraryNeedsReload ? null : stackView.find(function(item) { return item instanceof AppView })
         libraryNeedsReload = false
-        if (library) { stackView.pop(library, StackView.Immediate); library.forceActiveFocus() }
+        if (library) {
+            stackView.pop(library, StackView.Immediate)
+            if (library.hasGames && !library.detailsExpanded) library.focusShelf(library.recentRowActive)
+            else library.forceActiveFocus()
+        }
         else {
             stackView.pop(null, StackView.Immediate)
             if (stackView.currentItem instanceof PcView) stackView.currentItem.openRememberedHost()
