@@ -2,6 +2,7 @@ import argparse
 import glob
 import json
 import os
+from pathlib import Path
 import sys
 import platform
 import tempfile
@@ -14,7 +15,7 @@ PREBUILT_REPO = "moonlight-qt-deps"
 TAG = "v8"
 
 # Written last into a fully extracted deployment. Its presence, a matching
-# tag/asset, and every recorded file establish that the deployment is usable.
+# tag/asset, and a matching file inventory establish that the deployment is usable.
 COMPLETION_MARKER = ".moonlight-deps.json"
 REQUIRED_DIRECTORIES = ("lib", "include")
 
@@ -51,13 +52,23 @@ def deployment_problem(target_dir, tag, asset_name):
         return "completion marker lists no files"
     for name, size in files.items():
         path = os.path.join(target_dir, name)
-        if not os.path.isfile(path):
-            return f"{name} is missing"
+        if os.path.islink(path) or not os.path.isfile(path):
+            return f"{name} is missing or is not a regular file"
         if os.path.getsize(path) != size:
             return f"{name} has an unexpected size"
     for name in REQUIRED_DIRECTORIES:
         if not os.path.isdir(os.path.join(target_dir, name)):
             return f"{name}/ is missing"
+
+    # The bundle globs the dependency tree, so an extra library can be packaged
+    # even when every recorded file is intact.
+    target = Path(target_dir)
+    for path in target.rglob("*"):
+        if path.is_dir() and not path.is_symlink():
+            continue
+        name = path.relative_to(target).as_posix()
+        if name != COMPLETION_MARKER and name not in files:
+            return f"{name} was not recorded in the deployment"
     return None
 
 

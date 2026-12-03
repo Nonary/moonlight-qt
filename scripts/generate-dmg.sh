@@ -41,7 +41,7 @@ fi
 [ "$SIGNING_IDENTITY" == "" ] || git diff-index --quiet HEAD -- || fail "Signed release builds must not have unstaged changes!"
 
 echo Updating dependencies
-python3 $SOURCE_ROOT/setup-deps.py
+python3 "$SOURCE_ROOT/setup-deps.py" || fail "Dependency setup failed!"
 
 echo Cleaning output directories
 rm -rf $BUILD_FOLDER

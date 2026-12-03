@@ -6,7 +6,9 @@ from pathlib import Path
 from unittest import mock
 import importlib.util
 import json
+import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -106,6 +108,20 @@ class SetupDepsTests(unittest.TestCase):
         self.assertEqual(self.downloads, ['v8', 'v8'])
         self.assert_deployed('v8')
 
+    def test_unrecorded_bundle_inputs_are_removed_on_redeployment(self):
+        self.deploy()
+        for name in ('lib/extra.dylib', 'Frameworks/Extra.framework/Extra'):
+            with self.subTest(name=name):
+                extra = self.target / name
+                extra.parent.mkdir(parents=True, exist_ok=True)
+                extra.write_bytes(b'local build')
+
+                self.deploy()
+
+                self.assertFalse(extra.exists())
+                self.assert_deployed('v8')
+        self.assertEqual(self.downloads, ['v8', 'v8', 'v8'])
+
     def test_unmarked_legacy_deployment_is_redeployed(self):
         # A tree with lib/ and include/ but no completion record, as left by an
         # interrupted extraction from an earlier version of the script.
@@ -172,6 +188,24 @@ class SetupDepsTests(unittest.TestCase):
                 self.deploy('v9')
         self.assertNotEqual(raised.exception.code, 0)
         self.assert_deployed('v8')
+
+    def test_packaging_stops_before_cleaning_outputs_when_setup_fails(self):
+        (self.root / 'setup-deps.py').write_text('raise SystemExit(1)\n')
+        env = dict(os.environ, CI_VERSION='test', STEAMLINK_SDK_PATH=str(self.root),
+                   SIGNING_PROVIDER_SHORTNAME='', SIGNING_IDENTITY='')
+        for script, config in (('generate-dmg.sh', 'Release'),
+                               ('build-steamlink-app.sh', 'release')):
+            with self.subTest(script=script):
+                previous_output = self.root / 'build' / f'installer-{config}' / 'previous'
+                previous_output.parent.mkdir(parents=True, exist_ok=True)
+                previous_output.touch()
+
+                result = subprocess.run(['bash', str(ROOT / 'scripts' / script), config],
+                                        cwd=self.root, env=env, capture_output=True, text=True)
+
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('Dependency setup failed!', result.stderr)
+                self.assertTrue(previous_output.is_file())
 
 
 if __name__ == '__main__':
