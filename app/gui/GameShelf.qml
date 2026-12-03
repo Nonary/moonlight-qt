@@ -20,9 +20,9 @@ GridView {
     // Lay out complete columns in logical pixels. A tall window should reveal more rows.
     readonly property int columnCapacity: Math.max(1, Math.floor(width / (108 + spacing)))
     readonly property int columns: Math.max(1, Math.floor(width / cellWidth))
-    readonly property real coverWidth: wrapGames ? Math.max(1, cellWidth - spacing) : coverHeight * 0.72
-    readonly property real coverHeight: wrapGames ? Math.round((cellWidth - spacing) / 0.72) :
-                                                 Math.max(1, height - 2 * coverInset - titleHeight - titleGap)
+    readonly property real rowCoverHeight: Math.max(1, height - 2 * coverInset - titleHeight - titleGap)
+    readonly property real coverWidth: Math.max(1, cellWidth - spacing)
+    readonly property real coverHeight: wrapGames ? Math.round(coverWidth / 0.72) : rowCoverHeight
     signal selectionChanged()
     signal moveUp()
     signal moveDown()
@@ -30,7 +30,7 @@ GridView {
     signal detailsRequested()
     flow: wrapGames ? GridView.FlowLeftToRight : GridView.FlowTopToBottom
     cellWidth: wrapGames ? Math.max(spacing + 1, Math.min(144 + spacing,
-        Math.floor(width / Math.max(1, Math.min(count, columnCapacity))))) : coverWidth + spacing
+        Math.floor(width / Math.max(1, Math.min(count, columnCapacity))))) : rowCoverHeight * 0.72 + spacing
     cellHeight: wrapGames ? coverHeight + titleGap + titleHeight + spacing : Math.max(1, height)
     clip: true
     activeFocusOnTab: true
