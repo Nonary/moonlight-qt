@@ -1135,6 +1135,101 @@ private slots:
         QTRY_VERIFY(root->activeFocusItem() && root->activeFocusItem()->property("placeholderText").toString() == "Living Room PC");
         press(SDL_CONTROLLER_BUTTON_B);
     }
+    void desktopLibraryLaunch_data() {
+        QTest::addColumn<QSize>("size");
+        QTest::addColumn<bool>("resume");
+        QTest::addColumn<bool>("doubleClick");
+        QTest::newRow("play-at-minimum-size") << QSize(800, 500) << false << false;
+        QTest::newRow("resume-at-desktop-size") << QSize(1280, 720) << true << false;
+        QTest::newRow("double-click-shortcut") << QSize(800, 500) << false << true;
+    }
+    void desktopLibraryLaunch() {
+        QFETCH(QSize, size);
+        QFETCH(bool, resume);
+        QFETCH(bool, doubleClick);
+        QScopedValueRollback<bool> motion(prefs->uiReducedMotion, true);
+        prefs->uiDisplayMode = StreamingPreferences::UI_WINDOWED;
+        prefs->uiLastHostUuid.clear();
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        QVERIFY(root);
+        root->resize(size);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        settleLayout(engine, root);
+        auto* pcs = root->findChild<QQuickItem*>("Computers");
+        QVERIFY(pcs);
+        auto* tile = pcs->property("currentItem").value<QQuickItem*>();
+        QVERIFY(tile);
+        const qreal cardY = pcs->property("cardY").toReal();
+        const QPoint blank = tile->mapToScene(QPointF(pcs->property("cellWidth").toReal() + 25, cardY - 10)).toPoint();
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, blank);
+        QTest::mouseClick(root, Qt::RightButton, Qt::NoModifier, blank);
+        QCOMPARE(pcs->property("currentIndex").toInt(), 0);
+        QTest::keyClick(root, Qt::Key_Up);
+        QTRY_VERIFY(root->property("toolbarFocused").toBool());
+        QTest::keyClick(root, Qt::Key_Down);
+        QTest::keyClick(root, Qt::Key_F10, Qt::ShiftModifier);
+        QTRY_COMPARE(root->activeFocusItem()->property("text").toString(), QString("View All Apps"));
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, tile->mapToScene(QPointF(25, cardY + 20)).toPoint());
+
+        QQuickItem* shelf = nullptr;
+        QTRY_VERIFY((shelf = root->findChild<QQuickItem*>("gameShelf")) && shelf->isVisible());
+        auto* model = root->findChild<ConsoleAppModel*>();
+        QVERIFY(model);
+        auto* session = new ConsoleSession(model);
+        model->launchSession = session;
+        if (resume) {
+            model->runningAppId = 2;
+            emit model->dataChanged(model->index(1), model->index(1), {Qt::UserRole + 3});
+        }
+        shelf->forceActiveFocus();
+        QTest::keyClick(root, Qt::Key_End);
+        QCOMPARE(shelf->property("currentIndex").toInt(), model->rowCount() - 1);
+        QTest::keyClick(root, Qt::Key_Home);
+        QCOMPARE(shelf->property("currentIndex").toInt(), 0);
+        settleLayout(engine, root);
+        auto* first = shelf->property("currentItem").value<QQuickItem*>();
+        QVERIFY(first);
+        const QPoint second = first->mapToScene(QPointF(first->width() * 1.5 + shelf->property("spacing").toReal(),
+                                                        first->height() / 2)).toPoint();
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, second);
+        QTRY_COMPARE(shelf->property("selectedAppId").toInt(), 2);
+        QVERIFY(!session->started);
+        auto* play = root->findChild<QQuickItem*>("libraryPlayButton");
+        auto* details = root->findChild<QQuickItem*>("libraryDetailsButton");
+        QVERIFY(play && play->isVisible() && details && details->isVisible());
+        QCOMPARE(play->property("text").toString(), resume ? QString("Resume") : QString("Play"));
+        auto click = [root](QQuickItem* item) {
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, item->mapToScene(item->boundingRect().center()).toPoint());
+        };
+        click(details);
+        auto* detailPlay = root->findChild<QQuickItem*>("gamePlayButton");
+        QTRY_VERIFY(detailPlay && detailPlay->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(shelf->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_F10, Qt::ShiftModifier);
+        QTRY_VERIFY(detailPlay->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(shelf->hasActiveFocus());
+        const QString capture = qEnvironmentVariable("CONSOLE_UI_CAPTURE_DIR");
+        if (!capture.isEmpty() && !doubleClick)
+            QVERIFY(root->grabWindow().save(capture + QString("/desktop-library-%1.png").arg(size.width())));
+        if (doubleClick)
+            QTest::mouseDClick(root, Qt::LeftButton, Qt::NoModifier, second);
+        else
+            click(play);
+        QTRY_VERIFY(session->started);
+        QCOMPARE(model->launchedAppIds, QList<int>{2});
+        emit session->sessionFinished(0);
+        emit session->readyForDeletion();
+    }
     void gameVideoOverridesFollowHostAndGameIdentity() {
         const auto defaults = prefs->videoSettingsForApp({}, 0);
         const QVariantMap overrides{
@@ -2215,6 +2310,11 @@ ApplicationWindow {
         QTest::keyClick(root, Qt::Key_F, Qt::ControlModifier);
         type("zzzzzz");
         QTRY_COMPARE(results->property("count").toInt(), 0);
+        auto* clear = root->findChild<QQuickItem*>("clearSettingsSearch");
+        QVERIFY(clear && clear->isVisible());
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, center(clear));
+        QTRY_VERIFY(search->hasActiveFocus() && !results->isVisible() && !clear->isVisible());
+        type("zzzzzz");
         QTest::keyClick(root, Qt::Key_Escape);
         QVERIFY(!results->isVisible());
         QVERIFY(search->hasActiveFocus());

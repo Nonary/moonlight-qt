@@ -92,6 +92,7 @@ public:
     QList<int> ids = {1, 2, 3, 4, 5};
     QSet<int> hiddenIds;
     ConsoleSession* launchSession = nullptr;
+    QList<int> launchedAppIds;
     int runningAppId = 0;
     QHash<int, QUrl> artworkOverrides;
     bool sleepAvailable() const { return false; }
@@ -116,7 +117,10 @@ public:
     Q_INVOKABLE int getDirectLaunchAppIndex() const { return -1; }
     Q_INVOKABLE int getRunningAppId() const { return runningAppId; }
     Q_INVOKABLE QString getRunningAppName() const { return get(indexOfApp(runningAppId)).value("name").toString(); }
-    Q_INVOKABLE ConsoleSession* createSessionForApp(int) { return launchSession; }
+    Q_INVOKABLE ConsoleSession* createSessionForApp(int row) {
+        if (launchSession) launchedAppIds.append(ids.at(row));
+        return launchSession;
+    }
     Q_INVOKABLE void requestHostSleep() {}
     Q_INVOKABLE void setAppHidden(int row,bool hidden) {
         if (row < 0 || row >= ids.size()) return;

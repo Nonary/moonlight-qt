@@ -1,5 +1,6 @@
 import QtQuick 2.9
 import QtQuick.Controls 2.5
+import QtQuick.Controls.Material 2.2
 import QtQuick.Layouts 1.3
 import QtQuick.Window 2.2
 import StreamingPreferences 1.0
@@ -29,7 +30,8 @@ FocusScope {
     property int recentCount: 0
     function refreshLibraryCount() { libraryCount = appModel.rowCount() }
     function refreshRecentCount() { recentCount = recentModel.rowCount() }
-    readonly property real shelfHeight: Math.max(Style.px(100, Window.window), Math.min(Style.px(SystemProperties.isGamescopeSession ? 332 : 196, Window.window),
+    readonly property bool desktopLibrary: !!Window.window && Window.window.desktopBrowsing === true
+    readonly property real shelfHeight: Math.max(Style.px(100, Window.window), Math.min(Style.px(SystemProperties.isGamescopeSession ? 332 : desktopLibrary ? 260 : 196, Window.window),
         Math.floor((shelfScroll.height - recentHeading.height - libraryHeading.height - shelfRows.spacing -
                     recentRow.spacing - libraryRow.spacing - (appPage.recentCount ? 0 : recentEmpty.height + recentRow.spacing)) /
                    (appPage.recentCount ? 2 : 1))))
@@ -204,16 +206,55 @@ FocusScope {
         id: libraryBrowser
         anchors.fill: parent
         visible: !appPage.detailsExpanded && appPage.hasGames
-        Column {
+        RowLayout {
             id: selectionSummary
             x: Style.px(64, appPage.Window.window); y: Style.px(12, appPage.Window.window)
             width: parent.width - 2 * x
-            spacing: Style.px(4, appPage.Window.window)
-            ConsoleText { width: parent.width; role: "title"; text: appPage.selectedApp.name || ""; elide: Text.ElideRight }
-            ConsoleText {
-                width: parent.width; role: "secondary"; elide: Text.ElideRight
-                text: appPage.selectedApp.running ? qsTr("Running on %1").arg(appPage.objectName) :
-                    appPage.objectName
+            spacing: Style.px(12, appPage.Window.window)
+            Column {
+                Layout.fillWidth: true
+                Layout.preferredWidth: 0
+                spacing: Style.px(4, appPage.Window.window)
+                ConsoleText { width: parent.width; role: "title"; text: appPage.selectedApp.name || ""; elide: Text.ElideRight }
+                ConsoleText {
+                    width: parent.width; role: "secondary"; elide: Text.ElideRight
+                    text: appPage.selectedApp.running ? qsTr("Running on %1").arg(appPage.objectName) : appPage.objectName
+                }
+            }
+            Button {
+                id: libraryPlay
+                objectName: "libraryPlayButton"
+                visible: appPage.desktopLibrary
+                enabled: !!appPage.selectedAppId
+                implicitHeight: Style.px(48, appPage.Window.window)
+                topInset: 0; bottomInset: 0
+                leftPadding: Style.px(20, appPage.Window.window); rightPadding: leftPadding
+                Material.foreground: Style.background
+                hoverEnabled: true
+                icon.source: "qrc:/res/play_arrow_FILL1_wght700_GRAD200_opsz48.svg"
+                icon.color: Style.background
+                icon.width: Style.px(24, appPage.Window.window); icon.height: Style.px(24, appPage.Window.window)
+                text: appPage.primaryVerb
+                background: Rectangle {
+                    color: libraryPlay.down ? Style.muted : libraryPlay.hovered ? "white" : Style.text
+                    radius: Style.px(6, appPage.Window.window)
+                    Rectangle {
+                        anchors.fill: parent; anchors.margins: 3
+                        visible: libraryPlay.visualFocus
+                        color: "transparent"; border.width: 2; border.color: Style.background
+                        radius: parent.radius
+                    }
+                }
+                onClicked: appPage.launchSelected()
+                Keys.onReturnPressed: function(event) { if (!event.isAutoRepeat) clicked() }
+                Keys.onEnterPressed: function(event) { if (!event.isAutoRepeat) clicked() }
+            }
+            ConsoleButton {
+                objectName: "libraryDetailsButton"
+                visible: appPage.desktopLibrary
+                enabled: !!appPage.selectedAppId
+                text: qsTr("Details")
+                onClicked: appPage.expandDetails()
             }
         }
         Flickable {

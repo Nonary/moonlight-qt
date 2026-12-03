@@ -35,6 +35,8 @@ ApplicationWindow {
     Material.foreground: Style.text
     readonly property bool toolbarFocused: homeButton.activeFocus || pcsButton.activeFocus || settingsButton.activeFocus
     readonly property bool controllerInput: SdlGamepadKeyNavigation.inputMethod === "controller"
+    readonly property bool desktopBrowsing: SystemProperties.hasDesktopEnvironment && !SystemProperties.isGamescopeSession &&
+                                            (visibility !== Window.FullScreen || SdlGamepadKeyNavigation.connectedGamepads === 0)
     // Gamescope can fill the display without reporting Window.FullScreen to Qt.
     readonly property bool largeGameActionLayout: SystemProperties.isGamescopeSession || visibility === Window.FullScreen
     property bool uiDisplayReady: false
@@ -274,7 +276,12 @@ ApplicationWindow {
         Window.onActiveFocusItemChanged: PopupFocus.keepModalFocus(Overlay.overlay)
 
         Keys.onPressed: function(event) {
-            if (event.key === Qt.Key_PageUp || event.key === Qt.Key_PageDown) {
+            if (event.key === Qt.Key_F10 && event.modifiers === Qt.ShiftModifier &&
+                    !window.toolbarFocused && !window.popupHasFocus() &&
+                    (currentItem.optionsAvailable || currentItem instanceof AppView && currentItem.hasGames && !currentItem.detailsExpanded)) {
+                window.activateOptions()
+                event.accepted = true
+            } else if (event.key === Qt.Key_PageUp || event.key === Qt.Key_PageDown) {
                 window.switchSection(event.key === Qt.Key_PageUp ? -1 : 1)
                 event.accepted = true
             }
@@ -436,12 +443,37 @@ ApplicationWindow {
                 delegate: Item {
                     id: hint
                     readonly property string action: modelData
+                    readonly property bool libraryActionsVisible: !window.toolbarFocused && !window.controllerInput && stackView.currentItem instanceof AppView &&
+                                                                  stackView.currentItem.desktopLibrary && stackView.currentItem.hasGames &&
+                                                                  !stackView.currentItem.detailsExpanded
                     objectName: "footerHint_" + action
-                    visible: action === "confirm" || action === "back" || !window.toolbarFocused && (action === "options" && ((stackView.currentItem instanceof PcView || stackView.currentItem instanceof SettingsView) && stackView.currentItem.optionsAvailable || stackView.currentItem instanceof AppView && stackView.currentItem.hasGames && !stackView.currentItem.detailsExpanded) || action === "shelves" && stackView.currentItem instanceof AppView && stackView.currentItem.hasMultipleShelves && !stackView.currentItem.detailsExpanded)
-                    implicitWidth: hintRow.implicitWidth; implicitHeight: hintRow.implicitHeight
+                    visible: {
+                        var page = stackView.currentItem
+                        if (action === "back") return true
+                        if (action === "confirm") return !libraryActionsVisible
+                        if (window.toolbarFocused || !page) return false
+                        if (action === "shelves") return page instanceof AppView && page.hasMultipleShelves && !page.detailsExpanded
+                        if (page instanceof AppView) return page.hasGames && !page.detailsExpanded && !libraryActionsVisible
+                        return !!page.optionsAvailable
+                    }
+                    readonly property bool desktopButton: window.desktopBrowsing && !window.controllerInput && action !== "shelves"
+                    implicitWidth: hintRow.implicitWidth + (desktopButton ? Style.px(28, window) : 0)
+                    implicitHeight: desktopButton ? Style.px(42, window) : hintRow.implicitHeight
+                    Rectangle {
+                        anchors.fill: parent
+                        visible: hint.desktopButton
+                        color: footerMouse.pressed ? Style.surface : footerMouse.containsMouse ? Style.control : Style.raised
+                        radius: Style.px(6, window)
+                        border.color: footerMouse.containsMouse ? Style.muted : Style.outline
+                    }
                     Row {
                         id: hintRow; spacing: Style.px(8, window)
-                        ConsoleGlyph { anchors.verticalCenter: parent.verticalCenter; key: hint.action === "shelves" ? "↑↓" : window.controllerLabel(hint.action); gamepad: window.controllerInput && hint.action !== "shelves" }
+                        anchors.centerIn: parent
+                        ConsoleGlyph {
+                            anchors.verticalCenter: parent.verticalCenter
+                            key: hint.action === "shelves" ? "↑↓" : hint.action === "options" && hint.desktopButton ? "Shift+F10" : window.controllerLabel(hint.action)
+                            gamepad: window.controllerInput && hint.action !== "shelves"
+                        }
                         ConsoleText {
                             role: "secondary"
                             text: hint.action === "back" ? qsTr("Back") : hint.action === "options" ? stackView.currentItem instanceof AppView ? qsTr("Details") : stackView.currentItem instanceof SettingsView ? qsTr("Help") : qsTr("Options") : hint.action === "shelves" ? qsTr("Rows") :
@@ -449,8 +481,11 @@ ApplicationWindow {
                         }
                     }
                     MouseArea {
+                        id: footerMouse
                         anchors.fill: parent
                         enabled: hint.action !== "shelves"
+                        hoverEnabled: hint.desktopButton
+                        cursorShape: Qt.PointingHandCursor
                         onClicked: {
                             if (hint.action === "confirm") window.activatePrimary()
                             else if (hint.action === "back") { if (stackView.depth > 1) goBack(); else quitConfirmationDialog.open() }
