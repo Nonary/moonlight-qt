@@ -24,7 +24,8 @@ ApplicationWindow {
     minimumWidth: 800
     minimumHeight: 500
     color: Style.background
-    readonly property bool compactDesktop: desktopBrowsing
+    readonly property bool compactDesktop: desktopBrowsing && (SdlGamepadKeyNavigation.connectedGamepads === 0 ||
+        (stackView.currentItem instanceof AppView && !stackView.currentItem.detailsExpanded))
     readonly property real navigationMargin: stackView.currentItem instanceof AppView ? stackView.currentItem.browserMargin : Style.px(64, window)
     readonly property real uiScale: Style.windowScale(window)
     font.family: "Inter"
