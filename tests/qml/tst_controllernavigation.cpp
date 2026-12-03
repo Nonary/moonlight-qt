@@ -1230,6 +1230,60 @@ private slots:
         emit session->sessionFinished(0);
         emit session->readyForDeletion();
     }
+    void desktopGameGridReflows() {
+        QScopedValueRollback<StreamingPreferences::UIDisplayMode> mode(prefs->uiDisplayMode, StreamingPreferences::UI_WINDOWED);
+        QScopedValueRollback<QString> host(prefs->uiLastHostUuid, {});
+        QQmlApplicationEngine engine;
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        auto* pcs = root->findChild<QQuickItem*>("Computers");
+        QVERIFY(pcs);
+        QVERIFY(QMetaObject::invokeMethod(pcs, "openHost", Q_ARG(QVariant, 0), Q_ARG(QVariant, false), Q_ARG(QVariant, true)));
+        auto* grid = root->findChild<QQuickItem*>("gameShelf");
+        auto* model = root->findChild<ConsoleAppModel*>();
+        QVERIFY(grid && model && grid->property("wrapGames").toBool());
+        for (int id = 6; id <= 25; ++id) model->insertApp(id, model->rowCount());
+        QTRY_COMPARE(grid->property("count").toInt(), 25);
+        grid->forceActiveFocus();
+        const QString capture = qEnvironmentVariable("CONSOLE_UI_CAPTURE_DIR");
+        for (const QSize size : {QSize(800, 500), QSize(1280, 800)}) {
+            root->resize(size);
+            settleLayout(engine, root);
+            QTest::keyClick(root, Qt::Key_Home);
+            const int columns = grid->property("columns").toInt();
+            QCOMPARE(columns, size.width() == 800 ? 6 : 10);
+            auto* firstCard = grid->property("currentItem").value<QQuickItem*>();
+            QVERIFY(firstCard);
+            const QPointF firstPosition = firstCard->position();
+            QTest::keyClick(root, Qt::Key_Down);
+            QTRY_COMPARE(grid->property("currentIndex").toInt(), columns);
+            auto* nextRow = grid->property("currentItem").value<QQuickItem*>();
+            QVERIFY(nextRow);
+            QCOMPARE(nextRow->x(), firstPosition.x());
+            QVERIFY(nextRow->y() > firstPosition.y());
+            QTest::keyClick(root, Qt::Key_Up);
+            QTRY_COMPARE(grid->property("currentIndex").toInt(), 0);
+            QTest::keyClick(root, Qt::Key_End);
+            QTRY_COMPARE(grid->property("currentIndex").toInt(), 24);
+            auto* card = grid->property("currentItem").value<QQuickItem*>();
+            QVERIFY(card);
+            QTRY_VERIFY(grid->contains(card->mapToItem(grid, card->boundingRect().center())));
+            QTest::keyClick(root, Qt::Key_Up);
+            QTRY_COMPARE(grid->property("currentIndex").toInt(), 24 - columns);
+            if (!capture.isEmpty()) {
+                QTest::keyClick(root, Qt::Key_Home);
+                QTest::keyClick(root, Qt::Key_Right);
+                settleLayout(engine, root);
+                QVERIFY(root->grabWindow().save(capture + QString("/wrapped-%1.png").arg(size.width())));
+            }
+        }
+    }
     void gameVideoOverridesFollowHostAndGameIdentity() {
         const auto defaults = prefs->videoSettingsForApp({}, 0);
         const QVariantMap overrides{

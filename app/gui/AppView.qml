@@ -1,6 +1,5 @@
 import QtQuick 2.9
 import QtQuick.Controls 2.5
-import QtQuick.Controls.Material 2.2
 import QtQuick.Layouts 1.3
 import QtQuick.Window 2.2
 import StreamingPreferences 1.0
@@ -31,7 +30,8 @@ FocusScope {
     function refreshLibraryCount() { libraryCount = appModel.rowCount() }
     function refreshRecentCount() { recentCount = recentModel.rowCount() }
     readonly property bool desktopLibrary: !!Window.window && Window.window.desktopBrowsing === true
-    readonly property real shelfHeight: Math.max(Style.px(100, Window.window), Math.min(Style.px(SystemProperties.isGamescopeSession ? 332 : desktopLibrary ? 260 : 196, Window.window),
+    readonly property real browserMargin: desktopLibrary ? 24 : Style.px(64, Window.window)
+    readonly property real shelfHeight: Math.max(Style.px(100, Window.window), Math.min(Style.px(SystemProperties.isGamescopeSession ? 332 : 196, Window.window),
         Math.floor((shelfScroll.height - recentHeading.height - libraryHeading.height - shelfRows.spacing -
                     recentRow.spacing - libraryRow.spacing - (appPage.recentCount ? 0 : recentEmpty.height + recentRow.spacing)) /
                    (appPage.recentCount ? 2 : 1))))
@@ -80,7 +80,7 @@ FocusScope {
         Qt.callLater(revealShelf)
     }
     function revealShelf() {
-        if (detailsExpanded) return
+        if (detailsExpanded || desktopLibrary) return
         var row = recentRowActive ? recentRow : libraryRow
         if (row.y < shelfScroll.contentY) shelfScroll.contentY = row.y
         else if (row.y + row.height > shelfScroll.contentY + shelfScroll.height)
@@ -208,7 +208,7 @@ FocusScope {
         visible: !appPage.detailsExpanded && appPage.hasGames
         RowLayout {
             id: selectionSummary
-            x: Style.px(64, appPage.Window.window); y: Style.px(12, appPage.Window.window)
+            x: appPage.browserMargin; y: Style.px(12, appPage.Window.window)
             width: parent.width - 2 * x
             spacing: Style.px(12, appPage.Window.window)
             Column {
@@ -221,33 +221,20 @@ FocusScope {
                     text: appPage.selectedApp.running ? qsTr("Running on %1").arg(appPage.objectName) : appPage.objectName
                 }
             }
-            Button {
+            ConsoleButton {
                 id: libraryPlay
                 objectName: "libraryPlayButton"
                 visible: appPage.desktopLibrary
                 enabled: !!appPage.selectedAppId
-                implicitHeight: Style.px(48, appPage.Window.window)
-                topInset: 0; bottomInset: 0
-                leftPadding: Style.px(20, appPage.Window.window); rightPadding: leftPadding
-                Material.foreground: Style.background
-                hoverEnabled: true
-                icon.source: "qrc:/res/play_arrow_FILL1_wght700_GRAD200_opsz48.svg"
-                icon.color: Style.background
-                icon.width: Style.px(24, appPage.Window.window); icon.height: Style.px(24, appPage.Window.window)
+                primary: true
+                Layout.minimumWidth: Style.px(96, appPage.Window.window)
                 text: appPage.primaryVerb
                 background: Rectangle {
-                    color: libraryPlay.down ? Style.muted : libraryPlay.hovered ? "white" : Style.text
+                    color: libraryPlay.down ? "#28455f" : libraryPlay.hovered ? "#436887" : "#345673"
                     radius: Style.px(6, appPage.Window.window)
-                    Rectangle {
-                        anchors.fill: parent; anchors.margins: 3
-                        visible: libraryPlay.visualFocus
-                        color: "transparent"; border.width: 2; border.color: Style.background
-                        radius: parent.radius
-                    }
+                    ConsoleFocus { focused: libraryPlay.activeFocus; radius: parent.radius }
                 }
                 onClicked: appPage.launchSelected()
-                Keys.onReturnPressed: function(event) { if (!event.isAutoRepeat) clicked() }
-                Keys.onEnterPressed: function(event) { if (!event.isAutoRepeat) clicked() }
             }
             ConsoleButton {
                 objectName: "libraryDetailsButton"
@@ -262,7 +249,8 @@ FocusScope {
             objectName: "gameShelfScroll"
             y: selectionSummary.y + selectionSummary.height + Style.px(20, appPage.Window.window)
             width: parent.width; height: parent.height - y
-            contentHeight: shelfRows.height
+            contentHeight: appPage.desktopLibrary ? height : shelfRows.height
+            interactive: !appPage.desktopLibrary
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             onHeightChanged: Qt.callLater(appPage.revealShelf)
@@ -273,17 +261,18 @@ FocusScope {
                 Column {
                     id: recentRow
                     width: parent.width
+                    visible: appPage.recentCount > 0 || !appPage.desktopLibrary
                     spacing: Style.px(4, appPage.Window.window)
                     Row {
                         id: recentHeading
-                        x: Style.px(64, appPage.Window.window)
+                        x: appPage.browserMargin
                         spacing: Style.px(16, appPage.Window.window)
                         ConsoleText { role: "heading"; text: qsTr("Recently played") }
                         ConsoleText { role: "caption"; text: qsTr("Latest first"); visible: appPage.recentCount > 0; anchors.verticalCenter: parent.verticalCenter }
                     }
                     ConsoleText {
                         id: recentEmpty
-                        x: Style.px(64, appPage.Window.window)
+                        x: appPage.browserMargin
                         width: parent.width - 2 * x
                         role: "secondary"; text: qsTr("Games you play will appear here.")
                         visible: appPage.recentCount === 0
@@ -291,7 +280,9 @@ FocusScope {
                     GameShelf {
                         id: recentShelf; objectName: "recentGameShelf"
                         showCurrent: appPage.recentRowActive
-                        width: parent.width; height: appPage.recentCount > 0 ? appPage.shelfHeight : 0
+                        horizontalInset: appPage.browserMargin
+                        width: parent.width
+                        height: appPage.recentCount === 0 ? 0 : appPage.desktopLibrary ? Math.min(156, shelfScroll.height * 0.32) : appPage.shelfHeight
                         visible: appPage.recentCount > 0
                         model: appPage.recentModel
                         onSelectionChanged: {
@@ -311,13 +302,16 @@ FocusScope {
                     width: parent.width
                     spacing: Style.px(4, appPage.Window.window)
                     ConsoleText {
-                        x: Style.px(64, appPage.Window.window)
+                        x: appPage.browserMargin
                         id: libraryHeading; role: "heading"; text: qsTr("All games · %1").arg(appPage.libraryCount)
                     }
                     GameShelf {
                         id: shelf; objectName: "gameShelf"
                         showCurrent: !appPage.recentRowActive
-                        width: parent.width; height: appPage.shelfHeight
+                        wrapGames: appPage.desktopLibrary
+                        x: wrapGames ? appPage.browserMargin : 0
+                        width: wrapGames ? parent.width - 2 * x + spacing : parent.width
+                        height: wrapGames ? Math.max(1, shelfScroll.height - libraryRow.y - libraryHeading.height - libraryRow.spacing) : appPage.shelfHeight
                         model: appPage.appModel
                         focus: true
                         onSelectionChanged: {

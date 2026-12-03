@@ -24,7 +24,8 @@ ApplicationWindow {
     minimumWidth: 800
     minimumHeight: 500
     color: Style.background
-    readonly property bool compactDesktop: !SystemProperties.isGamescopeSession && SystemProperties.hasDesktopEnvironment && SdlGamepadKeyNavigation.connectedGamepads === 0
+    readonly property bool compactDesktop: desktopBrowsing
+    readonly property real navigationMargin: stackView.currentItem instanceof AppView ? stackView.currentItem.browserMargin : Style.px(64, window)
     readonly property real uiScale: Style.windowScale(window)
     font.family: "Inter"
     font.pixelSize: Style.typeSize("body", window)
@@ -411,7 +412,7 @@ ApplicationWindow {
         height: Style.px(72, window)
         background: Rectangle { color: Style.background }
         RowLayout {
-            anchors.fill: parent; anchors.leftMargin: Style.px(64, window); anchors.rightMargin: Style.px(64, window)
+            anchors.fill: parent; anchors.leftMargin: window.navigationMargin; anchors.rightMargin: window.navigationMargin
             spacing: Style.px(24, window)
             Image { source: "qrc:/res/moonlight.svg"; sourceSize.width: Style.px(24, window); sourceSize.height: Style.px(24, window); visible: window.width >= 1100 }
             ConsoleText { text: qsTr("Moonlight"); font.weight: Font.DemiBold; visible: window.width >= 1100; Layout.rightMargin: Style.px(24, window) }
@@ -440,7 +441,7 @@ ApplicationWindow {
         height: visible ? Style.px(56, window) : 0; visible: toolBar.visible && !(stackView.currentItem instanceof SettingsView && stackView.currentItem.desktopPreferences)
         RowLayout {
             visible: !window.popupHasFocus()
-            anchors.fill: parent; anchors.leftMargin: Style.px(64, window); anchors.rightMargin: Style.px(64, window)
+            anchors.fill: parent; anchors.leftMargin: window.navigationMargin; anchors.rightMargin: window.navigationMargin
             spacing: Style.px(32, window)
             Repeater {
                 model: ["confirm", "back", "options", "shelves"]
