@@ -175,3 +175,12 @@ jobs:
           assert module.next_version([t for t in tags if t != os.environ['DAILY_TAG']]) == os.environ['CI_VERSION'], 'Competing release appeared; draft left unpublished'
           PY
           gh release edit "$DAILY_TAG" --draft=false --prerelease --latest=false
+
+      - name: Queue fixed issue follow-up
+        run: |
+          set -euo pipefail
+          payload="$(jq -n --arg tag "$DAILY_TAG" \
+            '{event_type:"daily-release-published",client_payload:{tag_name:$tag}}')"
+          if ! gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" --input - <<< "$payload" >/dev/null; then
+            echo "::warning::Could not queue fixed issue follow-up for $DAILY_TAG."
+          fi
