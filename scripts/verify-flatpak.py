@@ -47,9 +47,12 @@ assert layer['library_path'] == '/var/run/host/usr/lib/libVkLayer_FROG_gamescope
 assert layer['enable_environment'] == {'ENABLE_GAMESCOPE_WSI': '1'}
 assert layer['disable_environment'] == {'DISABLE_GAMESCOPE_WSI': '1'}
 assert (root / 'libexec/probe-gamescope-wsi').is_file(), 'Missing Gamescope layer load probe'
-assert 'xdg-data/Steam/config/virtualgamepadinfo.txt:ro' in metadata['Context']['filesystems'].split(';'), (
+filesystems = metadata['Context']['filesystems'].split(';')
+assert 'xdg-data/Steam/config/virtualgamepadinfo.txt:ro' in filesystems, (
     'Missing read-only Steam Input controller identity file in Flatpak permissions'
 )
+assert not any(entry.split(':', 1)[0].split('/')[:2] == ['xdg-run', 'gamescope-stats']
+               for entry in filesystems), 'Gamescope stats symlink must not be exported'
 
 entrypoint = root / 'bin/moonlight'
 assert entrypoint.is_file() and entrypoint.stat().st_mode & 0o111, 'Missing executable Flatpak launcher'

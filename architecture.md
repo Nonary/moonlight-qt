@@ -230,7 +230,10 @@ inconsistent data yields Unknown. A confirmed Off result shows a noninteractive
 banner above the launch artwork in Gaming Mode. The launch UI waits up to
 300 ms for the probe and shows a confirmed warning for the same 3.5 seconds
 as other stream launch warnings. The Gaming Mode Video settings can disable
-the warning and skip the probe on later launches.
+the warning and skip the probe on later launches. The setting requires readable
+MangoApp telemetry supplied by the session. The Flatpak leaves the rotating
+Gamescope stats symlink out of its filesystem grants because a stale link in
+the shared app runtime directory can abort sandbox setup.
 
 On SteamOS, optional BenQ GR10 recovery runs inside Moonlight before the
 presentation snapshot and host launch. An asynchronous worker checks the selected
@@ -1812,9 +1815,9 @@ does not enable the compositor protocol. SteamOS 3.10 is not by itself proof
 that desktop presentation qualifies. The extension and surface features are
 queried at runtime.
 The Flatpak pins the same Vulkan headers as its libplacebo build and checks
-the shipped renderer for scheduled FIFO. Its x86-64 launcher tests whether the
-host Gamescope layer loads inside the sandbox. A successful probe puts
-Moonlight's manifest ahead of runtime extensions so Vulkan uses the host layer.
+the shipped renderer for scheduled FIFO. On SteamOS 3.10.x its x86-64 launcher
+tests whether the host Gamescope layer loads inside the sandbox. A successful
+probe puts Moonlight's manifest ahead of runtime extensions so Vulkan uses the host layer.
 If the layer needs the host C++ runtime and the retry succeeds, the launcher
 preloads that library for Moonlight. An explicit implicit-layer search path
 takes precedence.

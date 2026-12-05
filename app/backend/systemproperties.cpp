@@ -3,6 +3,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QLibraryInfo>
 
@@ -78,10 +79,15 @@ SystemProperties::BenqGr10State SystemProperties::benqGr10State()
 bool SystemProperties::supportsSteamPerformanceOverlayWarning()
 {
 #if defined(Q_OS_LINUX) && defined(MOONLIGHT_FLATPAK_BUILD)
-    return QGuiApplication::platformName() == QStringLiteral("xcb") &&
-           qgetenv("SteamOS") == "1" &&
-           qgetenv("XDG_CURRENT_DESKTOP") == "gamescope" &&
-           qgetenv("XDG_SESSION_DESKTOP") == "gamescope";
+    if (QGuiApplication::platformName() != QStringLiteral("xcb") ||
+            qgetenv("SteamOS") != "1" ||
+            qgetenv("XDG_CURRENT_DESKTOP") != "gamescope" ||
+            qgetenv("XDG_SESSION_DESKTOP") != "gamescope") {
+        return false;
+    }
+
+    const QFileInfo config(qEnvironmentVariable("MANGOHUD_CONFIGFILE"));
+    return config.isFile() && config.isReadable() && config.size() > 0;
 #else
     return false;
 #endif
