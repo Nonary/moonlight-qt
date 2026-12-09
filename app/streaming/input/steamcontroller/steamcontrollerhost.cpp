@@ -61,6 +61,13 @@ Registry& registry() {
     return instance;
 }
 
+void discardPendingQuitEvents()
+{
+    SDL_FilterEvents([](void*, SDL_Event* event) -> int {
+        return event->type != SDL_USEREVENT || event->user.code != SDL_CODE_STEAM_CONTROLLER_QUIT;
+    }, nullptr);
+}
+
 }
 
 SteamControllerHost::SteamControllerHost()
@@ -85,9 +92,7 @@ void SteamControllerHost::shutdown()
     r.entries.clear();
 
     // The SDL event queue can outlive the stream, so remove any pending shortcut events.
-    SDL_FilterEvents([](void*, SDL_Event* event) -> int {
-        return event->type != SDL_USEREVENT || event->user.code != SDL_CODE_STEAM_CONTROLLER_QUIT;
-    }, nullptr);
+    discardPendingQuitEvents();
 }
 
 void SteamControllerHost::setActiveGamepadMask(uint16_t mask)
@@ -231,6 +236,11 @@ void SteamControllerHost::notifyWindowFocus(bool focused, bool backgroundGamepad
     if (r.suppressed == suppress) return;
     r.suppressed = suppress;
     if (!r.alive) return;
+    if (suppress) {
+        // A HID report can queue a quit behind the focus-loss event. With the registry
+        // mutex held, cancel pending shortcuts before any more reports can be handled.
+        discardPendingQuitEvents();
+    }
     for (const Entry& e : r.entries) {
         if (suppress) {
             // A button, stick or finger held across the focus change must not stay down on the

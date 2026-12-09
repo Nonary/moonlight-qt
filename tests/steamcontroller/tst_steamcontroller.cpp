@@ -1076,22 +1076,27 @@ static void testHostQuitCombo()
           "NO_GAMEPAD_QUIT=1 forwards the combination without quitting");
     setNoGamepadQuit(nullptr);
     send(0);
+    g_SdlEvents.clear();
+    send(combo);
+    check(quitEvents() == 1, "quit shortcut is queued before focus loss is handled");
     SteamControllerHost::notifyWindowFocus(false, false);
-    g_HostStates.clear();
-    send(combo);
-    check(quitEvents() == 2 && g_HostStates.empty(), "suppressed input cannot trigger the quit shortcut");
-    SteamControllerHost::notifyWindowFocus(true, false);
-    check(g_HostStates.empty(), "focus regain does not replay a held quit combination");
-    send(combo);
-    check(quitEvents() == 2 && g_HostStates.empty(), "held combo after focus regain remains consumed");
+    check(quitEvents() == 0, "focus suppression discards the queued quit shortcut");
     send(0);
     g_HostStates.clear();
     send(combo);
-    check(quitEvents() == 3 && g_HostStates.size() == 1 && neutral(g_HostStates[0]),
+    check(quitEvents() == 0 && g_HostStates.empty(), "suppressed input cannot trigger the quit shortcut");
+    SteamControllerHost::notifyWindowFocus(true, false);
+    check(g_HostStates.empty(), "focus regain does not replay a held quit combination");
+    send(combo);
+    check(quitEvents() == 0 && g_HostStates.empty(), "held combo after focus regain remains consumed");
+    send(0);
+    g_HostStates.clear();
+    send(combo);
+    check(quitEvents() == 1 && g_HostStates.size() == 1 && neutral(g_HostStates[0]),
           "release and repress after focus regain triggers the shortcut");
     g_HostStates.clear();
     host.linkState(*link, link->generation() + 1, combo, 0, 0, 0, 0, 0, 0);
-    check(quitEvents() == 3 && g_HostStates.empty(), "stale link generation cannot trigger quit");
+    check(quitEvents() == 1 && g_HostStates.empty(), "stale link generation cannot trigger quit");
 
     auto secondLink = std::make_shared<SteamControllerLink>(1006, info,
         std::unique_ptr<SteamHidDevice>(new FakeDevice(std::make_shared<FakeState>())), SteamControllerConfig{}, 500, &host);
@@ -1103,6 +1108,9 @@ static void testHostQuitCombo()
     host.linkState(*secondLink, secondLink->generation(), combo, 0, 0, 0, 0, 0, 0);
     check(quitEvents() == 2 && g_SdlEvents.size() == 2,
           "two pending controller shortcuts post only stream quit events");
+
+    SteamControllerHost::notifyWindowFocus(false, true);
+    check(quitEvents() == 2, "focus loss with background input enabled preserves queued quits");
 
     SDL_Event appQuit = {};
     appQuit.type = SDL_QUIT;
