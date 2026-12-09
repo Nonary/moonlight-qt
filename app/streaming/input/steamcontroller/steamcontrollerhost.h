@@ -16,8 +16,9 @@
 
 #include <memory>
 
-// SDL_USEREVENT code for link arrival/removal (the other SDL_CODE_* live in session.cpp).
+// SDL_USEREVENT codes for direct Steam Controller events handled by the streaming loop.
 #define SDL_CODE_STEAM_CONTROLLER_LINK 106
+#define SDL_CODE_STEAM_CONTROLLER_QUIT 107
 
 class SteamControllerHost : public SteamControllerLink::Listener {
 public:

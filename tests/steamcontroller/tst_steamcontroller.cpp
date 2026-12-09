@@ -24,10 +24,16 @@ using namespace SteamController;
 struct HostState { short number, mask; int flags; uint8_t lt, rt; short lsX, lsY, rsX, rsY; };
 struct HostTouch { uint8_t number, event, pad; uint32_t pointer; };
 static std::vector<HostState> g_HostStates;
-static int g_QuitEvents = 0;
+static std::vector<SDL_Event> g_SdlEvents;
 void recordSdlEvent(const SDL_Event& event)
 {
-    if (event.type == SDL_QUIT) g_QuitEvents++;
+    g_SdlEvents.push_back(event);
+}
+
+void SDL_FilterEvents(SDL_EventFilter filter, void* userdata)
+{
+    g_SdlEvents.erase(std::remove_if(g_SdlEvents.begin(), g_SdlEvents.end(),
+        [&](SDL_Event& event) { return !filter(userdata, &event); }), g_SdlEvents.end());
 }
 static std::vector<HostTouch> g_HostTouches;
 struct HostMotion { uint8_t number, type; float x, y, z; };
@@ -1029,7 +1035,12 @@ static void testHostQuitCombo()
         std::unique_ptr<SteamHidDevice>(new FakeDevice(device)), SteamControllerConfig{}, 500, &host);
     host.announce(0, link, link->generation());
     g_HostStates.clear();
-    g_QuitEvents = 0;
+    g_SdlEvents.clear();
+    auto quitEvents = [] {
+        return std::count_if(g_SdlEvents.begin(), g_SdlEvents.end(), [](const SDL_Event& event) {
+            return event.type == SDL_USEREVENT && event.user.code == SDL_CODE_STEAM_CONTROLLER_QUIT;
+        });
+    };
     auto send = [&](int flags) {
         host.linkState(*link, link->generation(), flags, 4, 5, 6, 7, 8, 9);
     };
@@ -1040,50 +1051,71 @@ static void testHostQuitCombo()
     const int combo = PLAY_FLAG | BACK_FLAG | LB_FLAG | RB_FLAG;
 
     send(combo & ~RB_FLAG);
-    check(g_QuitEvents == 0 && g_HostStates.size() == 1 && g_HostStates[0].flags == (combo & ~RB_FLAG),
+    check(quitEvents() == 0 && g_HostStates.size() == 1 && g_HostStates[0].flags == (combo & ~RB_FLAG),
           "incomplete quit combination forwards normally");
     g_HostStates.clear();
     send(combo | PADDLE1_FLAG | LEFT_GRIP_TOUCH_FLAG);
-    check(g_QuitEvents == 1 && g_HostStates.size() == 1 && neutral(g_HostStates[0]),
+    check(quitEvents() == 1 && g_HostStates.size() == 1 && neutral(g_HostStates[0]),
           "quit combination with extra buttons posts one quit and releases the host state");
     g_HostStates.clear();
     send(combo | PADDLE1_FLAG | LEFT_GRIP_TOUCH_FLAG);
-    check(g_QuitEvents == 1 && g_HostStates.empty(), "held quit combination is consumed without repeating the event");
+    check(quitEvents() == 1 && g_HostStates.empty(), "held quit combination is consumed without repeating the event");
     send(combo & ~RB_FLAG);
     check(g_HostStates.size() == 1 && g_HostStates[0].flags == (combo & ~RB_FLAG),
           "releasing one combo button resumes ordinary forwarding");
     g_HostStates.clear();
     send(combo);
-    check(g_QuitEvents == 2 && g_HostStates.size() == 1 && neutral(g_HostStates[0]),
+    check(quitEvents() == 2 && g_HostStates.size() == 1 && neutral(g_HostStates[0]),
           "pressing the quit combination again posts another quit event");
 
     send(0);
     g_HostStates.clear();
     setNoGamepadQuit("1");
     send(combo);
-    check(g_QuitEvents == 2 && g_HostStates.size() == 1 && g_HostStates[0].flags == combo,
+    check(quitEvents() == 2 && g_HostStates.size() == 1 && g_HostStates[0].flags == combo,
           "NO_GAMEPAD_QUIT=1 forwards the combination without quitting");
     setNoGamepadQuit(nullptr);
     send(0);
     SteamControllerHost::notifyWindowFocus(false, false);
     g_HostStates.clear();
     send(combo);
-    check(g_QuitEvents == 2 && g_HostStates.empty(), "suppressed input cannot trigger the quit shortcut");
+    check(quitEvents() == 2 && g_HostStates.empty(), "suppressed input cannot trigger the quit shortcut");
     SteamControllerHost::notifyWindowFocus(true, false);
     check(g_HostStates.empty(), "focus regain does not replay a held quit combination");
     send(combo);
-    check(g_QuitEvents == 2 && g_HostStates.empty(), "held combo after focus regain remains consumed");
+    check(quitEvents() == 2 && g_HostStates.empty(), "held combo after focus regain remains consumed");
     send(0);
     g_HostStates.clear();
     send(combo);
-    check(g_QuitEvents == 3 && g_HostStates.size() == 1 && neutral(g_HostStates[0]),
+    check(quitEvents() == 3 && g_HostStates.size() == 1 && neutral(g_HostStates[0]),
           "release and repress after focus regain triggers the shortcut");
     g_HostStates.clear();
     host.linkState(*link, link->generation() + 1, combo, 0, 0, 0, 0, 0, 0);
-    check(g_QuitEvents == 3 && g_HostStates.empty(), "stale link generation cannot trigger quit");
+    check(quitEvents() == 3 && g_HostStates.empty(), "stale link generation cannot trigger quit");
 
+    auto secondLink = std::make_shared<SteamControllerLink>(1006, info,
+        std::unique_ptr<SteamHidDevice>(new FakeDevice(std::make_shared<FakeState>())), SteamControllerConfig{}, 500, &host);
+    SteamControllerHost::setActiveGamepadMask(3);
+    host.announce(1, secondLink, secondLink->generation());
+    g_SdlEvents.clear();
+    send(0);
+    send(combo);
+    host.linkState(*secondLink, secondLink->generation(), combo, 0, 0, 0, 0, 0, 0);
+    check(quitEvents() == 2 && g_SdlEvents.size() == 2,
+          "two pending controller shortcuts post only stream quit events");
+
+    SDL_Event appQuit = {};
+    appQuit.type = SDL_QUIT;
+    SDL_PushEvent(&appQuit);
+    host.linkConnected(*secondLink, secondLink->generation());
     host.shutdown();
+    check(g_SdlEvents.size() == 2 && g_SdlEvents[0].type == SDL_QUIT &&
+          g_SdlEvents[1].type == SDL_USEREVENT && g_SdlEvents[1].user.code == SDL_CODE_STEAM_CONTROLLER_LINK,
+          "shutdown removes pending stream quits and preserves application quit and link events");
+
     link->stop(g_Now);
+    secondLink->stop(g_Now);
+    g_SdlEvents.clear();
     setNoGamepadQuit(hadOriginal ? saved.c_str() : nullptr);
 }
 

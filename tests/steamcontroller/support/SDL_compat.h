@@ -13,17 +13,14 @@ struct SDL_UserEvent {
     void* data1 = nullptr;
     void* data2 = nullptr;
 };
-struct SDL_QuitEvent {
-    uint32_t timestamp = 0;
-};
 struct SDL_Event {
     uint32_t type = 0;
     SDL_UserEvent user;
-    SDL_QuitEvent quit;
 };
+using SDL_EventFilter = int (*)(void*, SDL_Event*);
 void recordSdlEvent(const SDL_Event& event);
+void SDL_FilterEvents(SDL_EventFilter filter, void* userdata);
 inline int SDL_PushEvent(SDL_Event* event) { recordSdlEvent(*event); return 1; }
-inline uint32_t SDL_GetTicks() { return 123; }
 inline const char* SDL_getenv(const char* name) { return std::getenv(name); }
 inline int SDL_strcmp(const char* a, const char* b) { return std::strcmp(a, b); }
 inline void SDL_LogInfo(int, const char*, ...) {}

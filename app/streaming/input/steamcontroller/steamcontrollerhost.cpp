@@ -80,8 +80,14 @@ void SteamControllerHost::shutdown()
 {
     Registry& r = registry();
     std::lock_guard<std::mutex> lock(r.mutex);
+    if (!r.alive) return;
     r.alive = false;
     r.entries.clear();
+
+    // The SDL event queue can outlive the stream, so remove any pending shortcut events.
+    SDL_FilterEvents([](void*, SDL_Event* event) -> int {
+        return event->type != SDL_USEREVENT || event->user.code != SDL_CODE_STEAM_CONTROLLER_QUIT;
+    }, nullptr);
 }
 
 void SteamControllerHost::setActiveGamepadMask(uint16_t mask)
@@ -298,8 +304,9 @@ void SteamControllerHost::linkState(SteamControllerLink& link, int generation, i
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Detected quit gamepad button combo");
             LiSendMultiControllerEvent((short)e->number, (short)r.mask, 0, 0, 0, 0, 0, 0, 0);
             SDL_Event event = {};
-            event.type = SDL_QUIT;
-            event.quit.timestamp = SDL_GetTicks();
+            // Only the streaming loop handles this shortcut.
+            event.type = SDL_USEREVENT;
+            event.user.code = SDL_CODE_STEAM_CONTROLLER_QUIT;
             SDL_PushEvent(&event);
         }
         return;
