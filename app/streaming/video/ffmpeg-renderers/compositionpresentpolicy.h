@@ -38,6 +38,32 @@ struct CompositionPresentTarget {
     }
 };
 
+// For a single qualified manager/output. Texture retirement and a compositor
+// update are not evidence that the most recent content ID reached scanout.
+struct FixedCompositionHandoff {
+    uint64_t pending = 0, submittedUs = 0, flipUs = 0;
+    bool sawFlip = false;
+    static constexpr uint64_t staleUs = 100000;
+
+    void accepted(uint64_t id, uint64_t submitted) { pending = id; submittedUs = submitted; }
+    void observe(uint64_t id, uint64_t displayed, uint64_t now) {
+        if (!pending || !id || id > pending || !displayed || displayed > now || now - displayed >= staleUs) return;
+        if (id == pending) {
+            if (displayed < submittedUs) return;
+            pending = 0;
+            flipUs = displayed;
+        }
+        sawFlip = true; // even an older warm-up flip means we must drain to the latest ID
+    }
+    bool ready() const { return !pending || !sawFlip; }
+    bool expired(uint64_t now) const { return !ready() && now >= submittedUs && now - submittedUs >= staleUs; }
+    uint64_t target(uint64_t period, uint64_t readyUs) const {
+        if (!period || !flipUs || readyUs < flipUs || readyUs - flipUs >= staleUs) return 0;
+        const auto steps = (readyUs - flipUs + 1000 + period - 1) / period;
+        return flipUs + steps * period - period / 3;
+    }
+};
+
 // A long interval within near-ceiling gameplay can cross the panel's repeat
 // point. Refresh existing content only near the two-scan boundary between
 // its observed flip and the extrapolated RTP slot.

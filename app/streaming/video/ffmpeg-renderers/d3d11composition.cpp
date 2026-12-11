@@ -99,6 +99,8 @@ void D3D11CompositionPresenter::reset()
     m_StatusFrames.clear();
     m_Composition.Reset();
     m_Device.Reset();
+    if (m_StatisticsEvent) CloseHandle(m_StatisticsEvent);
+    m_StatisticsEvent = nullptr;
     if (m_LostEvent) CloseHandle(m_LostEvent);
     if (m_SurfaceHandle) CloseHandle(m_SurfaceHandle);
     if (m_Module) FreeLibrary(m_Module);
@@ -466,6 +468,23 @@ void D3D11CompositionPresenter::drainStatistics()
         m_DisplayedFrames.push_back({displayed->GetPresentId(),
             m_LastObservedDisplayTime100ns, displayed->GetPresentDuration().value});
     }
+}
+
+HANDLE D3D11CompositionPresenter::statisticsEvent()
+{
+    if (!m_StatisticsEvent && m_Manager) m_Manager->GetPresentStatisticsAvailableEvent(&m_StatisticsEvent);
+    return m_StatisticsEvent;
+}
+
+void D3D11CompositionPresenter::observeHandoff(FixedCompositionHandoff& gate, uint64_t (*clockUs)())
+{
+    drainStatistics(); // filters by adapter, source, surface tag and increasing present ID
+    if (!m_LastObservedDisplayId) return;
+    const auto before = clockUs();
+    const auto reference = presentationTime100ns();
+    const auto after = clockUs();
+    const auto sample = PresentationClockSample::translate(m_LastObservedDisplayTime100ns, reference, before, after);
+    gate.observe(m_LastObservedDisplayId, sample.timeUs, after);
 }
 
 bool D3D11CompositionPresenter::pollPresentStatus(PresentStatusFrame& frame)

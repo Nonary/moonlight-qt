@@ -59,6 +59,9 @@ public:
                     PresentResult* result = nullptr);
     bool pollDisplayedFrame(uint64_t (*clockUs)(), DisplayedFrame& frame);
     bool pollPresentStatus(PresentStatusFrame& frame);
+    // Peek without consuming the worker's diagnostic feedback.
+    void observeHandoff(FixedCompositionHandoff& gate, uint64_t (*clockUs)());
+    HANDLE statisticsEvent();
     uint64_t composedFrames() const { return m_ComposedFrames; }
     uint64_t independentFrames() const { return m_IndependentFrames; }
     uint64_t rejectedDisplayFrames() const { return m_RejectedDisplayFrames; }
@@ -93,7 +96,7 @@ private:
     size_t m_NextBuffer = 0;
     HMODULE m_Module = nullptr;
     HANDLE m_SurfaceHandle = nullptr;
-    HANDLE m_LostEvent = nullptr;
+    HANDLE m_LostEvent = nullptr, m_StatisticsEvent = nullptr;
     Microsoft::WRL::ComPtr<ID3D11Device> m_Device;
     Microsoft::WRL::ComPtr<IDCompositionDevice> m_Composition;
     Microsoft::WRL::ComPtr<IDCompositionTarget> m_Target;

@@ -1494,7 +1494,19 @@ is insufficient. The render device uses BGRA support and disables internal
 threading optimizations as required by this API; an unsupported device retries
 with the original DXGI device flags. Setup failure retains the DXGI path.
 Qualified playback provisions the HWND swapchain for waitable DXGI fallback.
-Only active DXGI playback acquires its queue permit. Composition submits the
+Only active DXGI playback acquires its queue permit. With Ultra Low Latency,
+V-Sync on and VRR off, qualified Windows Composition instead gates the worker
+**before dequeue**. During synchronized warm-up it waits for independent-flip
+feedback; after the first valid flip it drains to the latest accepted ID. It
+then submits at most one unconfirmed picture. A single local waiting slot keeps
+the newest decoded frame. With a fresh matched flip, target the first physical
+refresh at least 1 ms after preparation, opening eligibility one third of a
+period before that refresh. Otherwise use synchronized ASAP. No tearing or
+gap-repeat presents are requested. A missing confirmation for 100 ms triggers
+renderer recreation, not admission on a timeout. Buffer retirement alone
+never opens the gate. There is no separate setting.
+
+In other scheduled Composition sessions, the renderer submits the
 ready image for the controller's deadline, then the worker holds the next
 dequeue until that deadline. This permits one future target at a time without
 adding a refresh to the current frame.

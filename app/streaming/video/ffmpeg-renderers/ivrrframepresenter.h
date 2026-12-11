@@ -361,7 +361,7 @@ struct VrrPrepareResult {
     VrrPresentFeedback feedback;
 };
 
-enum class VrrCompositorCadence { Disabled, WaylandFrameCallback, GamescopeFifo };
+enum class VrrCompositorCadence { Disabled, WaylandFrameCallback, GamescopeFifo, FixedComposition };
 
 class IVrrFramePresenter {
 public:

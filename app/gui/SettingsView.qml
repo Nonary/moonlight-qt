@@ -1541,7 +1541,7 @@ FocusScope {
                         onToggled: StreamingPreferences.ultraLowLatencyVrr = checked
                         ToolTip.delay: 1000
                         ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                        ToolTip.text: qsTr("Use native low-latency presentation where supported. With V-Sync off, tearing presentation takes priority on outputs that can show a due frame sooner.")
+                        ToolTip.text: qsTr("Use native low-latency presentation where supported. On fixed-refresh Windows displays with V-Sync, wait for the previous frame to be displayed before submitting another once display feedback is available. With V-Sync off, tearing presentation takes priority on outputs that can show a due frame sooner.")
                     }
                 }
 

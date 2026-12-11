@@ -492,6 +492,14 @@ int VrrPacingWorker::run()
         const uint64_t decisionTimeUs = LiGetMicroseconds();
         VrrTimingDecision decision = m_TimingController->schedule(
             frame, decisionTimeUs);
+        const bool fixedHandoff = m_CompositorCadence == VrrCompositorCadence::FixedComposition;
+        if (fixedHandoff) {
+            // This presenter chooses a slot after preparation, not a future
+            // source deadline. Do not report a software reserve it never used.
+            decision.playoutDelayUs = decision.requestedPlayoutDelayUs = decision.playoutDelayMaximumUs = 0;
+            // No future render deadline: do not hold decoded work for the old software target.
+            decision.targetUs = decision.renderStartUs = decisionTimeUs;
+        }
         publishReceiveDeadline(frame, decision);
         noteSettledDelay(decisionTimeUs, decision.playoutDelayUs);
         FrameTelemetry telemetry;
@@ -994,6 +1002,10 @@ int VrrPacingWorker::run()
         VrrPresentFeedback feedback =
             m_Presenter->presentAdaptive(presentRequest);
         telemetry.presentEndUs = LiGetMicroseconds();
+        if (fixedHandoff) {
+            plannedTargetUs = feedback.nativeTargetValid ? feedback.nativeTargetUs : 0;
+            decision.targetUs = decision.originalScanoutUs = plannedTargetUs ? plannedTargetUs : telemetry.presentStartUs;
+        }
         // Our Present is queued ahead of any decode submitted from now on.
         if (m_Presenter->supportsGapRefresh()) {
             QMutexLocker lock(&m_FrameQueueLock);

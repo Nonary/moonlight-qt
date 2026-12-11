@@ -45,6 +45,11 @@ public:
         return m_CompositionPresenter.active() || (m_DecoderParams.enableVsync && !m_DecoderParams.vrrDisplay);
     }
     bool supportsScheduledPresentation() const override { return m_CompositionPresenter.active(); }
+    VrrCompositorCadence compositorCadence() const override {
+        return m_FixedHandoffPeriodUs ? VrrCompositorCadence::FixedComposition : VrrCompositorCadence::Disabled;
+    }
+    bool keepsNewestQueuedFrame() const override { return m_FixedHandoffPeriodUs != 0; }
+    bool waitForFrameAdmission() override;
     bool probeNativePresentation(bool, bool borderless) override;
     bool supportsUltraLowLatencyVrr() const override { return m_CompositionPresenter.active(); }
     bool supportsGapRefresh() const override { return m_CompositionGapRefresh; }
@@ -90,6 +95,9 @@ private:
     bool m_CompositionQueueBeforeReady = false;
     bool m_CompositionOverlapRenderSetup = false;
     bool m_CompositionGapRefresh = false;
+    uint64_t m_FixedHandoffPeriodUs = 0;
+    FixedCompositionHandoff m_FixedHandoff;
+    bool m_HandoffResetRequested = false;
     uint64_t m_AcceptedGapRefreshes = 0;
     uint64_t m_PyroWaveSetupFence = 0;
     uint64_t m_OverlappedRenderSetups = 0;

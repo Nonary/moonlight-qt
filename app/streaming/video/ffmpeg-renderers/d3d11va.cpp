@@ -930,7 +930,14 @@ bool D3D11VARenderer::initialize(PDECODER_PARAMETERS params)
                     compositionResult);
     }
 
-    if (m_CompositionPresenter.active() &&
+    if (m_CompositionPresenter.active() && params->ultraLowLatencyVrr && params->enableVsync &&
+            !params->vrrDisplay && m_VrrDisplayTiming.signalValid && m_VrrDisplayTiming.signalVSyncNumerator) {
+        const auto n = m_VrrDisplayTiming.signalVSyncNumerator;
+        m_FixedHandoffPeriodUs = (1000000ULL * m_VrrDisplayTiming.signalVSyncDenominator + n / 2) / n;
+        if (m_FixedHandoffPeriodUs) SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+            "Fixed-refresh Ultra Low Latency: qualifying one-pending synchronized presentation");
+    }
+    if (m_CompositionPresenter.active() && !m_FixedHandoffPeriodUs &&
             qgetenv("MOONLIGHT_VRR_COMPOSITION_EARLY_ENQUEUE") == "1") {
         // The post-enqueue drain holds the presentation lock. Keep it off
         // shared-device FFmpeg decode, which also takes this lock. PyroWave
@@ -1938,6 +1945,9 @@ bool D3D11VARenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO stateInfo)
     }
 
     if (stateInfo->stateChangeFlags & WINDOW_STATE_CHANGE_SIZE) {
+        // The physical mode can change without changing the monitor or its rounded Hz.
+        // Requalify a new manager rather than reuse a phase or outstanding ID across this epoch.
+        if (m_FixedHandoffPeriodUs) return false;
         // Resize our swapchain and reconstruct size-dependent resources
 
         DXGI_SWAP_CHAIN_DESC1 swapchainDesc;
@@ -3239,10 +3249,14 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
         feedback.nativePresentTimingValid = true;
         feedback.nativePresentStartUs = LiGetMicroseconds();
         D3D11CompositionPresenter::PresentResult nativeTarget;
-        const HRESULT hr = request.displayTargetUs != 0 ?
-            m_CompositionPresenter.present(request.displayTargetUs, LiGetMicroseconds,
-                                           m_CompositionPresentId, &nativeTarget) :
-            m_CompositionPresenter.present(m_CompositionPresentId);
+        const auto target = m_FixedHandoffPeriodUs ?
+            m_FixedHandoff.target(m_FixedHandoffPeriodUs, feedback.nativePresentStartUs) : request.displayTargetUs;
+        const HRESULT hr = (m_FixedHandoffPeriodUs && !m_FixedHandoff.ready()) ? S_FALSE :
+            (target || m_FixedHandoffPeriodUs) ?
+                m_CompositionPresenter.present(target, LiGetMicroseconds, m_CompositionPresentId, &nativeTarget) :
+                m_CompositionPresenter.present(m_CompositionPresentId);
+        if (hr == S_OK && m_FixedHandoffPeriodUs)
+            m_FixedHandoff.accepted(m_CompositionPresentId, nativeTarget.submissionTimeUs);
         feedback.nativePresentEndUs = LiGetMicroseconds();
         // Preserve the enqueue boundary even if rendering is still in flight.
         // Drain on failure too: a rejected present does not cancel GPU reads.
@@ -3261,7 +3275,7 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
                                                  feedback.nativePresentStartUs) : 0;
         feedback.submissionIdValid = feedback.presented;
         feedback.submissionId = feedback.presented ? m_CompositionPresentId : 0;
-        feedback.nativeTargetValid = feedback.presented && request.displayTargetUs != 0;
+        feedback.nativeTargetValid = feedback.presented && target != 0;
         if (feedback.nativeTargetValid) {
             feedback.nativeTargetUs = nativeTarget.requestedTargetUs;
             feedback.nativeTargetTime100ns = nativeTarget.targetTime100ns;
@@ -3647,6 +3661,7 @@ bool D3D11VARenderer::restoreFixedPresentation(VrrFallbackReason reason)
     cancelFrame();
     if (m_CompositionPresenter.active()) {
         m_CompositionPresenter.reset();
+        m_FixedHandoffPeriodUs = 0;
         m_RenderTargetView.Reset();
         if (!setupSwapchainDependentResources()) {
             return false;
@@ -3694,9 +3709,38 @@ void D3D11VARenderer::refreshDisplayedFrame(uint64_t priorId, uint64_t nextSlotU
     }
 }
 
+bool D3D11VARenderer::waitForFrameAdmission()
+{
+    if (!m_FixedHandoffPeriodUs) return true;
+    lockPresentation();
+    const bool qualifiedBefore = m_FixedHandoff.flipUs != 0;
+    m_CompositionPresenter.observeHandoff(m_FixedHandoff, LiGetMicroseconds);
+    if (!qualifiedBefore && m_FixedHandoff.flipUs) SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+        "Fixed-refresh Ultra Low Latency: latest flip confirmed, one-pending handoff active");
+    if (!m_HandoffResetRequested && m_FixedHandoff.expired(LiGetMicroseconds())) {
+        // Never release an unconfirmed ID on this manager. The normal render
+        // reset keeps the stream connected and requalifies the replacement.
+        m_HandoffResetRequested = true;
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Fixed-refresh handoff lost display feedback; recreating renderer");
+        queueRenderDeviceReset();
+    }
+    const bool ready = m_FixedHandoff.ready() && !m_HandoffResetRequested;
+    const HANDLE event = ready ? nullptr : m_CompositionPresenter.statisticsEvent();
+    unlockPresentation();
+    // Renderer teardown joins this worker before closing the statistics event.
+    // Never block shared-device decode while waiting for a display notification.
+    if (!ready) {
+        if (event) WaitForSingleObject(event, 2);
+        else SDL_Delay(1);
+    }
+    return ready;
+}
+
 void D3D11VARenderer::clearScheduledPresentation()
 {
-    if (!m_CompositionPresenter.active()) return;
+    // The one-pending policy preserves its outstanding ID across a pacing
+    // reset. Management of the native queue ends at manager teardown.
+    if (!m_CompositionPresenter.active() || m_FixedHandoffPeriodUs) return;
     const bool acquireLock = !m_VrrPresentationLocked;
     if (acquireLock) lockPresentation();
     const HRESULT hr = m_CompositionPresenter.clearQueuedPresents();

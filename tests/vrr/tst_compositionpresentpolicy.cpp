@@ -13,6 +13,25 @@ int main()
         }
     };
     constexpr uint64_t period = 8333;
+    FixedCompositionHandoff gate;
+    gate.accepted(10, 10000);
+    check(gate.ready() && !gate.target(period, 10000), "synchronized ASAP before first independent flip");
+    gate.accepted(11, 11000);
+    gate.observe(10, 10500, 12000);
+    check(!gate.ready(), "older warm-up flip closes admission, but does not release newest");
+    gate.observe(12, 12000, 12100);
+    gate.observe(11, 10999, 12100);
+    gate.observe(11, 12101, 12100);
+    gate.observe(11, 12000, 112000);
+    check(!gate.ready() && gate.expired(112000), "wrong ID, stale or invalid time and timeout cannot admit");
+    gate.observe(11, 12000, 12010);
+    check(gate.ready(), "fresh matching flip admits next picture");
+    check(gate.target(period, 12000 + period - 1000) == 12000 + period - period/3 &&
+          gate.target(period, 12000 + period - 999) == 12000 + 2*period - period/3,
+          "one-millisecond readiness margin selects the physical slot");
+    check(!gate.target(period, 112000), "never extrapolate a stale flip grid");
+    gate.accepted(12, 20000);
+    check(!gate.ready(), "every subsequent accepted present needs a new confirmation");
     const auto first = CompositionGapRefresh::nextSlot(2489, 0xffffff00, 23419296,
                                                        2490, 0x4bf, period);
     check(first == 23435640 && CompositionGapRefresh::hasSpareScan(23417963, 23425876, first, period),

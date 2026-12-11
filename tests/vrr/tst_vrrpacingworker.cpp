@@ -1486,15 +1486,16 @@ void testGapRefreshOnFrameStart()
            "repeated notices and late teardown callbacks do not add or drop content");
 }
 
-void testCompositorAdmissionKeepsDecodedFrameReplaceable()
+void testCompositorAdmissionKeepsDecodedFrameReplaceable(VrrCompositorCadence cadence)
 {
     resetFakeClock();
     class Backend : public NativeScheduledPresenter {
     public:
+        VrrCompositorCadence mode;
         std::atomic_bool slotOpen { true };
         std::atomic_bool waitingForSlot { false };
 
-        VrrCompositorCadence compositorCadence() const override { return VrrCompositorCadence::GamescopeFifo; }
+        VrrCompositorCadence compositorCadence() const override { return mode; }
         bool keepsNewestQueuedFrame() const override { return true; }
         bool waitForFrameAdmission() override
         {
@@ -1509,10 +1510,13 @@ void testCompositorAdmissionKeepsDecodedFrameReplaceable()
             return NativeScheduledPresenter::presentAdaptive(request);
         }
     } backend;
+    backend.mode = cadence;
     PacerTelemetry telemetry;
     std::array<TrackedFrameLifetime, 3> lifetimes;
     {
-        VrrPacingWorker worker(&backend, enabledConfig(), &telemetry);
+        auto config = enabledConfig();
+        config.fixedRefresh = cadence == VrrCompositorCadence::FixedComposition;
+        VrrPacingWorker worker(&backend, config, &telemetry);
         expect(worker.start(), "compositor-paced worker must start");
         worker.submit(frame(1, lifetimes[0]));
         expect(backend.waitForPresentCount(1), "first frame must take the open slot");
@@ -4760,7 +4764,12 @@ int main()
     runNamed("testNativeScheduledEnqueueCadenceAndLifecycle()", [&] { testNativeScheduledEnqueueCadenceAndLifecycle(); });
     runNamed("testGamescopePacesEarlySubmissions(120)", [] { testGamescopePacesEarlySubmissions(120); });
     runNamed("testGamescopePacesEarlySubmissions(116)", [] { testGamescopePacesEarlySubmissions(116); });
-    runNamed("testCompositorAdmissionKeepsDecodedFrameReplaceable()", testCompositorAdmissionKeepsDecodedFrameReplaceable);
+    runNamed("testCompositorAdmissionKeepsDecodedFrameReplaceable()", [] {
+        testCompositorAdmissionKeepsDecodedFrameReplaceable(VrrCompositorCadence::GamescopeFifo);
+    });
+    runNamed("testFixedCompositionAdmissionKeepsDecodedFrameReplaceable()", [] {
+        testCompositorAdmissionKeepsDecodedFrameReplaceable(VrrCompositorCadence::FixedComposition);
+    });
     runNamed("testSoftwareSmoothingFollowsNativeCadenceOwnership()", [&] {
         testSoftwareSmoothingFollowsNativeCadenceOwnership();
     });
