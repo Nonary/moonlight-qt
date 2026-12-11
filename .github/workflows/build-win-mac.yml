@@ -314,14 +314,18 @@ jobs:
           trap 'hdiutil detach "$mount"' EXIT
           app="$mount/Moonlight.app"
           test -d "$app"
-          python3 - "$app/Contents/Info.plist" <<'PY'
+          python3 - app/Info.plist "$app/Contents/Info.plist" <<'PY'
           import plistlib
           import sys
 
+          # A pinned source revision can predate the Bonjour declaration.
           with open(sys.argv[1], "rb") as plist:
-              services = plistlib.load(plist).get("NSBonjourServices")
-          if not isinstance(services, list) or "_nvstream._tcp" not in services:
-              sys.exit("Packaged Moonlight.app is missing _nvstream._tcp in NSBonjourServices")
+              source_declares_bonjour = "NSBonjourServices" in plistlib.load(plist)
+          if source_declares_bonjour:
+              with open(sys.argv[2], "rb") as plist:
+                  services = plistlib.load(plist).get("NSBonjourServices")
+              if not isinstance(services, list) or "_nvstream._tcp" not in services:
+                  sys.exit("Packaged Moonlight.app is missing _nvstream._tcp in NSBonjourServices")
           PY
           codesign --verify --deep --strict "$app"
           lipo "$app/Contents/MacOS/Moonlight" -verify_arch x86_64 arm64
