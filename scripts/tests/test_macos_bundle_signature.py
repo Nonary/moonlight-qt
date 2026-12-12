@@ -7,12 +7,52 @@ from pathlib import Path
 import json
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+class MacosBonjourVerificationTests(unittest.TestCase):
+    def test_packaged_service_is_required_when_source_declares_bonjour(self):
+        workflow = (ROOT / '.github/workflows/build-win-mac.yml').read_text()
+        step = workflow.split('      - name: Verify nightly universal macOS DMG\n', 1)[1]
+        step = step.split('\n      - name:', 1)[0]
+        match = re.search(r"^          python3 - [^\n]* <<'PY'\n.*?^          PY$", step, re.M | re.S)
+        self.assertIsNotNone(match)
+        command = textwrap.dedent(match[0])
+
+        key = 'NSBonjourServices'
+        service = '_nvstream._tcp'
+        declared = {key: [service]}
+        cases = (
+            ('legacy source', {}, {}, 0),
+            ('current source', declared, declared, 0),
+            ('missing declaration', declared, {}, 1),
+            ('non-array declaration', declared, {key: service}, 1),
+            ('wrong service', declared, {key: ['_http._tcp']}, 1),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'app/Info.plist'
+            bundle = root / 'mounted dmg/Moonlight.app'
+            packaged = bundle / 'Contents/Info.plist'
+            source.parent.mkdir()
+            packaged.parent.mkdir(parents=True)
+            for name, source_metadata, packaged_metadata, expected in cases:
+                with self.subTest(case=name):
+                    source.write_bytes(plistlib.dumps(source_metadata))
+                    packaged.write_bytes(plistlib.dumps(packaged_metadata, fmt=plistlib.FMT_BINARY))
+                    result = subprocess.run(['bash', '-ec', command], cwd=root,
+                                            env=dict(os.environ, app=str(bundle)),
+                                            text=True, capture_output=True)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    if expected:
+                        self.assertIn('missing _nvstream._tcp in NSBonjourServices', result.stderr)
 
 
 @unittest.skipUnless(sys.platform == 'darwin', 'Requires macOS codesign')
