@@ -9,6 +9,7 @@
 #include <Limelight.h>
 #include <opus_multistream.h>
 #include "settings/streamingpreferences.h"
+#include "backend/clienthdrpeak.h"
 #include "input/input.h"
 #include "video/decoder.h"
 #include "audio/renderers/renderer.h"
@@ -342,6 +343,9 @@ private:
     QStringList m_LaunchWarnings;
     QString m_HostLaunchWarning;
     bool m_ShouldExit;
+
+    bool m_SendClientHdrPeak = false;
+    ClientHdrPeak m_ClientHdrPeak;
 
     bool m_AsyncConnectionSuccess;
     int m_PortTestResults;

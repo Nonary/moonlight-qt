@@ -190,6 +190,7 @@ SOURCES += \
     backend/nvcomputer.cpp \
     backend/nvhttp.cpp \
     backend/pyrowaveudpprobe.cpp \
+    backend/clienthdrpeak.cpp \
     backend/nvpairingmanager.cpp \
     backend/computermanager.cpp \
     backend/boxartmanager.cpp \
@@ -268,6 +269,7 @@ HEADERS += \
     backend/poweractions.h \
     backend/launchwarning.h \
     backend/pyrowaveudpprobe.h \
+    backend/clienthdrpeak.h \
     backend/nvpairingmanager.h \
     backend/computermanager.h \
     backend/boxartmanager.h \

@@ -2102,6 +2102,8 @@ bool Session::startConnectionAsync()
                       m_InputHandler->getAttachedPlayStationGamepadMask(),
                       !m_Preferences->multiController,
                       m_PresentationSettings.hostAdaptiveHint,
+                      m_SendClientHdrPeak,
+                      m_ClientHdrPeak,
                       rtspSessionUrl,
                       launchWarning);
     } catch (const GfeHttpResponseException& e) {
@@ -2307,6 +2309,24 @@ void Session::start()
     }
 #endif
 
+    // Snapshot ephemeral host capability before handing off to the connection worker.
+    {
+        QReadLocker lock(&m_Computer->lock);
+        m_SendClientHdrPeak =
+            m_Computer->clientHdrPeakVersion == NvComputer::kClientHdrPeakVersion;
+    }
+    m_ClientHdrPeak = {};
+    if (m_SendClientHdrPeak && m_Preferences->enableHdr &&
+            (m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) &&
+            m_QtWindow && m_QtWindow->screen()) {
+        m_ClientHdrPeak = ClientHdrPeak::collect(m_QtWindow->screen());
+        if (m_ClientHdrPeak.calibratedNits > 0 || m_ClientHdrPeak.edidNits > 0) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "HDR display peak report: calibrated=%d nits, EDID=%d nits",
+                        m_ClientHdrPeak.calibratedNits,
+                        m_ClientHdrPeak.edidNits);
+        }
+    }
     if (m_Preferences->traceVrrFrames) {
         Utils::flushLogs();
         const QJsonObject metadata{
