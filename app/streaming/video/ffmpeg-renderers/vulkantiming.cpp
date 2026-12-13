@@ -163,6 +163,8 @@ void VulkanTiming::reset()
 #endif
     m_Pending = {};
     m_Completed.clear();
+    m_Predictions.clear();
+    m_SkipFirstPrediction = true;
     m_Swapchain = VK_NULL_HANDLE;
     m_Next = 0;
     m_SkipFirst = true;
@@ -249,8 +251,20 @@ void VulkanTiming::collect()
         const int64_t converted = int64_t(t.actualPresentTime / 1000) + offset;
         if (!t.actualPresentTime || converted <= 0) { ++m_Statistics.invalid; continue; }
         if (uint64_t(converted) < pending.submitted) { ++m_Statistics.beforeSubmission; continue; }
-        if (uint64_t(converted) > observed) { ++m_Statistics.future; continue; }
+        if (uint64_t(converted) > observed) {
+            ++m_Statistics.future;
+            // Gamescope sometimes returns its prediction before scanout.
+            // Bound its horizon from submission, skip startup, and leave
+            // the regular latch queue and its warmup policy unchanged.
+            if (uint64_t(converted) - pending.submitted > 100000) continue;
+            if (!std::exchange(m_SkipFirstPrediction, false)) {
+                if (m_Predictions.size() == 64) m_Predictions.pop_front();
+                m_Predictions.push_back({pending.id, uint64_t(converted), (observed - before + 1) / 2 + 1});
+            }
+            continue;
+        }
         if (observed - uint64_t(converted) > 100000) { ++m_Statistics.stale; continue; }
+        m_SkipFirstPrediction = false;
         if (m_SkipFirst) { m_SkipFirst = false; ++m_Statistics.warmupSkipped; continue; }
         if (m_Completed.size() == 64) m_Completed.pop_front();
         m_Completed.push_back({pending.id, uint64_t(converted), (observed - before + 1) / 2 + 1});
@@ -280,7 +294,13 @@ void VulkanTiming::finish(VrrPresentFeedback& feedback)
         collect();
     }
     m_AcceptedId = 0;
-    if (m_Completed.empty()) return;
+    if (m_Completed.empty()) {
+        if (!m_Predictions.empty()) {
+            feedback.capturePrediction = m_Predictions.front();
+            m_Predictions.pop_front();
+        }
+        return;
+    }
     const auto sample = m_Completed.front();
     m_Completed.pop_front();
     ++m_Statistics.emitted;
@@ -399,8 +419,19 @@ bool VulkanTiming::configureSwapchain(VkSwapchainKHR swapchain)
     return false;
 }
 
-bool VulkanTiming::sampleStageClock(uint64_t& nativeNs, uint64_t& deviationNs) const
+bool VulkanTiming::sampleSwapchainClock(uint64_t& nativeNs, uint64_t& deviationNs) const
 {
+    if (m_TimeDomain != VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT) {
+        if (m_TimeDomain != VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR &&
+                m_TimeDomain != VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR) return false;
+        const auto clockId = m_TimeDomain == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR ?
+            CLOCK_MONOTONIC : CLOCK_MONOTONIC_RAW;
+        timespec clock{};
+        if (clock_gettime(clockId, &clock) != 0) return false;
+        nativeNs = uint64_t(clock.tv_sec) * 1000000000 + clock.tv_nsec;
+        deviationNs = 0;
+        return true;
+    }
     const VkSwapchainCalibratedTimestampInfoEXT swapchainClock{
         VK_STRUCTURE_TYPE_SWAPCHAIN_CALIBRATED_TIMESTAMP_INFO_EXT, nullptr,
         m_Swapchain, VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, m_TimeDomainId};
@@ -419,7 +450,7 @@ void VulkanTiming::collectScheduledEstimate(VrrPresentFeedback& feedback)
     // the next submit, without adding a query or wait to the retirement loop.
     const uint64_t beforeUs = LiGetMicroseconds();
     uint64_t nativeNs = 0, deviationNs = 0;
-    if (!sampleStageClock(nativeNs, deviationNs) || !nativeNs) return;
+    if (!sampleSwapchainClock(nativeNs, deviationNs) || !nativeNs) return;
     const uint64_t afterUs = LiGetMicroseconds();
     if (afterUs < beforeUs || afterUs - beforeUs > 500) return;
 
@@ -437,6 +468,10 @@ void VulkanTiming::collectScheduledEstimate(VrrPresentFeedback& feedback)
         (deviationNs + 999) / 1000 + 1;
     if (uncertaintyUs > 500) return;
 
+    if (m_TimeDomain != VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT) {
+        feedback.capturePrediction = {estimate.id, predictedUs, uncertaintyUs};
+        return;
+    }
     feedback.latchSampleValid = true;
     feedback.latchTimeKind = Vrr13::PresentationTimeKind::DisplayEstimate;
     feedback.captureDisplayIsNested = false;
@@ -449,23 +484,10 @@ void VulkanTiming::collectScheduledEstimate(VrrPresentFeedback& feedback)
 uint64_t VulkanTiming::targetInSwapchainClock(uint64_t targetUs)
 {
     const uint64_t beforeUs = LiGetMicroseconds();
-    const bool stageLocal = m_TimeDomain == VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT;
     if (!m_WaylandFramePacing && targetUs <= beforeUs) return 0;
 
-    uint64_t nativeNs;
-    if (stageLocal) {
-        // Gamescope exposes a stage-local domain, even though its current
-        // implementation uses CLOCK_MONOTONIC for all of the stages.
-        uint64_t deviationNs = 0;
-        if (!sampleStageClock(nativeNs, deviationNs)) return 0;
-    }
-    else {
-        const auto clockId = m_TimeDomain == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR ?
-            CLOCK_MONOTONIC : CLOCK_MONOTONIC_RAW;
-        timespec clock{};
-        if (clock_gettime(clockId, &clock) != 0) return 0;
-        nativeNs = uint64_t(clock.tv_sec) * 1000000000 + clock.tv_nsec;
-    }
+    uint64_t nativeNs = 0, deviationNs = 0;
+    if (!sampleSwapchainClock(nativeNs, deviationNs)) return 0;
 
     const uint64_t afterUs = LiGetMicroseconds();
     if (afterUs < beforeUs || afterUs - beforeUs > 500 ||
@@ -522,7 +544,6 @@ bool VulkanTiming::slotAvailable(uint64_t paintedId)
             [&](const ScheduledPresent& pending) { return pending.token == timing.presentId; });
         if (completed != m_ScheduledPresents.end()) {
             if (m_GamescopePrediction && completed->token > m_EstimateAfterToken &&
-                    m_TimeDomain == VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT &&
                     properties.timeDomainsCounter == m_TimeDomainsCounter &&
                     timing.timeDomain == m_TimeDomain && timing.timeDomainId == m_TimeDomainId &&
                     timing.presentStageCount == 1 &&

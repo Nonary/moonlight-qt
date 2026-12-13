@@ -598,8 +598,7 @@ ReadbackRetry:
 #ifdef HAS_WAYLAND
     m_CaptureFeedback.swapWithFeedback([&] { SDL_RenderPresent(m_Renderer); }, observer);
 #else
-    (void)observer;
-    SDL_RenderPresent(m_Renderer);
+    observeSdlSwap(observer, [&] { SDL_RenderPresent(m_Renderer); });
 #endif
 
 Exit:

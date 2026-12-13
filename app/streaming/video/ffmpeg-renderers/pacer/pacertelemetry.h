@@ -190,7 +190,8 @@ public:
         event.submissionId = feedback.submissionId;
         event.submissionUs = feedback.submissionTimeUs;
         event.decoderOutputUs = decoderOutputUs;
-        const auto kind = feedback.latchTimeKind;
+        auto kind = feedback.latchTimeKind;
+        auto uncertaintyUs = feedback.presentationUncertaintyUs;
         const bool usable = feedback.latchSampleValid && !feedback.captureDisplayIsNested;
         if (feedback.nativeBackend == VrrNativePresentationBackend::Dxgi) {
             event.refreshDisjoint = feedback.frameStatsDisjoint;
@@ -201,6 +202,16 @@ public:
             event.refreshSyncSequence = feedback.latchRefreshSequence;
             event.refreshTimeUs = feedback.latchTimeUs;
             event.refreshObservedUs = observedUs;
+        }
+        else if (feedback.nativeBackend == VrrNativePresentationBackend::Vulkan &&
+                !usable && !feedback.captureTimingDiscontinuity && feedback.capturePrediction.timeUs) {
+            // Keep early Gamescope reports out of the scheduler and graph.
+            const auto& prediction = feedback.capturePrediction;
+            event.displayValid = true;
+            event.displayId = prediction.submissionId;
+            event.displayUs = prediction.timeUs;
+            kind = PresentationTimeKind::DisplayEstimate;
+            uncertaintyUs = prediction.uncertaintyUs;
         }
         else {
             // Gamescope predictions may be ahead of the poll. stats() waits
@@ -219,9 +230,13 @@ public:
         hints.layerEarliestUs = feedback.captureLayerEarliestUs;
         hints.discardThroughId = feedback.captureDiscardThroughId;
         if (feedback.nativeBackend == VrrNativePresentationBackend::SampleLayer) {
-            hints.periodUs = feedback.captureFixedPeriodNs / 1000;
+            // Only use a generic fixed-refresh scenario for a visible,
+            // ready layer when the screen clock missed this enqueue.
+            if (!feedback.captureLayerReady) hints.periodUs = 0;
+            else if (hints.nextRefreshUs && feedback.captureFixedPeriodNs)
+                hints.periodUs = feedback.captureFixedPeriodNs / 1000;
         }
-        record(event, hostUs, feedback.presentationUncertaintyUs, kind, epoch,
+        record(event, hostUs, uncertaintyUs, kind, epoch,
                feedback.captureTimingDiscontinuity, feedback.captureFixedPeriodNs, hints);
     }
 

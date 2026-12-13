@@ -231,7 +231,11 @@ struct VrrPresentFeedback {
     // HUD only. Zero for VRR, immediate/tearing presents and unknown modes.
     uint64_t captureFixedPeriodNs = 0;
     // Capture HUD observations only. Never route them into pacing decisions.
+    struct CapturePrediction {
+        uint64_t submissionId = 0, timeUs = 0, uncertaintyUs = 0;
+    } capturePrediction;
     bool captureFifo = false;
+    bool captureLayerReady = false;
     uint64_t captureNextRefreshUs = 0;
     uint64_t captureLayerEarliestUs = 0;
     uint64_t captureDiscardThroughId = 0;

@@ -19,7 +19,7 @@ struct CaptureDisplayHints {
     bool fifo = false;
 };
 
-enum class CaptureModel { None, Refresh, RecentReports, DisplayLink };
+enum class CaptureModel { None, Refresh, RecentReports, DisplayLink, PairedTargets };
 
 struct CaptureLatencyWindow {
     uint64_t medianLowUs = 0, medianHighUs = 0, p95LowUs = 0, p95HighUs = 0;
@@ -321,6 +321,7 @@ private:
         const uint64_t period = last.periodUs;
         const bool fixed = period >= 1000 && period <= 100000;
         const bool layer = m_Backend == uint32_t(VrrNativePresentationBackend::SampleLayer);
+        const bool metal = m_Backend == uint32_t(VrrNativePresentationBackend::Metal);
         uint64_t previousLow = 0, previousHigh = 0;
         size_t suffix = 0, trained = 0;
         std::array<int64_t, 32> delay;
@@ -351,7 +352,13 @@ private:
         }
         if (!suffix) return {};
         const bool learned = trained >= 8;
-        if (!learned && !fixed) return {};
+        // With variable refresh, consecutive drawable or accepted native
+        // targets can illustrate the cost of waiting until the next target.
+        // Never extrapolate from the nominal maximum or CPU submission rate.
+        const bool pairedTargets = !learned && !fixed;
+        const auto target = [metal, layer](const Sample& sample) {
+            return metal || layer ? sample.nextRefreshUs : sample.targetUs;
+        };
         std::sort(delay.begin(), delay.begin() + trained);
         // These are scenarios, not confidence limits. With no reports use
         // the fixed pacer's initial cutoff, unknown refresh phase (0..T),
@@ -362,6 +369,7 @@ private:
         const int64_t slow = learned ? delay[trained - 1 - trained / 20] : int64_t(cutoff + 2 * period);
         std::array<uint64_t, Capacity> lows, highs, centers;
         double totalLow = 0, totalHigh = 0;
+        bool usedDisplayLink = false;
         for (size_t n = suffix; n; --n) {
             const auto& s = recent(n - 1);
             if (s.submissionUs > UINT64_MAX - 4 * MaxReportAgeUs ||
@@ -370,14 +378,22 @@ private:
             const auto advance = int64_t(base - s.submissionUs);
             uint64_t low = s.submissionUs + (std::max<int64_t>)(0, advance + fast);
             uint64_t high = s.submissionUs + (std::max<int64_t>)(0, advance + slow);
-            if (layer) {
-                // DisplayLink supplies phase, but cannot confirm the layer
-                // made the cutoff. Show on-time and one-refresh-late cases.
-                if (s.nextRefreshUs <= s.submissionUs ||
-                        s.nextRefreshUs - s.submissionUs > MaxReportAgeUs) continue;
-                if (n > 1 && recent(n - 2).submissionUs < s.nextRefreshUs) continue;
-                low = s.nextRefreshUs;
-                high = low + period;
+            if (pairedTargets || (!learned && (layer || metal) && s.nextRefreshUs)) {
+                low = target(s);
+                if (low <= s.submissionUs || low - s.submissionUs > MaxReportAgeUs) continue;
+                // Immediate layer images can be superseded before display.
+                if (layer && n > 1 && recent(n - 2).submissionUs < low) continue;
+                if (pairedTargets) {
+                    if (n == 1) continue;
+                    const auto& next = recent(n - 2);
+                    high = target(next);
+                    if (high <= low || high <= next.submissionUs ||
+                            high - s.submissionUs > MaxReportAgeUs) continue;
+                }
+                else {
+                    high = low + period;
+                    usedDisplayLink = true;
+                }
             }
             // Matched delays already include the queue. Applying a second
             // queue to that distribution would ratchet up the reported age.
@@ -415,8 +431,9 @@ private:
         result.valid = true;
         result.backend = VrrNativePresentationBackend(m_Backend);
         result.displayKind = Vrr13::PresentationTimeKind::DisplayEstimate;
-        result.model = layer ? CaptureModel::DisplayLink :
-            (learned ? CaptureModel::RecentReports : CaptureModel::Refresh);
+        result.model = learned ? CaptureModel::RecentReports :
+            (pairedTargets ? CaptureModel::PairedTargets :
+             (usedDisplayLink ? CaptureModel::DisplayLink : CaptureModel::Refresh));
         // A tail percentile of hypothetical ages would imply observed stalls.
         result.displayWindow = {lows[median], highs[median], 0, 0,
                                 true, true, totalLow / count, totalHigh / count};

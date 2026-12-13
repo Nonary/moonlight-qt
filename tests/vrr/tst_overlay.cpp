@@ -715,9 +715,11 @@ void testMissingPresentation()
     CaptureDisplayHints hints;
     hints.periodUs = 8333;
     hints.fifo = true;
+    auto backend = VrrNativePresentationBackend::Vulkan;
+    auto kind = PresentationTimeKind::DisplayEvent;
     auto submit = [&](uint64_t id, uint64_t time, uint64_t advance = 0) {
         TimingGraphInput in;
-        in.backend = uint32_t(VrrNativePresentationBackend::Vulkan);
+        in.backend = uint32_t(backend);
         in.submitted = in.idValid = true;
         in.submissionId = id;
         in.submissionUs = time;
@@ -726,11 +728,11 @@ void testMissingPresentation()
     };
     auto display = [&](uint64_t id, uint64_t time) {
         TimingGraphInput in;
-        in.backend = uint32_t(VrrNativePresentationBackend::Vulkan);
+        in.backend = uint32_t(backend);
         in.displayValid = true;
         in.displayId = id;
         in.displayUs = time;
-        history.record(in, 0, 0, 0, 0);
+        history.record(in, 0, 0, 0, 0, kind);
     };
     // A FIFO burst has more than one pending frame. A mailbox can supersede
     // the earlier frames and must not inherit the same queue delay.
@@ -748,22 +750,40 @@ void testMissingPresentation()
         assert(history.stats(1050000).displayKind == PresentationTimeKind::DisplayEvent);
     }
 
-    // No nominal VRR extrapolation. Learn signed residuals only from actual
-    // reports, then hold out the following half-second of presentations.
-    history.clear();
-    hints = {};
-    for (unsigned i = 0; i < 32; ++i) {
-        submit(i + 1, 2000000 + 10000 * i, 5000);
-        display(i + 1, 2003000 + 10000 * i);
+    // No nominal VRR extrapolation. Both a desktop presentation event
+    // and Gamescope's matched estimate can provide a recent delay history.
+    for (const auto source : {VrrNativePresentationBackend::Metal, VrrNativePresentationBackend::Wayland,
+                              VrrNativePresentationBackend::Composition, VrrNativePresentationBackend::Vulkan}) {
+        backend = source;
+        kind = backend == VrrNativePresentationBackend::Vulkan ?
+            PresentationTimeKind::DisplayEstimate : PresentationTimeKind::DisplayEvent;
+        const bool scheduled = backend == VrrNativePresentationBackend::Vulkan ||
+            backend == VrrNativePresentationBackend::Composition;
+        history.clear();
+        hints = {};
+        for (unsigned i = 0; i < 32; ++i) {
+            submit(i + 1, 2000000 + 10000 * i, scheduled ? 5000 : 0);
+            display(i + 1, 2003000 + 10000 * i);
+        }
+        for (unsigned i = 32; i < 82; ++i) submit(i + 1, 2000000 + 10000 * i, scheduled ? 6000 : 0);
+        const auto learned = history.stats(2850000);
+        assert(learned.model == CaptureModel::RecentReports && learned.medianUs == (scheduled ? 14000 : 13000));
+        assert(learned.predicted == 50 && !learned.displayed);
+        assert(PerformanceStats::formatCaptureLatency(learned).find("recent model") != std::string::npos);
+        // Forecasts never extend the training window. With accepted
+        // targets, only the on-target vs next-target scenario remains.
+        for (unsigned i = 82; i < 282; ++i) submit(i + 1, 2000000 + 10000 * i, scheduled ? 6000 : 0);
+        const auto expired = history.stats(4850000);
+        if (scheduled) {
+            assert(expired.model == CaptureModel::PairedTargets && !expired.displayed);
+            assert(expired.displayWindow.medianLowUs == 16000 && expired.displayWindow.medianHighUs == 26000);
+        }
+        else assert(expired.displayKind == PresentationTimeKind::Unavailable);
     }
-    for (unsigned i = 32; i < 82; ++i) submit(i + 1, 2000000 + 10000 * i, 6000);
-    const auto learned = history.stats(2850000);
-    assert(learned.model == CaptureModel::RecentReports && learned.medianUs == 14000);
-    assert(learned.predicted == 50 && !learned.displayed);
-    assert(PerformanceStats::formatCaptureLatency(learned).find("recent model") != std::string::npos);
-    // Predictions must not keep their own training data alive.
-    for (unsigned i = 82; i < 282; ++i) submit(i + 1, 2000000 + 10000 * i, 6000);
-    assert(history.stats(4850000).displayKind == PresentationTimeKind::Unavailable);
+    history.clear();
+    submit(1, 4900000, 5000);
+    submit(2, 4901000, 4000); // Same target, no evidence of a later opportunity.
+    assert(!history.stats(4950000).predicted);
     history.clear();
     submit(1, 5000000);
     assert(!history.stats(5100000).predicted);

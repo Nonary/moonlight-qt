@@ -64,6 +64,7 @@ inline const char* captureEndpoint(const CaptureLatencyStats& capture)
     case CaptureModel::Refresh: return "display (refresh model)";
     case CaptureModel::RecentReports: return "display (recent model)";
     case CaptureModel::DisplayLink: return "display (refresh model)";
+    case CaptureModel::PairedTargets: return "display (target model)";
     default: break;
     }
     switch (capture.backend) {
@@ -103,6 +104,10 @@ inline std::string formatCaptureLatency(const CaptureLatencyStats& capture,
         if (capture.model == CaptureModel::RecentReports) {
             std::snprintf(text, sizeof(text), "Capture to %s: median %.1f [%.1f-%.1f] ms\n",
                           endpoint, capture.medianUs / 1000.0, low(w.medianLowUs), high(w.medianHighUs));
+        }
+        else if (capture.model == CaptureModel::PairedTargets) {
+            std::snprintf(text, sizeof(text), "Capture to %s: median %.1f-%.1f ms (est.)\n",
+                          endpoint, low(w.medianLowUs), high(w.medianHighUs));
         }
         else if (capture.model != CaptureModel::None) {
             std::snprintf(text, sizeof(text), "Capture to %s: median %.1f-%.1f ms (0-1 extra refresh)\n",

@@ -71,6 +71,21 @@ MacDisplayTiming queryMacDisplayTiming(SDL_Window* window);
 // displays in the same order. Also main-thread only.
 MacDisplayTiming queryMacDisplayTimingForDisplay(int displayIndex);
 
+// CAMetalDisplayLink supplies both a render deadline and a predicted display
+// time on the Core Animation clock. Only the latter is a display candidate.
+// Suppress a missed deadline instead of claiming the drawable made it.
+inline uint64_t metalDisplayTargetUs(double deadline, double presentation, double reference,
+                                     uint64_t beforeUs, uint64_t afterUs)
+{
+    if (!std::isfinite(deadline) || !std::isfinite(presentation) || !std::isfinite(reference) ||
+            reference <= 0 || deadline <= reference || presentation < deadline ||
+            presentation - reference > 0.100 || !beforeUs || afterUs < beforeUs ||
+            afterUs - beforeUs > 500 || afterUs > UINT64_MAX - 100000) return 0;
+    const auto midpoint = beforeUs + (afterUs - beforeUs) / 2;
+    const auto finish = midpoint + uint64_t((deadline - reference) * 1e6 + 0.5);
+    return finish > afterUs ? midpoint + uint64_t((presentation - reference) * 1e6 + 0.5) : 0;
+}
+
 // Match a renderer's displayed image by identity without retaining decoder
 // surfaces. An observation brackets a change at the layer, not panel scanout.
 class SampleLayerTiming {

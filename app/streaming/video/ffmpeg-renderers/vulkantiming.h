@@ -63,7 +63,7 @@ private:
     PFN_vkGetCalibratedTimestampsKHR m_GetCalibratedTimestamps = nullptr;
     uint64_t m_TimeDomainId = 0;
     VkTimeDomainKHR m_TimeDomain = VK_TIME_DOMAIN_DEVICE_KHR;
-    bool sampleStageClock(uint64_t& nativeNs, uint64_t& deviationNs) const;
+    bool sampleSwapchainClock(uint64_t& nativeNs, uint64_t& deviationNs) const;
     uint64_t targetInSwapchainClock(uint64_t);
     struct ScheduledEstimate { uint64_t id, submittedUs, pixelOutNs; };
     ScheduledEstimate m_ScheduledEstimate{};
@@ -86,6 +86,8 @@ private:
     PFN_vkGetPastPresentationTimingGOOGLE m_GetTimings = nullptr;
     std::array<Pending, 256> m_Pending{};
     std::deque<Completed> m_Completed;
+    std::deque<VrrPresentFeedback::CapturePrediction> m_Predictions;
+    bool m_SkipFirstPrediction = true;
     size_t m_Next = 0;
     uint32_t m_Token = 0;
     uint64_t m_ArmedId = 0, m_AcceptedId = 0;

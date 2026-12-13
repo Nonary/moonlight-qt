@@ -792,6 +792,11 @@ int DXVA2Renderer::getDecoderCapabilities()
 
 void DXVA2Renderer::renderFrame(AVFrame *frame)
 {
+    renderFrameWithCaptureTiming(frame, {});
+}
+
+void DXVA2Renderer::renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer)
+{
     IDirect3DSurface9* surface = reinterpret_cast<IDirect3DSurface9*>(frame->data[3]);
     HRESULT hr;
 
@@ -1002,14 +1007,17 @@ void DXVA2Renderer::renderFrame(AVFrame *frame)
         return;
     }
 
+    uint64_t startUs = 0;
     do {
         // Use D3DPRESENT_DONOTWAIT if present may block in order to avoid holding the giant
         // lock around this D3D device for excessive lengths of time (blocking concurrent decoding tasks).
+        if (observer) startUs = LiGetMicroseconds();
         hr = m_Device->PresentEx(nullptr, nullptr, nullptr, nullptr, m_BlockingPresent ? D3DPRESENT_DONOTWAIT : 0);
         if (hr == D3DERR_WASSTILLDRAWING) {
             SDL_Delay(1);
         }
     } while (hr == D3DERR_WASSTILLDRAWING);
+    if (hr == D3D_OK) observeBufferedSubmission(observer, startUs);
     if (FAILED(hr)) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "PresentEx() failed: %x",

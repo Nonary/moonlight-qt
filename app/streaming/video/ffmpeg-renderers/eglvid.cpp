@@ -869,8 +869,7 @@ void EGLRenderer::renderFrameWithCaptureTiming(AVFrame* frame, const CapturePres
 #ifdef HAS_WAYLAND
     m_CaptureFeedback.swapWithFeedback([&] { SDL_GL_SwapWindow(m_Window); }, observer);
 #else
-    (void)observer;
-    SDL_GL_SwapWindow(m_Window);
+    observeSdlSwap(observer, [&] { SDL_GL_SwapWindow(m_Window); });
 #endif
 
     if (m_BlockingSwapBuffers) {

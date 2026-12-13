@@ -347,6 +347,7 @@ public:
             feedback.presented = feedback.submissionIdValid = feedback.submissionTimeValid = true;
             feedback.submissionId = ++m_SubmissionId;
             feedback.submissionTimeUs = submittedUs;
+            feedback.captureLayerReady = predict;
             const uint64_t output = predict ? m_OutputTicks.load(std::memory_order_acquire) : 0;
             feedback.captureFixedPeriodNs = m_RefreshPeriodNs.load(std::memory_order_relaxed);
             if (output != m_OutputTicks.load(std::memory_order_acquire)) feedback.captureFixedPeriodNs = 0;

@@ -654,7 +654,8 @@ public:
 
     // Caller frees frame after we return
     void renderFrameIntoDrawable(AVFrame* frame, id<CAMetalDrawable> drawable,
-                                 const CapturePresentObserver& observer)
+                                 const CapturePresentObserver& observer,
+                                 CFTimeInterval deadline = 0, CFTimeInterval presentation = 0)
     { @autoreleasepool {
         auto commandBuffer = encodeFrameIntoDrawable(frame, drawable);
         if (commandBuffer == nullptr) {
@@ -682,7 +683,14 @@ public:
             submission.nativeBackend = VrrNativePresentationBackend::Metal;
             submission.presented = submission.submissionIdValid = submission.submissionTimeValid = true;
             submission.submissionId = submissionId;
-            submission.submissionTimeUs = LiGetMicroseconds();
+            if (presentation > 0) {
+                const auto beforeUs = LiGetMicroseconds();
+                const auto reference = CACurrentMediaTime();
+                submission.submissionTimeUs = LiGetMicroseconds();
+                submission.captureNextRefreshUs = metalDisplayTargetUs(
+                    deadline, presentation, reference, beforeUs, submission.submissionTimeUs);
+            }
+            else submission.submissionTimeUs = LiGetMicroseconds();
         }
 
         // Queue the native presentation. Publish its identity before commit
@@ -1371,7 +1379,8 @@ public:
         return unhandledStateFlags == 0;
     }
 
-    void renderLatestFrameOnDrawable(id<CAMetalDrawable> drawable, CFTimeInterval targetTimestamp)
+    void renderLatestFrameOnDrawable(id<CAMetalDrawable> drawable, CFTimeInterval targetTimestamp,
+                                     CFTimeInterval presentationTimestamp)
     {
         AVFrame* frame = nullptr;
         CapturePresentObserver observer;
@@ -1395,7 +1404,7 @@ public:
 
         // Render a frame if we got one in time
         if (frame != nullptr) {
-            renderFrameIntoDrawable(frame, drawable, observer);
+            renderFrameIntoDrawable(frame, drawable, observer, targetTimestamp, presentationTimestamp);
             av_frame_free(&frame);
         }
     }
@@ -1454,7 +1463,8 @@ private:
 
 - (void)metalDisplayLink:(CAMetalDisplayLink *)link
              needsUpdate:(CAMetalDisplayLinkUpdate *)update API_AVAILABLE(macos(14.0)) {
-    _renderer->renderLatestFrameOnDrawable(update.drawable, update.targetTimestamp);
+    _renderer->renderLatestFrameOnDrawable(update.drawable, update.targetTimestamp,
+                                           update.targetPresentationTimestamp);
 }
 
 @end

@@ -42,6 +42,15 @@ int main()
                             1.0 / 48, 0}.hasValidTiming()));
     assert((!MacDisplayTiming{120, 1.0 / 120,
                             std::numeric_limits<double>::infinity(), 0}.hasValidTiming()));
+    // The presentation target can be well after the drawable deadline.
+    assert(metalDisplayTargetUs(22.002, 22.010, 22.0, 70000, 70004) == 80002);
+    assert(metalDisplayTargetUs(22.005, 22.005, 22.0, 70000, 70004) == 75002);
+    assert(!metalDisplayTargetUs(21.999, 22.010, 22.0, 70000, 70004));
+    assert(!metalDisplayTargetUs(22.002, 22.001, 22.0, 70000, 70004));
+    assert(!metalDisplayTargetUs(22.002, 22.010, 22.0, 70000, 70501));
+    assert(!metalDisplayTargetUs(22.002, 22.101, 22.0, 70000, 70004));
+    assert(!metalDisplayTargetUs(22.002, std::numeric_limits<double>::quiet_NaN(), 22.0, 70000, 70004));
+
     // Repeated observations of one pixel must move the lower bound when
     // AVFoundation still holds the preceding image across another refresh.
     SampleLayerTiming timing;
