@@ -12,6 +12,7 @@
 #include <QMutex>
 
 #include "capturelatency.h"
+#include "../ivrrframepresenter.h"
 #include "vrr/readinesswindow.h"
 #include "../../timinggraph.h"
 
@@ -125,7 +126,10 @@ struct VrrTelemetrySample {
 class CapturePresentationHistory {
 public:
     using ClockReader = bool (*)(uint64_t, LI_CAPTURE_CLOCK_ESTIMATE*);
-    explicit CapturePresentationHistory(ClockReader clock) : m_ReadClock(clock) {}
+    explicit CapturePresentationHistory(ClockReader clock, bool fromDecoderOutput = false) :
+        m_ReadClock(clock), m_FromDecoderOutput(fromDecoderOutput) {}
+
+    bool fromDecoderOutput() const { return m_FromDecoderOutput; }
 
     uint64_t epoch() const
     {
@@ -149,8 +153,14 @@ public:
     CaptureLatencyStats stats(uint64_t nowUs)
     {
         QMutexLocker lock(&m_Lock);
+        if (m_Closed) return {};
+        if (m_FromDecoderOutput) {
+            auto result = m_Latency.stats(nowUs);
+            result.fromDecoderOutput = true;
+            return result;
+        }
         LI_CAPTURE_CLOCK_ESTIMATE clock;
-        if (m_Closed || !m_ReadClock(0, &clock)) {
+        if (!m_ReadClock(0, &clock)) {
             clearClockHistory();
             return {};
         }
@@ -160,17 +170,61 @@ public:
         return m_Latency.stats(nowUs);
     }
 
+    // Shared by the native worker and buffered renderer callback. Keep DXGI
+    // refresh evidence separate from the scheduler's display-event stream.
+    void recordFeedback(const VrrPresentFeedback& feedback, uint64_t hostUs,
+                        uint64_t decoderOutputUs, uint64_t observedUs, uint64_t epoch = 0)
+    {
+        using Vrr13::PresentationTimeKind;
+        Overlay::TimingGraphInput event;
+        event.backend = feedback.nativeBackendValid ? uint32_t(feedback.nativeBackend) : 0;
+        event.submitted = feedback.presented && !feedback.cancelled && feedback.submissionTimeValid;
+        event.idValid = feedback.submissionIdValid;
+        event.submissionId = feedback.submissionId;
+        event.submissionUs = feedback.submissionTimeUs;
+        event.decoderOutputUs = decoderOutputUs;
+        const auto kind = feedback.latchTimeKind;
+        const bool usable = feedback.latchSampleValid && !feedback.captureDisplayIsNested;
+        if (feedback.nativeBackend == VrrNativePresentationBackend::Dxgi) {
+            event.refreshDisjoint = feedback.frameStatsDisjoint;
+            event.refreshValid = usable && kind == PresentationTimeKind::RefreshReference &&
+                feedback.latchQpcCorrelationValid && feedback.latchRawSyncQpcFrequency;
+            event.refreshReportedId = feedback.latchSubmissionId;
+            event.refreshPresentSequence = feedback.latchPresentRefreshSequence;
+            event.refreshSyncSequence = feedback.latchRefreshSequence;
+            event.refreshTimeUs = feedback.latchTimeUs;
+            event.refreshObservedUs = observedUs;
+        }
+        else {
+            // Gamescope predictions may be ahead of the poll. stats() waits
+            // for their timestamp before admitting them to the HUD.
+            event.displayValid = usable && (kind == PresentationTimeKind::DisplayEstimate ||
+                (kind == PresentationTimeKind::DisplayEvent && feedback.latchTimeUs <= observedUs));
+            event.displayId = feedback.latchSubmissionId;
+            event.displayUs = feedback.latchTimeUs;
+        }
+        record(event, hostUs, feedback.presentationUncertaintyUs, kind, epoch,
+               feedback.captureTimingDiscontinuity, feedback.captureFixedPeriodNs);
+    }
+
     void record(const Overlay::TimingGraphInput& event, uint64_t captureStartHostUs,
                 uint64_t displayUncertaintyUs, Vrr13::PresentationTimeKind displayKind,
-                uint64_t epoch = 0, bool discontinuity = false)
+                uint64_t epoch = 0, bool discontinuity = false, uint64_t fixedPeriodNs = 0)
     {
-        if (!captureStartHostUs && !event.displayValid && !discontinuity) return;
+        if (!(m_FromDecoderOutput ? event.decoderOutputUs : captureStartHostUs) &&
+                !event.displayValid && !event.refreshValid && !event.refreshDisjoint && !discontinuity) return;
 
         QMutexLocker lock(&m_Lock);
         if (m_Closed || (epoch && epoch != m_Epoch)) return;
         if (discontinuity) clearClockHistory();
 
         LI_CAPTURE_CLOCK_ESTIMATE clock{};
+        if (m_FromDecoderOutput) {
+            // This history has one origin for its entire lifetime. A clock
+            // outage on a negotiated session must never change that origin.
+            m_Latency.record(event, event.decoderOutputUs, 0, 0, displayUncertaintyUs, displayKind, fixedPeriodNs);
+            return;
+        }
         if (event.submitted && captureStartHostUs) {
             if (!m_ReadClock(captureStartHostUs, &clock)) {
                 clearClockHistory();
@@ -195,7 +249,7 @@ public:
             }
         }
         m_Latency.record(event, captureStartHostUs, clock.offsetUs, clock.uncertaintyUs,
-                         displayUncertaintyUs, displayKind);
+                         displayUncertaintyUs, displayKind, fixedPeriodNs);
     }
 
 private:
@@ -206,6 +260,7 @@ private:
     }
 
     ClockReader m_ReadClock;
+    const bool m_FromDecoderOutput;
     mutable QMutex m_Lock;
     uint64_t m_Epoch = 1;
     bool m_Closed = false;
@@ -217,8 +272,8 @@ private:
 
 class PacerTelemetry {
 public:
-    explicit PacerTelemetry(CapturePresentationHistory::ClockReader clock = nullptr)
-        : m_CaptureHistory(clock ? std::make_shared<CapturePresentationHistory>(clock) : nullptr) {}
+    explicit PacerTelemetry(CapturePresentationHistory::ClockReader clock = nullptr, bool fromDecoderOutput = false)
+        : m_CaptureHistory(clock ? std::make_shared<CapturePresentationHistory>(clock, fromDecoderOutput) : nullptr) {}
 
     Overlay::TimingGraphSnapshot timingGraphSnapshot(uint64_t atUs = 0) const
     {
@@ -252,18 +307,17 @@ public:
 
     std::weak_ptr<CapturePresentationHistory> captureHistory() const { return m_CaptureHistory; }
 
+    bool localDisplayTiming() const { return m_CaptureHistory && m_CaptureHistory->fromDecoderOutput(); }
+
     void resetCaptureLatency()
     {
         if (m_CaptureHistory) m_CaptureHistory->reset();
     }
 
-    void recordCapturePresentation(const Overlay::TimingGraphInput& event,
-                                   uint64_t captureStartHostUs, uint64_t displayUncertaintyUs,
-                                   Vrr13::PresentationTimeKind displayKind = Vrr13::PresentationTimeKind::Unavailable)
+    void recordCapturePresentation(const VrrPresentFeedback& feedback, uint64_t hostUs,
+                                   uint64_t decoderOutputUs, uint64_t observedUs)
     {
-        if (m_CaptureHistory) {
-            m_CaptureHistory->record(event, captureStartHostUs, displayUncertaintyUs, displayKind);
-        }
+        if (m_CaptureHistory) m_CaptureHistory->recordFeedback(feedback, hostUs, decoderOutputUs, observedUs);
     }
 
     void beginVrrSession()

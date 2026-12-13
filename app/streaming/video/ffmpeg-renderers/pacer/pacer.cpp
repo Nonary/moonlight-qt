@@ -1,4 +1,5 @@
 #include "pacer.h"
+#include <CaptureClock.h>
 #include "path.h"
 #include "utils.h"
 #include "vrrpacingworker.h"
@@ -38,6 +39,7 @@ public:
         cancelled.cancelled = true;
         if (m_Stopping || m_FrameEpoch != m_Epoch || !m_Frame) return cancelled;
         m_CaptureStartUs = request.captureStartHostUs;
+        m_DecoderOutputUs = request.decoderOutputUs;
         if (!m_MainThread) {
             lock.unlock();
             return render();
@@ -79,27 +81,12 @@ private:
     VrrPresentFeedback render() {
         VrrPresentFeedback feedback;
         CapturePresentObserver observer;
-        if (LiIsCaptureTimingEnabled()) {
-            const auto captureStartHostUs = m_CaptureStartUs;
-            auto history = m_Telemetry.captureHistory();
-            const auto epoch = history.lock()->epoch();
-            observer = [history, epoch, captureStartHostUs](const VrrPresentFeedback& feedback) {
+        const auto history = m_Telemetry.captureHistory();
+        if (auto capture = history.lock()) {
+            observer = [history, epoch = capture->epoch(), hostUs = m_CaptureStartUs,
+                        outputUs = m_DecoderOutputUs](const VrrPresentFeedback& feedback) {
                 if (auto active = history.lock()) {
-                    Overlay::TimingGraphInput event;
-                    event.backend = feedback.nativeBackendValid ? uint32_t(feedback.nativeBackend) : 0;
-                    event.submitted = feedback.presented && !feedback.cancelled &&
-                        feedback.submissionTimeValid;
-                    event.idValid = feedback.submissionIdValid;
-                    event.submissionId = feedback.submissionId;
-                    event.submissionUs = feedback.submissionTimeUs;
-                    event.displayValid = feedback.latchSampleValid && !feedback.captureDisplayIsNested &&
-                        (feedback.latchTimeKind == Vrr13::PresentationTimeKind::DisplayEstimate ||
-                         (feedback.latchTimeKind == Vrr13::PresentationTimeKind::DisplayEvent &&
-                          feedback.latchTimeUs <= LiGetMicroseconds()));
-                    event.displayId = feedback.latchSubmissionId;
-                    event.displayUs = feedback.latchTimeUs;
-                    active->record(event, captureStartHostUs, feedback.presentationUncertaintyUs,
-                                   feedback.latchTimeKind, epoch, feedback.captureTimingDiscontinuity);
+                    active->recordFeedback(feedback, hostUs, outputUs, LiGetMicroseconds(), epoch);
                 }
             };
         }
@@ -127,14 +114,16 @@ private:
     const bool m_Synchronized;
     QMutex m_Lock;
     QWaitCondition m_Done;
-    uint64_t m_Epoch = 0, m_FrameEpoch = 0, m_CaptureStartUs = 0;
+    uint64_t m_Epoch = 0, m_FrameEpoch = 0, m_CaptureStartUs = 0, m_DecoderOutputUs = 0;
     bool m_Stopping = false, m_Pending = false;
     AVFrame* m_Frame = nullptr;
     VrrPresentFeedback m_Result;
 };
 
 Pacer::Pacer(IFFmpegRenderer* renderer) :
-    m_Renderer(renderer), m_Telemetry(LiGetCaptureClockEstimate) {}
+    m_Renderer(renderer),
+    m_Telemetry(captureTimingRequested() ? LiGetCaptureClockEstimate : nullptr,
+                !LiIsCaptureTimingEnabled()) {}
 
 Pacer::~Pacer() { shutdown(); }
 

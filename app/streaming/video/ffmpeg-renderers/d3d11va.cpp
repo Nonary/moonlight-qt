@@ -2984,6 +2984,10 @@ HRESULT D3D11VARenderer::presentPreparedFrame(
         capture->nativeBackendValid = capture->presented = capture->submissionTimeValid = true;
         capture->nativeBackend = VrrNativePresentationBackend::Dxgi;
         capture->submissionTimeUs = submissionUs;
+        capture->nativePresentParametersValid = true;
+        capture->nativePresentSyncInterval = parameters.syncInterval;
+        capture->nativePresentFlags = parameters.flags;
+        queryDxgiPresentation(*capture, false);
     }
     return result;
 }
@@ -3516,6 +3520,40 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
     feedback.submissionTimeValid = true;
     feedback.submissionTimeUs = submissionTimeUs;
 
+    queryDxgiPresentation(feedback, request.collectDiagnostics);
+    m_VrrPriorPresentCountValid = feedback.submissionIdValid;
+    if (m_VrrPriorPresentCountValid) m_VrrPriorPresentCount = feedback.submissionId;
+    m_VrrPriorFrameStatsValid = feedback.latchSampleValid;
+    if (m_VrrPriorFrameStatsValid) {
+        m_VrrPriorFrameStatsPresentCount = feedback.latchSubmissionId;
+        m_VrrPriorFrameStatsTimeUs = feedback.latchTimeUs;
+        m_VrrPriorFrameStatsPresentRefreshSequence = feedback.latchPresentRefreshSequence;
+        m_VrrPriorFrameStatsRefreshSequence = feedback.latchRefreshSequence;
+    }
+
+    // Present(), both raster samples, and the DXGI ID/statistics queries are
+    // now one state-consistent observation. Release only after their evidence
+    // has been copied into feedback.
+    releasePreparedVrrFrame();
+    return feedback;
+}
+
+void D3D11VARenderer::queryDxgiPresentation(VrrPresentFeedback& feedback, bool collectDiagnostics)
+{
+    // Qualify the actual submission, not the mode requested by the user.
+    // Prefer the output's fractional rate (e.g. 60000/1001) when available.
+    if (m_DecoderParams.enableVsync && !m_DecoderParams.vrrDisplay &&
+            feedback.nativePresentSyncInterval && !feedback.nativePresentFlags) {
+        const auto& mode = m_VrrDisplayTiming;
+        if (mode.pathValid && mode.pathRefreshNumerator && mode.pathRefreshDenominator) {
+            feedback.captureFixedPeriodNs = (1000000000ULL * mode.pathRefreshDenominator +
+                mode.pathRefreshNumerator / 2) / mode.pathRefreshNumerator;
+        }
+        else if (m_DecoderParams.vrrDisplayRefreshHz > 0) {
+            feedback.captureFixedPeriodNs = 1000000000ULL / m_DecoderParams.vrrDisplayRefreshHz;
+        }
+    }
+
     // Observation-only presentation feedback. DXGI frame statistics describe
     // the most recent present that reached the screen, which may lag this
     // submission by several frames. PresentRefreshCount identifies its
@@ -3526,12 +3564,12 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
     // FRAME_STATISTICS_DISJOINT after a mode change or a composed swapchain)
     // leaves the sample invalid.
     UINT lastPresentCount = 0;
-    if (request.collectDiagnostics) {
+    if (collectDiagnostics) {
         feedback.submissionIdQueryStartUs = LiGetMicroseconds();
     }
     const HRESULT presentCountResult =
         m_SwapChain->GetLastPresentCount(&lastPresentCount);
-    if (request.collectDiagnostics) {
+    if (collectDiagnostics) {
         feedback.submissionIdQueryEndUs = LiGetMicroseconds();
     }
     feedback.submissionIdQueryResultValid = true;
@@ -3540,22 +3578,17 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
     if (presentCountResult == S_OK) {
         feedback.submissionIdValid = true;
         feedback.submissionId = lastPresentCount;
-        m_VrrPriorPresentCountValid = true;
-        m_VrrPriorPresentCount = lastPresentCount;
-    }
-    else {
-        m_VrrPriorPresentCountValid = false;
     }
 
     DXGI_FRAME_STATISTICS frameStats = {};
     uint64_t syncSampleTimeUs = 0;
     uint64_t syncQpcFrequency = 0;
-    if (request.collectDiagnostics) {
+    if (collectDiagnostics) {
         feedback.frameStatsQueryStartUs = LiGetMicroseconds();
     }
     const HRESULT frameStatsResult =
         m_SwapChain->GetFrameStatistics(&frameStats);
-    if (request.collectDiagnostics) {
+    if (collectDiagnostics) {
         feedback.frameStatsQueryEndUs = LiGetMicroseconds();
     }
     feedback.frameStatsQueryResultValid = true;
@@ -3598,22 +3631,7 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
         feedback.latchPresentRefreshSequence =
             frameStats.PresentRefreshCount;
         feedback.latchRefreshSequence = frameStats.SyncRefreshCount;
-        m_VrrPriorFrameStatsValid = true;
-        m_VrrPriorFrameStatsPresentCount = frameStats.PresentCount;
-        m_VrrPriorFrameStatsTimeUs = syncSampleTimeUs;
-        m_VrrPriorFrameStatsPresentRefreshSequence =
-            frameStats.PresentRefreshCount;
-        m_VrrPriorFrameStatsRefreshSequence = frameStats.SyncRefreshCount;
     }
-    else {
-        m_VrrPriorFrameStatsValid = false;
-    }
-
-    // Present(), both raster samples, and the DXGI ID/statistics queries are
-    // now one state-consistent observation. Release only after their evidence
-    // has been copied into feedback.
-    releasePreparedVrrFrame();
-    return feedback;
 }
 
 VrrPresentFeedback D3D11VARenderer::cancelFrame()

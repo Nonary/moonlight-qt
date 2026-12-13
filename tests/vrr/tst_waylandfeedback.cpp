@@ -6,6 +6,7 @@
 #include <cassert>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <thread>
 #include <string>
 #include <vector>
@@ -162,6 +163,29 @@ int main()
         wl_surface_commit(surface);
         result = receive();
         assert(result.id == 44 && result.outcome == Vrr13::Outcome::Presented);
+        // Exercise the buffered SDL/EGL adapter with a real private surface
+        // commit. A rejected swap must not inherit a later presentation.
+        VrrPresentFeedback captured;
+        const std::function<void(const VrrPresentFeedback&)> observe =
+            [&](const VrrPresentFeedback& feedback) { captured = feedback; };
+        auto swap = [&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            wl_surface_commit(surface);
+            assert(wl_display_roundtrip(display) >= 0);
+        };
+        collector.swapWithFeedback(swap, observe);
+        assert(captured.presented && captured.submissionIdValid && captured.latchSampleValid);
+        assert(captured.latchTimeKind == Vrr13::PresentationTimeKind::DisplayEvent);
+        assert(captured.latchSubmissionId == captured.submissionId &&
+               captured.latchTimeUs >= captured.submissionTimeUs);
+        server.discard = true;
+        collector.swapWithFeedback(swap, observe);
+        assert(captured.presented && !captured.latchSampleValid);
+        server.discard = false;
+        collector.swapWithFeedback([] { SDL_SetError("test swap failure"); }, observe);
+        assert(!captured.presented && captured.captureTimingDiscontinuity);
+        collector.swapWithFeedback(swap, observe);
+        assert(captured.latchSampleValid && captured.latchSubmissionId == captured.submissionId);
         // Hidden surfaces must not accumulate unbounded protocol objects.
         for (uint64_t id = 100; id <= 132; ++id) collector.request(id);
         assert(collector.poll(result) && result.id == 100 &&

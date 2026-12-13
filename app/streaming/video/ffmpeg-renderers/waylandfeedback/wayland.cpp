@@ -1,4 +1,5 @@
 #include "wayland.h"
+#include <CaptureClock.h>
 
 #include <SDL_syswm.h>
 #include <cerrno>
@@ -7,6 +8,36 @@
 #include <time.h>
 
 namespace Vrr13 {
+bool applyWaylandFeedback(const Feedback& sample, VrrPresentFeedback& feedback)
+{
+    if (sample.outcome == Outcome::Reset) {
+        feedback.captureTimingDiscontinuity = true;
+        return true;
+    }
+    if (sample.outcome != Outcome::Presented ||
+        sample.presented <= 0 || sample.presented > sample.observed ||
+        sample.observed - sample.presented > 100 * Millisecond ||
+        sample.uncertainty < 0 || sample.uncertainty > 500000) return false;
+    feedback.latchSampleValid = true;
+    feedback.latchTimeKind = PresentationTimeKind::DisplayEvent;
+    feedback.latchSubmissionId = sample.id;
+    feedback.latchTimeUs = uint64_t(sample.presented / 1000);
+    feedback.presentationUncertaintyUs = uint64_t((sample.uncertainty + 999) / 1000);
+    return true;
+}
+
+bool WaylandFeedback::initializeDesktop(SDL_Window* window)
+{
+    const auto driver = SDL_GetCurrentVideoDriver();
+    const auto nested = [](const char* name) {
+        const auto value = SDL_getenv(name);
+        return value && *value;
+    };
+    return captureTimingRequested() && driver && !strcmp(driver, "wayland") &&
+        !nested("GAMESCOPE_WAYLAND_DISPLAY") && !nested("GAMESCOPE_XWAYLAND_DISPLAY") &&
+        initialize(window);
+}
+
 void WaylandFeedback::clear()
 {
     for (auto& p : m_Pending) {
@@ -67,7 +98,8 @@ bool WaylandFeedback::initialize(wl_display* display, wl_surface* surface)
         wl_display_roundtrip_queue(m_Display, m_Queue) < 0) return false;
     // Reject wall clocks that can jump/slew. CLOCK_MONOTONIC is the common case;
     // RAW is accepted with an explicitly measured conversion at each event.
-    return m_Clock == CLOCK_MONOTONIC || m_Clock == CLOCK_MONOTONIC_RAW;
+    m_Initialized = m_Clock == CLOCK_MONOTONIC || m_Clock == CLOCK_MONOTONIC_RAW;
+    return m_Initialized;
 }
 
 void WaylandFeedback::global(void* data, wl_registry* registry, uint32_t name, const char* interface, uint32_t version)

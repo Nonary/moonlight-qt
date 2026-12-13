@@ -1,6 +1,9 @@
 #pragma once
 
 #include "renderer.h"
+#ifdef HAS_WAYLAND
+#include "waylandfeedback/wayland.h"
+#endif
 #include "swframemapper.h"
 
 #ifdef HAVE_CUDA
@@ -19,12 +22,16 @@ public:
     virtual bool prepareDecoderContext(AVCodecContext* context, AVDictionary** options) override;
     virtual void prepareToRender() override;
     virtual void renderFrame(AVFrame* frame) override;
+    void renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer) override;
     virtual bool isRenderThreadSupported() override;
     virtual bool isPixelFormatSupported(int videoFormat, enum AVPixelFormat pixelFormat) override;
     virtual bool testRenderFrame(AVFrame* frame) override;
     virtual bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO) override;
 
 private:
+#ifdef HAS_WAYLAND
+    Vrr13::WaylandFeedback m_CaptureFeedback;
+#endif
     void renderOverlay(Overlay::OverlayType type);
 
     static void ffNoopFree(void *opaque, uint8_t *data);

@@ -619,6 +619,9 @@ bool EGLRenderer::initialize(PDECODER_PARAMETERS params)
     // Detach the context from this thread, so the render thread can attach it
     SDL_GL_MakeCurrent(m_Window, nullptr);
 
+#ifdef HAS_WAYLAND
+    if (!params->testOnly) m_CaptureFeedback.initializeDesktop(params->window);
+#endif
     return err == GL_NO_ERROR;
 }
 
@@ -752,6 +755,11 @@ void EGLRenderer::prepareToRender()
 
 void EGLRenderer::renderFrame(AVFrame* frame)
 {
+    renderFrameWithCaptureTiming(frame, {});
+}
+
+void EGLRenderer::renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer)
+{
     EGLImage imgs[EGL_MAX_PLANES];
 
     // Attach our GL context to the render thread
@@ -858,7 +866,12 @@ void EGLRenderer::renderFrame(AVFrame* frame)
         renderOverlay((Overlay::OverlayType)i, drawableWidth, drawableHeight);
     }
 
+#ifdef HAS_WAYLAND
+    m_CaptureFeedback.swapWithFeedback([&] { SDL_GL_SwapWindow(m_Window); }, observer);
+#else
+    (void)observer;
     SDL_GL_SwapWindow(m_Window);
+#endif
 
     if (m_BlockingSwapBuffers) {
         // This glClear() requires the new back buffer to complete. This ensures

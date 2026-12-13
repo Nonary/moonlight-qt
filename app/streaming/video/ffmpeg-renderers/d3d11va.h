@@ -113,6 +113,7 @@ private:
     bool finishVrrPresentReady(bool releasePresentationWhileWaiting);
     HRESULT presentPreparedFrame(const DxgiPresentParameters& parameters,
                                  VrrPresentFeedback* capture = nullptr);
+    void queryDxgiPresentation(VrrPresentFeedback& feedback, bool collectDiagnostics);
     UINT legacyPresentFlags() const;
     void initializeVrrPresentationState(SDL_Window* window,
                                         DXGI_SWAP_CHAIN_DESC1* swapChainDesc);

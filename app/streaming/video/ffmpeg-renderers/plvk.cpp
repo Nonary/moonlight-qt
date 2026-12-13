@@ -8,6 +8,7 @@
 #include "streaming/video/vrrrenderpolicy.h"
 
 #include <Limelight.h>
+#include <CaptureClock.h>
 
 // Implementation in plvk_c.c
 #define PL_LIBAV_IMPLEMENTATION 0
@@ -562,7 +563,7 @@ bool PlVkRenderer::tryInitializeDevice(VkPhysicalDevice device, VkPhysicalDevice
     const char* videoDriver = SDL_GetCurrentVideoDriver();
     const bool gamescopeWsi = isGamescopeWsiPresentation(videoDriver);
     const bool gamescopeTiming = gamescopeWsi &&
-        (decoderParams->enableVrr || (!decoderParams->testOnly && LiIsCaptureTimingEnabled())) &&
+        (decoderParams->enableVrr || (!decoderParams->testOnly && captureTimingRequested())) &&
         isExtensionSupportedByPhysicalDevice(device, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
     if (gamescopeTiming) optionalExtensions.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
 #ifdef VK_EXT_present_timing
@@ -685,7 +686,7 @@ bool PlVkRenderer::tryInitializeDevice(VkPhysicalDevice device, VkPhysicalDevice
         }
         auto timing = std::make_unique<VulkanTiming>();
         if (timed && id && timing->initializeScheduled(m_Vulkan->device,
-                isWaylandPresentation(videoDriver), LiIsCaptureTimingEnabled() &&
+                isWaylandPresentation(videoDriver), captureTimingRequested() &&
                     gamescopeWsi && videoDriver && !strcmp(videoDriver, "x11")))
             m_VulkanTiming = std::move(timing);
     }
@@ -908,7 +909,7 @@ bool PlVkRenderer::initialize(PDECODER_PARAMETERS params)
 #ifdef HAS_WAYLAND
     const bool desktopWayland = isWaylandPresentation(SDL_GetCurrentVideoDriver());
     const bool vrrFeedback = m_VrrRequested && m_VrrFallbackReason == VrrFallbackReason::NoFallback;
-    if (vrrFeedback || (desktopWayland && !params->testOnly && LiIsCaptureTimingEnabled())) {
+    if (vrrFeedback || (desktopWayland && !params->testOnly && captureTimingRequested())) {
         auto feedback = std::make_unique<Vrr13::WaylandFeedback>();
 #ifdef Q_OS_LINUX
         if (m_VulkanTiming && !supportsScheduledPresentation()) feedback.reset();
@@ -2798,20 +2799,9 @@ void PlVkRenderer::pollWaylandPresentation(VrrPresentFeedback& feedback)
             SDL_strlcpy(row.detail, reason, sizeof(row.detail));
             m_GpuTrace->record(row);
         }
-        if (sample.outcome == Vrr13::Outcome::Reset) {
-            feedback.captureTimingDiscontinuity = true;
-            break;
-        }
-        if (sample.outcome != Vrr13::Outcome::Presented ||
-            sample.presented <= 0 || sample.presented > sample.observed ||
-            sample.observed - sample.presented > 100 * Vrr13::Millisecond ||
-            sample.uncertainty > 500000) continue;
-        feedback.latchSampleValid = true;
-        feedback.latchTimeKind = Vrr13::PresentationTimeKind::DisplayEvent;
+        if (!Vrr13::applyWaylandFeedback(sample, feedback)) continue;
+        if (feedback.captureTimingDiscontinuity) break;
         feedback.captureDisplayIsNested = !isWaylandPresentation(SDL_GetCurrentVideoDriver());
-        feedback.latchSubmissionId = sample.id;
-        feedback.latchTimeUs = uint64_t(sample.presented / 1000);
-        feedback.presentationUncertaintyUs = uint64_t((sample.uncertainty + 999) / 1000);
         if (!m_LoggedPresentationFeedback) {
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "Vulkan VRR: received Wayland presentation timestamp (clock uncertainty %llu us)",

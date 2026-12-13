@@ -641,6 +641,73 @@ static void testConfirmedDisplayRefresh()
 }
 
 namespace {
+void testDxgiCaptureLatency()
+{
+    using Vrr13::PresentationTimeKind;
+    CaptureLatency history;
+    auto submit = [&](uint64_t id, uint64_t period = 8333333) {
+        TimingGraphInput in;
+        in.backend = uint32_t(VrrNativePresentationBackend::Dxgi);
+        in.submissionId = id;
+        in.submitted = in.idValid = true;
+        in.submissionUs = 1000000;
+        history.record(in, 990000, 0, 150, 0, PresentationTimeKind::Unavailable, period);
+    };
+    auto report = [&](uint64_t id, uint64_t anchor, uint32_t present, uint32_t sync,
+                      uint64_t observed = 1030000, bool disjoint = false) {
+        TimingGraphInput in;
+        in.backend = uint32_t(VrrNativePresentationBackend::Dxgi);
+        in.refreshValid = true;
+        in.refreshDisjoint = disjoint;
+        in.refreshReportedId = id;
+        in.refreshTimeUs = anchor;
+        in.refreshPresentSequence = present;
+        in.refreshSyncSequence = sync;
+        in.refreshObservedUs = observed;
+        history.record(in, 0, 0, 0, 0, PresentationTimeKind::RefreshReference);
+        return history.stats(observed);
+    };
+    submit(41);
+    assert(!report(42, 1002000, 5, 5).displayed);
+    assert(!report(41, 999000, 5, 5).displayed);
+    assert(!report(41, 1025000, 6, 5).displayed);
+    assert(!report(41, 1030001, 5, 5).displayed);
+    assert(!report(41, 0, 5, 5).displayed);
+    assert(!report(41, 900000, 20, 5).displayed);
+    assert(!report(41, 1002000, 5, 5, 1100001).displayed);
+    const auto shown = report(41, 999000, 1, UINT32_MAX);
+    assert(shown.displayKind == PresentationTimeKind::DisplayEstimate && shown.displayed == 1);
+    assert(shown.medianUs == 25667 && shown.p95Us == 25667);
+    assert(shown.displayWindow.valid && shown.displayWindow.medianLowUs == 9849 &&
+           shown.displayWindow.medianHighUs == 40151);
+    assert(report(41, 1010000, 5, 5).medianUs == 25667); // Duplicate poll.
+    assert(!report(41, 1010000, 5, 5, 1030000, true).valid);
+    submit(42);
+    assert(!report(41, 1010000, 5, 5).displayed);
+    assert(report(42, 1024000, UINT32_MAX, 0).medianUs == 25667);
+    history.clear();
+    submit(43, 16683333); // Fractional output rate.
+    assert(report(43, 1002000, 6, 5).medianUs == 28683);
+    history.clear();
+    submit(44, 0); // VRR or tearing has no fixed-refresh projection.
+    const auto interval = report(44, 1002000, 5, 5);
+    assert(interval.displayed == 1 && interval.valid && !interval.medianUs);
+    assert(interval.displayWindow.rangeOnly && interval.displayWindow.medianLowUs == 9849 &&
+           interval.displayWindow.medianHighUs == 40151);
+    assert(report(44, 1002000, 5, 5, 1040000).displayWindow.medianHighUs == 40151);
+
+    // Identical 10 ms capture-to-submit spans and the same late poll. Only
+    // the refresh on which this ID appeared changes between the three runs.
+    for (uint32_t extra = 0; extra <= 2; ++extra) {
+        history.clear();
+        submit(45);
+        assert(history.stats(1000000).medianUs == 10000);
+        const auto result = report(45, 1002000, 5 + extra, 5);
+        assert(result.displayed == 1 && !result.displayWindow.rangeOnly);
+        assert(result.medianUs == 12000 + (8333333 * extra + 500) / 1000);
+    }
+}
+
 void testCaptureLatency()
 {
     CAPTURE_CLOCK_SAMPLE clock{};
@@ -744,6 +811,7 @@ void testCaptureLatency()
 int main(int argc, char** argv)
 {
     testCaptureLatency();
+    testDxgiCaptureLatency();
     testLaneIntervals();
     testConfirmedDisplayRefresh();
     testBufferCoverage();
@@ -1115,12 +1183,16 @@ int main(int argc, char** argv)
                 CaptureLatencyStats capture;
                 capture.valid = true;
                 capture.displayKind = Vrr13::PresentationTimeKind::DisplayEvent;
+                if (!fourK) {
+                    capture.backend = VrrNativePresentationBackend::Vulkan;
+                    capture.displayKind = Vrr13::PresentationTimeKind::DisplayEstimate;
+                }
                 capture.medianUs = 24500;
                 capture.p95Us = 26600;
                 capture.uncertaintyUs = 401;
                 const auto text = moonlight +
                     PerformanceStats::formatVrr(5700, 1250, 98.25, 999500) +
-                    PerformanceStats::formatGlassToGlass(capture) + (graphOnly ? " " : "");
+                    PerformanceStats::formatCaptureLatency(capture) + (graphOnly ? " " : "");
                 const auto name = std::string(fourK ? "4k" : "deck") + (graphOnly ? "-graph" : "-stats-graph");
                 if (!previewFolder.isEmpty()) qputenv("MOONLIGHT_OVERLAY_TEST_PREVIEW", qPrintable(previewFolder + "/" + QString::fromStdString(name) + ".bmp"));
                 manager.setOutputSize(width, height);
