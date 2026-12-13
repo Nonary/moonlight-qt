@@ -708,6 +708,74 @@ void testDxgiCaptureLatency()
     }
 }
 
+void testMissingPresentation()
+{
+    using Vrr13::PresentationTimeKind;
+    CaptureLatency history;
+    CaptureDisplayHints hints;
+    hints.periodUs = 8333;
+    hints.fifo = true;
+    auto submit = [&](uint64_t id, uint64_t time, uint64_t advance = 0) {
+        TimingGraphInput in;
+        in.backend = uint32_t(VrrNativePresentationBackend::Vulkan);
+        in.submitted = in.idValid = true;
+        in.submissionId = id;
+        in.submissionUs = time;
+        hints.targetUs = advance ? time + advance : 0;
+        history.record(in, time - 10000, 0, 0, 0, PresentationTimeKind::Unavailable, 0, hints);
+    };
+    auto display = [&](uint64_t id, uint64_t time) {
+        TimingGraphInput in;
+        in.backend = uint32_t(VrrNativePresentationBackend::Vulkan);
+        in.displayValid = true;
+        in.displayId = id;
+        in.displayUs = time;
+        history.record(in, 0, 0, 0, 0);
+    };
+    // A FIFO burst has more than one pending frame. A mailbox can supersede
+    // the earlier frames and must not inherit the same queue delay.
+    for (bool fifo : {true, false}) {
+        history.clear();
+        hints.fifo = fifo;
+        for (unsigned i = 0; i < 3; ++i) submit(i + 1, 1000000 + i * 1000);
+        assert(!history.stats(1004000).predicted);
+        const auto model = history.stats(1050000);
+        assert(model.model == CaptureModel::Refresh && !model.displayed && model.predicted == 3);
+        assert(model.displayWindow.medianLowUs == (fifo ? 19333 : 12000));
+        assert(model.displayWindow.medianHighUs == model.displayWindow.medianLowUs + 16666);
+        assert(PerformanceStats::formatCaptureLatency(model).find("p95") == std::string::npos);
+        display(1, 1005000);
+        assert(history.stats(1050000).displayKind == PresentationTimeKind::DisplayEvent);
+    }
+
+    // No nominal VRR extrapolation. Learn signed residuals only from actual
+    // reports, then hold out the following half-second of presentations.
+    history.clear();
+    hints = {};
+    for (unsigned i = 0; i < 32; ++i) {
+        submit(i + 1, 2000000 + 10000 * i, 5000);
+        display(i + 1, 2003000 + 10000 * i);
+    }
+    for (unsigned i = 32; i < 82; ++i) submit(i + 1, 2000000 + 10000 * i, 6000);
+    const auto learned = history.stats(2850000);
+    assert(learned.model == CaptureModel::RecentReports && learned.medianUs == 14000);
+    assert(learned.predicted == 50 && !learned.displayed);
+    assert(PerformanceStats::formatCaptureLatency(learned).find("recent model") != std::string::npos);
+    // Predictions must not keep their own training data alive.
+    for (unsigned i = 82; i < 282; ++i) submit(i + 1, 2000000 + 10000 * i, 6000);
+    assert(history.stats(4850000).displayKind == PresentationTimeKind::Unavailable);
+    history.clear();
+    submit(1, 5000000);
+    assert(!history.stats(5100000).predicted);
+    hints.periodUs = 8333;
+    hints.discardThroughId = 2;
+    submit(2, 5100000);
+    assert(!history.stats(5200000).predicted);
+    hints.discardThroughId = 0;
+    submit(3, 5200000);
+    assert(history.stats(5300000).predicted == 1);
+}
+
 void testCaptureLatency()
 {
     CAPTURE_CLOCK_SAMPLE clock{};
@@ -812,6 +880,7 @@ int main(int argc, char** argv)
 {
     testCaptureLatency();
     testDxgiCaptureLatency();
+    testMissingPresentation();
     testLaneIntervals();
     testConfirmedDisplayRefresh();
     testBufferCoverage();

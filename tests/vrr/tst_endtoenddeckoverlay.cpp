@@ -407,19 +407,49 @@ int main()
         "Capture to display (DXGI): median 5.7-22.3 | p95 5.7-22.3 ms\n");
     submit.captureFixedPeriodNs = 8333333;
 
+    // A missing protocol still leaves the output rate for eligible fixed
+    // sessions. VRR without any prior samples cannot assume a fixed period.
+    for (auto backend : {VrrNativePresentationBackend::Wayland, VrrNativePresentationBackend::Vulkan}) {
+        telemetry.resetCaptureLatency();
+        telemetry.m_CaptureHistory->setFixedRefresh(120);
+        submit.nativeBackend = backend;
+        submit.submissionTimeUs = now - 22000;
+        telemetry.recordCapturePresentation(submit, now - 24000, 0, now);
+        checkOverlay(decoder, stats, false,
+            "Capture to display (refresh model): median 3.7-21.0 ms (0-1 extra refresh)\n");
+    }
+    telemetry.resetCaptureLatency();
+    submit.nativeBackend = VrrNativePresentationBackend::SampleLayer;
+    submit.submissionTimeUs = now - 18000;
+    submit.captureNextRefreshUs = now - 15000;
+    telemetry.recordCapturePresentation(submit, now - 24000, 0, now);
+    checkOverlay(decoder, stats, false,
+        "Capture to display (refresh model): median 8.7-17.6 ms (0-1 extra refresh)\n");
+    auto observed = display;
+    observed.nativeBackend = submit.nativeBackend;
+    observed.latchTimeKind = PresentationTimeKind::DisplayEstimate;
+    observed.captureLayerEarliestUs = now - 7000;
+    observed.latchTimeUs = now - 2000;
+    telemetry.recordCapturePresentation(observed, 0, 0, now);
+    checkOverlay(decoder, stats, false,
+        "Capture to video layer (est.): median 16.7-22.3 | p95 16.7-22.3 ms\n");
+    submit.captureNextRefreshUs = 0;
+
     // Without a negotiated clock, replace the 4.95 ms Present term with
-    // 12 ms from decoder output to matched display. No guessed queue depth.
+    // 15 ms from decoder output to matched display. No guessed queue depth.
     clockReady = false;
     for (auto backend : {VrrNativePresentationBackend::Dxgi, VrrNativePresentationBackend::Composition,
                          VrrNativePresentationBackend::Vulkan, VrrNativePresentationBackend::Metal,
                          VrrNativePresentationBackend::Wayland, VrrNativePresentationBackend::SampleLayer}) {
         telemetry.m_CaptureHistory = std::make_shared<CapturePresentationHistory>(readCaptureClock, true);
         submit.nativeBackend = later.nativeBackend = backend;
-        telemetry.recordCapturePresentation(submit, 0, now - 20000, now - 17000);
-        checkOverlay(decoder, stats, false, aggregate);
+        submit.submissionTimeUs = now - 21000;
+        telemetry.recordCapturePresentation(submit, 0, now - 23000, now - 17000);
         if (backend == VrrNativePresentationBackend::Dxgi) {
+            checkOverlay(decoder, stats, false, "Estimated pipeline to display (refresh model): mean 17.10-33.77 ms\n");
             telemetry.recordCapturePresentation(later, 0, now - 12000, now - 2000);
-            checkOverlay(decoder, stats, false, "Pipeline to display (DXGI est.): estimated mean 25.10 ms\n");
+            checkOverlay(decoder, stats, false, "Pipeline to display (DXGI est.): estimated mean 28.10 ms\n");
+            submit.submissionTimeUs = now - 18000;
             telemetry.resetCaptureLatency();
             submit.captureFixedPeriodNs = 0;
             telemetry.recordCapturePresentation(submit, 0, now - 20000, now - 17000);
@@ -427,14 +457,15 @@ int main()
             checkOverlay(decoder, stats, false, "Estimated pipeline to display (DXGI): mean 15.10-31.10 ms\n");
         }
         else {
+            checkOverlay(decoder, stats, false, aggregate);
             display.nativeBackend = backend;
             display.latchTimeUs = now - 8000;
             const bool layer = backend == VrrNativePresentationBackend::SampleLayer;
             display.latchTimeKind = layer ? PresentationTimeKind::DisplayEstimate : PresentationTimeKind::DisplayEvent;
             telemetry.recordCapturePresentation(display, 0, 0, now);
             checkOverlay(decoder, stats, false, layer ?
-                "Pipeline to next refresh (est.): estimated mean 25.10 ms\n" :
-                "Pipeline to OS display: estimated mean 25.10 ms\n");
+                "Pipeline to video layer (est.): estimated mean 28.10 ms\n" :
+                "Pipeline to OS display: estimated mean 28.10 ms\n");
         }
     }
 

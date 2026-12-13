@@ -10,6 +10,12 @@
 namespace Vrr13 {
 bool applyWaylandFeedback(const Feedback& sample, VrrPresentFeedback& feedback)
 {
+    if (sample.outcome == Outcome::Discarded) {
+        // A later commit superseded this image. Don't forecast this or
+        // earlier unconfirmed images as though they survived the mailbox.
+        feedback.captureDiscardThroughId = (std::max)(feedback.captureDiscardThroughId, sample.id);
+        return false;
+    }
     if (sample.outcome == Outcome::Reset) {
         feedback.captureTimingDiscontinuity = true;
         return true;

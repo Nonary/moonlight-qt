@@ -39,7 +39,7 @@ int main(int argc, char** argv)
     capture.backend = VrrNativePresentationBackend::Vulkan;
     assert(formatCaptureLatency(capture).find("Gamescope est.") != std::string::npos);
     capture.backend = VrrNativePresentationBackend::SampleLayer;
-    assert(formatCaptureLatency(capture).find("next refresh (est.)") != std::string::npos);
+    assert(formatCaptureLatency(capture).find("video layer (est.)") != std::string::npos);
     capture.backend = VrrNativePresentationBackend::Dxgi;
     capture.displayed = 2;
     capture.eligible = 3;

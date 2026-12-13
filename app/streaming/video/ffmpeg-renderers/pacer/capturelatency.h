@@ -9,6 +9,17 @@
 
 #include "../../timinggraph.h"
 #include "../ivrrframepresenter.h"
+#include "vrr/refreshslots.h"
+
+// Model input is deliberately independent of scheduler deadlines, occupancy
+// counters and the latency-mode setting. Only accepted targets count.
+struct CaptureDisplayHints {
+    uint64_t periodUs = 0, targetUs = 0, nextRefreshUs = 0;
+    uint64_t layerEarliestUs = 0, discardThroughId = 0;
+    bool fifo = false;
+};
+
+enum class CaptureModel { None, Refresh, RecentReports, DisplayLink };
 
 struct CaptureLatencyWindow {
     uint64_t medianLowUs = 0, medianHighUs = 0, p95LowUs = 0, p95HighUs = 0;
@@ -25,6 +36,8 @@ struct CaptureLatencyStats {
     uint64_t uncertaintyUs = 0;
     size_t eligible = 0;
     size_t displayed = 0;
+    size_t predicted = 0;
+    CaptureModel model = CaptureModel::None;
     CaptureLatencyWindow displayWindow;
     VrrNativePresentationBackend backend = VrrNativePresentationBackend::Unknown;
     // Without a negotiated clock only the local decoder-to-display span
@@ -40,7 +53,7 @@ public:
     void clear()
     {
         m_Next = m_Size = 0;
-        m_LastId = 0;
+        m_LastId = m_DiscardThroughId = 0;
         m_HaveId = false;
         m_Captures.clear();
     }
@@ -48,7 +61,7 @@ public:
     void record(const Overlay::TimingGraphInput& event, uint64_t hostStartUs,
                 int64_t offsetUs, uint64_t uncertaintyUs, uint64_t displayUncertaintyUs,
                 Vrr13::PresentationTimeKind displayKind = Vrr13::PresentationTimeKind::DisplayEvent,
-                uint64_t fixedPeriodNs = 0)
+                uint64_t fixedPeriodNs = 0, CaptureDisplayHints hints = {})
     {
         using Vrr13::PresentationTimeKind;
         if (event.refreshDisjoint || (event.backend && event.backend != m_Backend)) {
@@ -66,6 +79,7 @@ public:
             m_HaveId = true;
         }
 
+        m_DiscardThroughId = (std::max)(m_DiscardThroughId, hints.discardThroughId);
         if (newSubmission && hostStartUs && m_Captures.count(hostStartUs) == 0) {
             uint64_t captureUs;
             if (mapCaptureTime(hostStartUs, offsetUs, captureUs) &&
@@ -77,7 +91,8 @@ public:
                 m_Captures.insert(hostStartUs);
                 m_Samples[m_Next] = {event.submissionUs, event.submissionId,
                                      hostStartUs, captureUs, uncertaintyUs, 0, 0, 0, fixedPeriodNs, event.idValid,
-                                     PresentationTimeKind::Unavailable};
+                                     PresentationTimeKind::Unavailable,
+                                     hints.periodUs, hints.targetUs, hints.nextRefreshUs, hints.fifo};
                 m_Next = (m_Next + 1) % m_Samples.size();
                 m_Size = (std::min)(m_Size + 1, m_Samples.size());
             }
@@ -100,6 +115,20 @@ public:
             if (sample.id != id) continue;
             if (sample.evidenceTime() && !(displayKind == PresentationTimeKind::DisplayEvent &&
                     sample.displayKind == PresentationTimeKind::DisplayEstimate)) break;
+
+            if (hints.layerEarliestUs && event.displayValid &&
+                    event.backend == uint32_t(VrrNativePresentationBackend::SampleLayer)) {
+                // The layer changed pixels sometime between these reads.
+                // Neither boundary alone is a display timestamp.
+                if (hints.layerEarliestUs >= sample.submissionUs &&
+                        hints.layerEarliestUs <= event.displayUs &&
+                        event.displayUs - sample.submissionUs <= MaxReportAgeUs) {
+                    sample.layerEarliestUs = hints.layerEarliestUs;
+                    sample.displayObservedUs = event.displayUs;
+                    sample.displayKind = PresentationTimeKind::DisplayEstimate;
+                }
+                break;
+            }
 
             if (refresh && !sample.fixedPeriodNs) {
                 // With variable refresh or tearing the ID still proves the
@@ -131,11 +160,20 @@ public:
         using Vrr13::PresentationTimeKind;
         CaptureLatencyStats stats;
         stats.backend = VrrNativePresentationBackend(m_Backend);
+        uint64_t latestEvidence = 0;
         for (size_t i = 0; i < m_Size; ++i) {
             const auto& sample = m_Samples[i];
             if (!inWindow(nowUs, sample.evidenceTime(), DisplayFreshnessUs)) continue;
-            stats.displayKind = sample.displayKind;
-            if (sample.displayKind == PresentationTimeKind::DisplayEvent) break;
+            latestEvidence = (std::max)(latestEvidence, sample.evidenceTime());
+            if (stats.displayKind != PresentationTimeKind::DisplayEvent)
+                stats.displayKind = sample.displayKind;
+        }
+        // A paused scene doesn't become a feedback outage. Require new
+        // submissions beyond the normal lag of delayed presentation reports.
+        if (m_Size && (!latestEvidence || (recent(0).submissionUs > latestEvidence &&
+                recent(0).submissionUs - latestEvidence > 250000))) {
+            auto prediction = modelMissingReports(nowUs);
+            if (prediction.valid) return prediction;
         }
         const bool useDisplay = stats.displayKind != PresentationTimeKind::Unavailable;
         const auto coverageKind = useDisplay ? stats.displayKind : PresentationTimeKind::DisplayEvent;
@@ -168,7 +206,7 @@ public:
                 // or follow this poll. Expand only for clock/µs quantization;
                 // never reflect late polling back across the point estimate.
                 const uint64_t error = addSaturating(sample.clockUncertaintyUs, 1);
-                const uint64_t submit = sample.submissionUs - sample.captureUs;
+                const uint64_t submit = (std::max)(sample.layerEarliestUs, sample.submissionUs) - sample.captureUs;
                 earliest[bounded] = submit - (std::min)(submit, error);
                 latest[bounded] = addSaturating(sample.displayObservedUs - sample.captureUs, error);
                 totalLowUs += earliest[bounded];
@@ -260,14 +298,136 @@ private:
         uint64_t fixedPeriodNs;
         bool idValid;
         Vrr13::PresentationTimeKind displayKind;
+        uint64_t periodUs, targetUs, nextRefreshUs;
+        bool fifo;
+        uint64_t layerEarliestUs = 0;
 
         uint64_t evidenceTime() const { return displayUs ? displayUs : displayObservedUs; }
     };
 
+    const Sample& recent(size_t n) const
+    {
+        return m_Samples[(m_Next + Capacity - 1 - n) % Capacity];
+    }
+
+    // Run at HUD sampling time only. Forecast the unreported suffix, never
+    // fill holes inside a measured population. A delayed real report can
+    // supersede the entire forecast without having to undo a learned sample.
+    CaptureLatencyStats modelMissingReports(uint64_t nowUs) const
+    {
+        CaptureLatencyStats result;
+        const auto& last = recent(0);
+        if (!inWindow(nowUs, last.submissionUs, DisplayFreshnessUs)) return {};
+        const uint64_t period = last.periodUs;
+        const bool fixed = period >= 1000 && period <= 100000;
+        const bool layer = m_Backend == uint32_t(VrrNativePresentationBackend::SampleLayer);
+        uint64_t previousLow = 0, previousHigh = 0;
+        size_t suffix = 0, trained = 0;
+        std::array<int64_t, 32> delay;
+        for (size_t i = 0; i < m_Size; ++i) {
+            const auto& s = recent(i);
+            if (s.periodUs != period || s.fifo != last.fifo ||
+                    !inWindow(nowUs, s.submissionUs, WindowUs) ||
+                    (i && (recent(i - 1).submissionUs < s.submissionUs ||
+                           recent(i - 1).submissionUs - s.submissionUs > 250000)) ||
+                    (s.idValid && m_DiscardThroughId && s.id <= m_DiscardThroughId)) break;
+            if (!s.evidenceTime() && !previousLow) {
+                ++suffix;
+                continue;
+            }
+            // Never train on our own predictions, on an observation bracket
+            // alone, or on an earlier mode. Learn the residual after any
+            // accepted native target, so its wait isn't added twice.
+            if (!s.displayUs || s.displayUs > nowUs) break;
+            if (!previousLow) previousLow = previousHigh = s.displayUs;
+            if (!inWindow(last.submissionUs, s.displayUs, DisplayFreshnessUs)) break;
+            const auto base = (std::max)(s.submissionUs, s.targetUs);
+            if (base - s.submissionUs <= MaxReportAgeUs && s.displayUs - s.submissionUs <= MaxReportAgeUs) {
+                // A requested time can be later than the actual flip.
+                // Filtering early flips would systematically inflate the lag.
+                delay[trained++] = int64_t(s.displayUs - s.submissionUs) - int64_t(base - s.submissionUs);
+            }
+            if (trained == delay.size()) break;
+        }
+        if (!suffix) return {};
+        const bool learned = trained >= 8;
+        if (!learned && !fixed) return {};
+        std::sort(delay.begin(), delay.begin() + trained);
+        // These are scenarios, not confidence limits. With no reports use
+        // the fixed pacer's initial cutoff, unknown refresh phase (0..T),
+        // and show the effect of a possible additional compositor hold (0..T).
+        // With reports reuse the recent residual distribution instead.
+        const uint64_t cutoff = (std::min)(period / 2, Vrr13::RefreshSlots::DefaultCutoffLeadUs);
+        const int64_t fast = learned ? delay[trained / 20] : int64_t(cutoff);
+        const int64_t slow = learned ? delay[trained - 1 - trained / 20] : int64_t(cutoff + 2 * period);
+        std::array<uint64_t, Capacity> lows, highs, centers;
+        double totalLow = 0, totalHigh = 0;
+        for (size_t n = suffix; n; --n) {
+            const auto& s = recent(n - 1);
+            if (s.submissionUs > UINT64_MAX - 4 * MaxReportAgeUs ||
+                    s.targetUs > s.submissionUs + MaxReportAgeUs) return {};
+            const auto base = (std::max)(s.submissionUs, s.targetUs);
+            const auto advance = int64_t(base - s.submissionUs);
+            uint64_t low = s.submissionUs + (std::max<int64_t>)(0, advance + fast);
+            uint64_t high = s.submissionUs + (std::max<int64_t>)(0, advance + slow);
+            if (layer) {
+                // DisplayLink supplies phase, but cannot confirm the layer
+                // made the cutoff. Show on-time and one-refresh-late cases.
+                if (s.nextRefreshUs <= s.submissionUs ||
+                        s.nextRefreshUs - s.submissionUs > MaxReportAgeUs) continue;
+                if (n > 1 && recent(n - 2).submissionUs < s.nextRefreshUs) continue;
+                low = s.nextRefreshUs;
+                high = low + period;
+            }
+            // Matched delays already include the queue. Applying a second
+            // queue to that distribution would ratchet up the reported age.
+            if (!learned && fixed && s.fifo && previousLow) {
+                // Each accepted FIFO predecessor consumes a refresh. An idle
+                // gap drains the backlog. Mailbox submissions can replace it.
+                low = (std::max)(low, previousLow + period);
+                high = (std::max)(high, previousHigh + period);
+            }
+            if (high - s.submissionUs > MaxReportAgeUs) return {};
+            previousLow = low;
+            previousHigh = high;
+            if (high > nowUs) continue;
+            const auto err = s.clockUncertaintyUs;
+            const auto age = low - s.captureUs;
+            if (learned) {
+                centers[result.predicted] = s.submissionUs - s.captureUs +
+                    (std::max<int64_t>)(0, advance + delay[(trained - 1) / 2]);
+            }
+            lows[result.predicted] = age - (std::min)(age, err);
+            highs[result.predicted] = addSaturating(high - s.captureUs, err);
+            totalLow += low - s.captureUs;
+            totalHigh += high - s.captureUs;
+            ++result.predicted;
+        }
+        const auto count = result.predicted;
+        if (!count) return {};
+        std::sort(lows.begin(), lows.begin() + count);
+        std::sort(highs.begin(), highs.begin() + count);
+        const size_t median = (count - 1) / 2;
+        if (learned) {
+            std::nth_element(centers.begin(), centers.begin() + median, centers.begin() + count);
+            result.medianUs = centers[median];
+        }
+        result.valid = true;
+        result.backend = VrrNativePresentationBackend(m_Backend);
+        result.displayKind = Vrr13::PresentationTimeKind::DisplayEstimate;
+        result.model = layer ? CaptureModel::DisplayLink :
+            (learned ? CaptureModel::RecentReports : CaptureModel::Refresh);
+        // A tail percentile of hypothetical ages would imply observed stalls.
+        result.displayWindow = {lows[median], highs[median], 0, 0,
+                                true, true, totalLow / count, totalHigh / count};
+        result.eligible = suffix;
+        return result;
+    }
+
     std::array<Sample, Capacity> m_Samples;
     std::unordered_set<uint64_t> m_Captures;
     size_t m_Next = 0, m_Size = 0;
-    uint64_t m_LastId = 0;
+    uint64_t m_LastId = 0, m_DiscardThroughId = 0;
     uint32_t m_Backend = 0;
     bool m_HaveId = false;
 };

@@ -60,10 +60,17 @@ inline const char* captureEndpoint(const CaptureLatencyStats& capture)
     using Vrr13::PresentationTimeKind;
     if (capture.displayKind == PresentationTimeKind::DisplayEvent) return "OS display";
     if (capture.displayKind != PresentationTimeKind::DisplayEstimate) return "submit only";
+    switch (capture.model) {
+    case CaptureModel::Refresh: return "display (refresh model)";
+    case CaptureModel::RecentReports: return "display (recent model)";
+    case CaptureModel::DisplayLink: return "display (refresh model)";
+    default: break;
+    }
     switch (capture.backend) {
-    case VrrNativePresentationBackend::Dxgi: return "display (DXGI est.)";
+    case VrrNativePresentationBackend::Dxgi:
+        return capture.displayWindow.rangeOnly ? "display (DXGI)" : "display (DXGI est.)";
     case VrrNativePresentationBackend::Vulkan: return "display (Gamescope est.)";
-    case VrrNativePresentationBackend::SampleLayer: return "next refresh (est.)";
+    case VrrNativePresentationBackend::SampleLayer: return "video layer (est.)";
     default: return "display (est.)";
     }
 }
@@ -78,7 +85,8 @@ inline std::string formatCaptureLatency(const CaptureLatencyStats& capture,
     if (!capture.valid || capture.fromDecoderOutput) {
         if (!pipelineMs) return "Capture to display: N/A\n";
         if (pipelineMs->upperMs) {
-            std::snprintf(text, sizeof(text), "Estimated pipeline to display (DXGI): mean %.2f-%.2f ms\n",
+            std::snprintf(text, sizeof(text), "Estimated pipeline to %s: mean %.2f-%.2f ms\n",
+                          endpoint,
                           pipelineMs->meanMs, *pipelineMs->upperMs);
         }
         else {
@@ -92,9 +100,17 @@ inline std::string formatCaptureLatency(const CaptureLatencyStats& capture,
         const auto& w = capture.displayWindow;
         const auto low = [](uint64_t us) { return (us / 100) / 10.0; };
         const auto high = [](uint64_t us) { return (us / 100 + (us % 100 != 0)) / 10.0; };
-        if (w.rangeOnly) {
+        if (capture.model == CaptureModel::RecentReports) {
+            std::snprintf(text, sizeof(text), "Capture to %s: median %.1f [%.1f-%.1f] ms\n",
+                          endpoint, capture.medianUs / 1000.0, low(w.medianLowUs), high(w.medianHighUs));
+        }
+        else if (capture.model != CaptureModel::None) {
+            std::snprintf(text, sizeof(text), "Capture to %s: median %.1f-%.1f ms (0-1 extra refresh)\n",
+                          endpoint, low(w.medianLowUs), high(w.medianHighUs));
+        }
+        else if (w.rangeOnly) {
             std::snprintf(text, sizeof(text),
-                "Capture to display (DXGI): median %.1f-%.1f | p95 %.1f-%.1f ms\n",
+                "Capture to %s: median %.1f-%.1f | p95 %.1f-%.1f ms\n", endpoint,
                 low(w.medianLowUs), high(w.medianHighUs), low(w.p95LowUs), high(w.p95HighUs));
         }
         else if (detailed) {

@@ -124,8 +124,15 @@ public:
 
         SDL_assert(displayLink == me->m_DisplayLink);
 
+        uint64_t period = 0;
+        if (output && (output->flags & kCVTimeStampVideoRefreshPeriodValid) &&
+                output->videoTimeScale > 0 && output->videoRefreshPeriod > 0) {
+            const double periodNs = 1.0e9 * output->videoRefreshPeriod / output->videoTimeScale;
+            if (periodNs >= 1.0e6 && periodNs <= 1.0e8) period = uint64_t(periodNs + 0.5);
+        }
+        me->m_RefreshPeriodNs.store(period, std::memory_order_relaxed);
         me->m_OutputTicks.store(output && (output->flags & kCVTimeStampHostTimeValid) ?
-                                    output->hostTime : 0, std::memory_order_relaxed);
+                                    output->hostTime : 0, std::memory_order_release);
         if (!me->m_WaitForVsync) return kCVReturnSuccess;
         SDL_LockMutex(me->m_VsyncMutex);
         SDL_CondSignal(me->m_VsyncPassed);
@@ -312,23 +319,42 @@ public:
             return;
         }
 
+        VrrPresentFeedback feedback;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140400
+        if (observer && m_ScreenKnown && m_SlowLayerReads < 2) {
+            if (@available(macOS 14.4, *)) {
+                const auto before = LiGetMicroseconds();
+                CVPixelBufferRef displayed = [m_DisplayLayer.sampleBufferRenderer copyDisplayedPixelBuffer];
+                const auto after = LiGetMicroseconds();
+                // Stop sampling on renderers where the optional lookup
+                // repeatedly costs more than the clock-read budget.
+                if (after < before || after - before > 500) ++m_SlowLayerReads;
+                if (displayed) {
+                    m_Timing.observe(feedback, reinterpret_cast<uintptr_t>(displayed), before, after);
+                    CVPixelBufferRelease(displayed);
+                }
+            }
+        }
+#endif
         const bool predict = observer && m_ScreenKnown && m_DisplayLayer.readyForMoreMediaData;
         const uint64_t submittedUs = observer ? LiGetMicroseconds() : 0;
         [m_DisplayLayer enqueueSampleBuffer:sampleBuffer];
         CFRelease(sampleBuffer);
 
         if (observer && m_DisplayLayer.status != AVQueuedSampleBufferRenderingStatusFailed) {
-            VrrPresentFeedback feedback;
             feedback.nativeBackendValid = true;
             feedback.nativeBackend = VrrNativePresentationBackend::SampleLayer;
             feedback.presented = feedback.submissionIdValid = feedback.submissionTimeValid = true;
             feedback.submissionId = ++m_SubmissionId;
             feedback.submissionTimeUs = submittedUs;
-            const uint64_t output = predict ? m_OutputTicks.load(std::memory_order_relaxed) : 0;
+            const uint64_t output = predict ? m_OutputTicks.load(std::memory_order_acquire) : 0;
+            feedback.captureFixedPeriodNs = m_RefreshPeriodNs.load(std::memory_order_relaxed);
+            if (output != m_OutputTicks.load(std::memory_order_acquire)) feedback.captureFixedPeriodNs = 0;
             const uint64_t before = LiGetMicroseconds();
             const uint64_t now = CVGetCurrentHostTime();
             const uint64_t after = LiGetMicroseconds();
-            m_Timing.enqueued(feedback, output, now, CVGetHostClockFrequency(), before, after);
+            m_Timing.enqueued(feedback, reinterpret_cast<uintptr_t>(pixBuf), output, now,
+                              CVGetHostClockFrequency(), before, after);
             observer(feedback);
         }
     }}
@@ -514,7 +540,10 @@ private:
     NSTextField* m_OverlayTextFields[Overlay::OverlayMax];
     CVDisplayLinkRef m_DisplayLink;
     bool m_WaitForVsync = false, m_ScreenKnown = false;
-    std::atomic<uint64_t> m_OutputTicks{0};
+    std::atomic<uint64_t> m_OutputTicks{0}, m_RefreshPeriodNs{0};
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140400
+    unsigned m_SlowLayerReads = 0;
+#endif
     uint64_t m_SubmissionId = 0;
     SampleLayerTiming m_Timing;
     int m_LastColorSpace;

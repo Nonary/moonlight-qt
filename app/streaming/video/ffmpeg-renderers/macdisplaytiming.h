@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cmath>
 #include <cstdint>
 #include "ivrrframepresenter.h"
@@ -68,37 +71,58 @@ MacDisplayTiming queryMacDisplayTiming(SDL_Window* window);
 // displays in the same order. Also main-thread only.
 MacDisplayTiming queryMacDisplayTimingForDisplay(int displayIndex);
 
-// AVSampleBufferDisplayLayer exposes no flip time on enqueue. Use the next
-// CVDisplayLink output target observed on the same screen. Multiple enqueues
-// for that target leave only the newest candidate. No prediction is a receipt.
+// Match a renderer's displayed image by identity without retaining decoder
+// surfaces. An observation brackets a change at the layer, not panel scanout.
 class SampleLayerTiming {
 public:
-    void enqueued(VrrPresentFeedback& feedback, uint64_t outputTicks, uint64_t nowTicks,
+    void observe(VrrPresentFeedback& feedback, uintptr_t pixel, uint64_t beforeUs, uint64_t afterUs)
+    {
+        if (!pixel || !beforeUs || afterUs < beforeUs || afterUs - beforeUs > 500) return;
+        const Entry* match = nullptr;
+        for (const auto& entry : m_Recent) {
+            if (entry.pixel == pixel && entry.submitUs <= beforeUs && beforeUs - entry.submitUs <= MaxAgeUs) {
+                if (match) return; // Ambiguous buffer reuse.
+                match = &entry;
+            }
+        }
+        if (!match || match->id < m_LastId) return;
+        if (match->id != m_LastId && m_LastId && pixel != m_LastPixel &&
+                beforeUs > m_LastSeenUs && beforeUs - m_LastSeenUs <= MaxAgeUs) {
+            feedback.latchSampleValid = true;
+            feedback.latchSubmissionId = match->id;
+            feedback.latchTimeKind = Vrr13::PresentationTimeKind::DisplayEstimate;
+            feedback.captureLayerEarliestUs = (std::max)(match->submitUs, m_LastSeenUs);
+            feedback.latchTimeUs = afterUs;
+        }
+        m_LastPixel = pixel;
+        m_LastSeenUs = beforeUs;
+        m_LastId = match->id;
+    }
+
+    void enqueued(VrrPresentFeedback& feedback, uintptr_t pixel, uint64_t outputTicks, uint64_t nowTicks,
                   double ticksPerSecond, uint64_t beforeUs, uint64_t afterUs)
     {
-        constexpr uint64_t MaxAgeUs = 100000;
         const auto submit = feedback.submissionTimeUs;
-        if (m_TargetUs && submit >= m_TargetUs && submit - m_TargetUs <= MaxAgeUs) {
-            feedback.latchSampleValid = true;
-            feedback.latchSubmissionId = m_Id;
-            feedback.latchTimeKind = Vrr13::PresentationTimeKind::DisplayEstimate;
-            feedback.latchTimeUs = m_TargetUs;
-            feedback.presentationUncertaintyUs = m_ClockErrorUs;
+        if (!submit || !feedback.submissionId) return;
+        // A newly enqueued buffer supersedes the previous use of that storage.
+        for (auto& entry : m_Recent) {
+            if (entry.pixel == pixel) entry = {};
         }
-        m_TargetUs = 0;
-        if (!submit || beforeUs < submit || afterUs < beforeUs || afterUs - beforeUs > 500 ||
+        m_Recent[m_Next++ % m_Recent.size()] = {pixel, feedback.submissionId, submit};
+        if (beforeUs < submit || afterUs < beforeUs || afterUs - beforeUs > 500 ||
                 !nowTicks || outputTicks <= nowTicks || !std::isfinite(ticksPerSecond) ||
                 ticksPerSecond <= 0) return;
-
         const double delayUs = double(outputTicks - nowTicks) * 1000000.0 / ticksPerSecond;
         if (delayUs > MaxAgeUs || afterUs > UINT64_MAX - MaxAgeUs) return;
         const auto target = beforeUs + (afterUs - beforeUs) / 2 + uint64_t(delayUs + 0.5);
-        if (target <= afterUs || target - submit > MaxAgeUs) return;
-        m_Id = feedback.submissionId;
-        m_TargetUs = target;
-        m_ClockErrorUs = (afterUs - beforeUs + 1) / 2 + 1;
+        if (target > afterUs && target - submit <= MaxAgeUs) feedback.captureNextRefreshUs = target;
     }
 
 private:
-    uint64_t m_Id = 0, m_TargetUs = 0, m_ClockErrorUs = 0;
+    static constexpr uint64_t MaxAgeUs = 100000;
+    struct Entry { uintptr_t pixel; uint64_t id, submitUs; };
+    std::array<Entry, 16> m_Recent{};
+    size_t m_Next = 0;
+    uintptr_t m_LastPixel = 0;
+    uint64_t m_LastId = 0, m_LastSeenUs = 0;
 };

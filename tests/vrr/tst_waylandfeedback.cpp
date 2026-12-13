@@ -168,6 +168,10 @@ int main()
         VrrPresentFeedback captured;
         const std::function<void(const VrrPresentFeedback&)> observe =
             [&](const VrrPresentFeedback& feedback) { captured = feedback; };
+        Vrr13::WaylandFeedback noProtocol;
+        noProtocol.swapWithFeedback([] {}, observe);
+        assert(captured.presented && captured.submissionTimeValid && !captured.latchSampleValid &&
+               captured.nativeBackend == VrrNativePresentationBackend::BufferedRenderer);
         auto swap = [&] {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             wl_surface_commit(surface);
@@ -181,6 +185,7 @@ int main()
         server.discard = true;
         collector.swapWithFeedback(swap, observe);
         assert(captured.presented && !captured.latchSampleValid);
+        assert(captured.captureDiscardThroughId == captured.submissionId);
         server.discard = false;
         collector.swapWithFeedback([] { SDL_SetError("test swap failure"); }, observe);
         assert(!captured.presented && captured.captureTimingDiscontinuity);

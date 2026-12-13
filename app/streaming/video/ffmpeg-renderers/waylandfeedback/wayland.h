@@ -37,15 +37,16 @@ public:
     template<class Swap, class Observer>
     void swapWithFeedback(Swap swap, const Observer& observer)
     {
-        if (!observer || !m_Initialized) {
+        if (!observer) {
             swap();
             return;
         }
         VrrPresentFeedback result;
         result.nativeBackendValid = true;
-        result.nativeBackend = VrrNativePresentationBackend::Wayland;
+        result.nativeBackend = m_Initialized ? VrrNativePresentationBackend::Wayland :
+                                              VrrNativePresentationBackend::BufferedRenderer;
         result.submissionId = ++m_SwapId;
-        request(result.submissionId);
+        if (m_Initialized) request(result.submissionId);
         SDL_ClearError();
         result.submissionTimeUs = LiGetMicroseconds();
         swap();
@@ -58,7 +59,7 @@ public:
         else {
             result.presented = result.submissionTimeValid = result.submissionIdValid = true;
             Feedback sample;
-            while (poll(sample) && !applyWaylandFeedback(sample, result)) {}
+            while (m_Initialized && poll(sample) && !applyWaylandFeedback(sample, result)) {}
         }
         observer(result);
     }

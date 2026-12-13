@@ -181,6 +181,9 @@ bool Pacer::initialize(SDL_Window* window, int streamFps, bool vsync, bool nativ
     // reserve it had before fixed refresh shared the adaptive buffer. With
     // V-Sync on any other display, presentation lands on fixed refreshes.
     config.fixedRefresh = vsync && !vrrDisplay;
+    if (auto history = m_Telemetry.captureHistory().lock()) {
+        history->setFixedRefresh(config.fixedRefresh ? config.displayRefreshHz : 0);
+    }
     config.allowTearing = vrrDisplay || !vsync;
     config.presentAtSourceDeadline = !vsync && !presenter->alwaysSynchronizesAdaptivePresent();
     config.smoothFrameTiming = framePacing;

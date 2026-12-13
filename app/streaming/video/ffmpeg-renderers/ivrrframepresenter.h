@@ -230,6 +230,11 @@ struct VrrPresentFeedback {
     bool captureDisplayIsNested = false;
     // HUD only. Zero for VRR, immediate/tearing presents and unknown modes.
     uint64_t captureFixedPeriodNs = 0;
+    // Capture HUD observations only. Never route them into pacing decisions.
+    bool captureFifo = false;
+    uint64_t captureNextRefreshUs = 0;
+    uint64_t captureLayerEarliestUs = 0;
+    uint64_t captureDiscardThroughId = 0;
     Vrr13::PresentationTimeKind latchTimeKind = Vrr13::PresentationTimeKind::Unavailable;
     uint64_t latchSubmissionId = 0;
     uint64_t latchTimeUs = 0;

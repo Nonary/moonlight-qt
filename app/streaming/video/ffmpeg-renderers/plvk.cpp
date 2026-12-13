@@ -2736,6 +2736,7 @@ VrrPresentFeedback PlVkRenderer::presentAdaptive(const VrrPresentRequest& reques
     feedback.presented = true;
     feedback.submissionTimeValid = true;
     feedback.submissionTimeUs = submissionTimeUs;
+    feedback.captureFifo = m_VkPresentMode == VK_PRESENT_MODE_FIFO_KHR;
 #ifdef Q_OS_LINUX
     if (m_VulkanTiming) {
         m_VulkanTiming->finish(feedback);
@@ -3136,6 +3137,7 @@ void PlVkRenderer::renderFrameWithCaptureTiming(AVFrame *frame, const CapturePre
     submitted = submitSwapchainFrame(capture.submissionIdValid ? &capture.submissionTimeUs : nullptr);
     if (capture.submissionIdValid) {
         capture.presented = capture.submissionTimeValid = submitted;
+        capture.captureFifo = m_VkPresentMode == VK_PRESENT_MODE_FIFO_KHR;
 #ifdef Q_OS_LINUX
         if (m_VulkanTiming) m_VulkanTiming->finish(capture);
 #endif

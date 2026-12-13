@@ -118,8 +118,8 @@ when the host advertises v1 and uses encrypted ENet control.
 The latency row names its endpoint. **Capture to OS display** uses a matched
 platform event. Fresh events take priority over predictions, and the two
 populations stay separate. DXGI and Gamescope estimates name their source.
-**Capture to next refresh (est.)** is the non-Metal prediction. **Capture to
-submit only** ends at the start of a successful native submission. The latter
+**Capture to video layer (est.)** brackets a non-Metal image change.
+**Capture to submit only** ends at the start of a successful native submission. The latter
 excludes time in the call and the OS queue. Compare latency modes using the
 same endpoint and statistic. None of these paths measures optical scanout,
 input latency or the time the game took to produce a frame.
@@ -136,8 +136,8 @@ client time invalidate history and leave timing unavailable until another
 compatible reply arrives. Overlap does not rule out clock steps within the
 bounds of the probes. No uncertainty reduction comes from intersecting probes.
 
-The HUD reports median and p95 over five seconds. A display source needs a
-sample in the last two seconds. The clock ± value includes clock conversion
+The HUD reports median and p95 for matched frames over five seconds. A
+display source needs a sample in the last two seconds. The clock ± value includes clock conversion
 allowances, rounded up to a tenth of a millisecond. It does not bound the error
 of a scanout prediction. DXGI uses separate timing ranges described below.
 
@@ -150,13 +150,46 @@ captures, unmatched events, and retired clock or display epochs.
 
 Windows Composition uses qualified independent-flip present IDs. Legacy DXGI
 reports a refresh reference and an image ID (section on DXGI statistics below).
-Metal uses the drawable's presented handler. The older sample layer can only
-predict the next refresh. Desktop Wayland uses `wp_presentation` on the video
+Metal uses the drawable's presented handler. The sample layer uses image
+observations or DisplayLink predictions. Desktop Wayland uses `wp_presentation` on the video
 surface for Vulkan, EGL and SDL, with feedback requested before the swap.
 Discarded commits, paint callbacks, resets and nested Gamescope output cannot
 supply a display timestamp. In Gaming Mode the HUD can use a frame-matched
 Vulkan WSI prediction where the driver and compositor support it. Missing
-feedback never adds a latency-mode-specific offset or an assumed queue depth.
+feedback never adds a latency-mode-specific offset.
+
+### Latency estimates without a presentation report
+
+`CaptureLatency::modelMissingReports` runs only when stats are requested. It
+uses successful submissions after the last usable report. It can start with
+no reports or when submissions have continued for more than 250 ms beyond
+the last report. A pause alone cannot trigger it. A mode change, gap longer
+than 250 ms or known Wayland discard cuts off prediction history. The HUD
+keeps measured and modeled samples separate. It suppresses modeled p95 and
+does not feed forecasts to the scheduler, timing score or frame graph.
+
+* **Recent model.** Use 8 to 32 recent frame matches within two seconds of
+  the latest submission. Subtract the later of submission or accepted native
+  target from each display time. Preserve early flips as negative residuals.
+  Apply the median residual to each missing frame, flooring at submission.
+  The brackets use the outer residuals after trimming 5% from each side and
+  include capture clock uncertainty. These are empirical scenarios, with no
+  guarantee that a new queue or a changed compositor path stays inside them.
+  Prior reports already include queuing, so no extra FIFO term is added.
+* **Refresh model.** With a synchronized fixed output and no usable history,
+  start at the later of submission or accepted target. Add the fixed pacer's
+  startup cutoff lead (2 ms, capped at half a period). Vary the unknown phase
+  over one refresh and show the effect of zero or one extra compositor hold.
+  For known FIFO paths, each endpoint must also follow its predecessor by at
+  least one period. Mailbox images can replace each other. This interval
+  illustrates queue assumptions rather than bounding an unknown OS delay.
+  For the sample layer, use the actual DisplayLink target and the following
+  refresh instead. Wait until both scenarios have elapsed before counting.
+* Without either usable history or a refresh model, retain the explicit
+  submission/handoff fallback. A refresh-rate ceiling alone cannot establish
+  a cadence for VRR or tearing. No model proves that a frame was displayed.
+  On hosts without a capture clock the same ranges replace only the final
+  term of the estimated pipeline mean.
 
 ## 2. Source map and reading order
 
@@ -1677,13 +1710,20 @@ Do not transfer D3D11 fence or Present assumptions directly to Vulkan.
 
 ### macOS sample layer presentation
 
-On the non-Metal VideoToolbox path, a screen-specific `CVDisplayLink` supplies
-a predicted output host time. After enqueueing a sample on a ready layer, the
-renderer brackets the host clock read to map a future target to client time.
-Only the latest candidate before that target can be reported on the following
-enqueue. Unknown screens, missed targets, stale candidates and uncertain clock
-conversions yield no prediction. The observer never adds a V-Sync wait when
-V-Sync is off. A predicted refresh cannot confirm that the layer showed a frame.
+On macOS 14.4 and newer, builds with a compatible SDK ask
+`AVSampleBufferVideoRenderer` for the currently displayed buffer before the
+next enqueue. A short history associates pixel identities with submissions
+without retaining decoder surfaces. Two different matching observations
+bracket an image change between the prior read (or submission, if later) and
+the current read. Repeated observations of an old image move the lower bound
+forward. Slow reads are rejected, and two over 500 µs disable further lookups.
+
+When layer identity is unavailable, a screen-specific `CVDisplayLink` supplies
+the refresh target and period. The renderer brackets the host clock read
+after enqueueing on a ready layer. The latest candidate before the target can
+be modeled on that refresh or one refresh later. Missing screens, invalid
+clock conversions and elapsed targets supply no timing. The observer never
+adds a V-Sync wait when V-Sync is off. Neither path proves panel emission.
 
 ### macOS Metal presentation
 

@@ -42,27 +42,37 @@ int main()
                             1.0 / 48, 0}.hasValidTiming()));
     assert((!MacDisplayTiming{120, 1.0 / 120,
                             std::numeric_limits<double>::infinity(), 0}.hasValidTiming()));
-    // CVDisplayLink predicts a future refresh, not completion. Only the
-    // latest enqueue before it remains a candidate, including with V-Sync off.
+    // Repeated observations of one pixel must move the lower bound when
+    // AVFoundation still holds the preceding image across another refresh.
     SampleLayerTiming timing;
     auto enqueue = [&](uint64_t id, uint64_t submit, uint64_t target, double hz = 24000000,
                        uint64_t bracket = 4) {
         VrrPresentFeedback result;
         result.submissionId = id;
         result.submissionTimeUs = submit;
-        timing.enqueued(result, target, 1000000, hz, submit + 100, submit + 100 + bracket);
+        timing.enqueued(result, id, target, 1000000, hz, submit + 100, submit + 100 + bracket);
         return result;
     };
-    assert(!enqueue(1, 10000, 1240000).latchSampleValid);
-    assert(!enqueue(2, 15000, 1120000).latchSampleValid);
-    const auto matched = enqueue(3, 21000, 0);
+    auto read = [&](uintptr_t pixel, uint64_t time, uint64_t bracket = 4) {
+        VrrPresentFeedback result;
+        timing.observe(result, pixel, time, time + bracket);
+        return result;
+    };
+    assert(enqueue(1, 10000, 1240000).captureNextRefreshUs == 20102);
+    assert(!read(1, 21000).latchSampleValid);
+    assert(enqueue(2, 22000, 1120000).captureNextRefreshUs == 27102);
+    assert(!read(1, 31000).latchSampleValid);
+    assert(!read(42, 31500).latchSampleValid);
+    assert(!read(2, 32000, 501).latchSampleValid);
+    const auto matched = read(2, 39000);
     assert(matched.latchSampleValid && matched.latchSubmissionId == 2);
     assert(matched.latchTimeKind == Vrr13::PresentationTimeKind::DisplayEstimate);
-    assert(matched.latchTimeUs == 20102 && matched.presentationUncertaintyUs == 3);
-    assert(!enqueue(4, 22000, 999999).latchSampleValid); // Already behind the enqueue.
-    assert(!enqueue(5, 33000, 1240000, 0).latchSampleValid);
-    assert(!enqueue(6, 44000, 1240000, 24000000, 501).latchSampleValid);
-    assert(!enqueue(7, 55000, 1240000).latchSampleValid);
-    assert(!enqueue(8, 200000, 0).latchSampleValid); // Stale.
+    assert(matched.captureLayerEarliestUs == 31000 && matched.latchTimeUs == 39004);
+    assert(!read(2, 40000).latchSampleValid);
+    assert(!read(1, 41000).latchSampleValid);
+    assert(!enqueue(3, 42000, 999999).captureNextRefreshUs);
+    assert(!enqueue(4, 43000, 1240000, 0).captureNextRefreshUs);
+    assert(!enqueue(5, 44000, 1240000, 24000000, 501).captureNextRefreshUs);
+    assert(!read(5, 200000).latchSampleValid);
     return 0;
 }

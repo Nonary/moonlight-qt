@@ -131,6 +131,13 @@ public:
 
     bool fromDecoderOutput() const { return m_FromDecoderOutput; }
 
+    // Configured before the worker starts. Never infer a fixed cadence from
+    // a VRR maximum or the requested stream FPS.
+    void setFixedRefresh(int displayHz)
+    {
+        m_FixedPeriodUs = displayHz >= 10 && displayHz <= 1000 ? 1000000u / displayHz : 0;
+    }
+
     uint64_t epoch() const
     {
         QMutexLocker lock(&m_Lock);
@@ -203,16 +210,29 @@ public:
             event.displayId = feedback.latchSubmissionId;
             event.displayUs = feedback.latchTimeUs;
         }
+        CaptureDisplayHints hints;
+        const bool dxgi = feedback.nativeBackend == VrrNativePresentationBackend::Dxgi;
+        hints.periodUs = dxgi ? (feedback.captureFixedPeriodNs + 500) / 1000 : m_FixedPeriodUs;
+        hints.fifo = dxgi ? hints.periodUs != 0 : feedback.captureFifo;
+        hints.targetUs = feedback.nativeTargetValid ? feedback.nativeTargetUs : 0;
+        hints.nextRefreshUs = feedback.captureNextRefreshUs;
+        hints.layerEarliestUs = feedback.captureLayerEarliestUs;
+        hints.discardThroughId = feedback.captureDiscardThroughId;
+        if (feedback.nativeBackend == VrrNativePresentationBackend::SampleLayer) {
+            hints.periodUs = feedback.captureFixedPeriodNs / 1000;
+        }
         record(event, hostUs, feedback.presentationUncertaintyUs, kind, epoch,
-               feedback.captureTimingDiscontinuity, feedback.captureFixedPeriodNs);
+               feedback.captureTimingDiscontinuity, feedback.captureFixedPeriodNs, hints);
     }
 
     void record(const Overlay::TimingGraphInput& event, uint64_t captureStartHostUs,
                 uint64_t displayUncertaintyUs, Vrr13::PresentationTimeKind displayKind,
-                uint64_t epoch = 0, bool discontinuity = false, uint64_t fixedPeriodNs = 0)
+                uint64_t epoch = 0, bool discontinuity = false, uint64_t fixedPeriodNs = 0,
+                CaptureDisplayHints hints = {})
     {
         if (!(m_FromDecoderOutput ? event.decoderOutputUs : captureStartHostUs) &&
-                !event.displayValid && !event.refreshValid && !event.refreshDisjoint && !discontinuity) return;
+                !event.displayValid && !event.refreshValid && !event.refreshDisjoint &&
+                !hints.discardThroughId && !discontinuity) return;
 
         QMutexLocker lock(&m_Lock);
         if (m_Closed || (epoch && epoch != m_Epoch)) return;
@@ -222,7 +242,7 @@ public:
         if (m_FromDecoderOutput) {
             // This history has one origin for its entire lifetime. A clock
             // outage on a negotiated session must never change that origin.
-            m_Latency.record(event, event.decoderOutputUs, 0, 0, displayUncertaintyUs, displayKind, fixedPeriodNs);
+            m_Latency.record(event, event.decoderOutputUs, 0, 0, displayUncertaintyUs, displayKind, fixedPeriodNs, hints);
             return;
         }
         if (event.submitted && captureStartHostUs) {
@@ -249,7 +269,7 @@ public:
             }
         }
         m_Latency.record(event, captureStartHostUs, clock.offsetUs, clock.uncertaintyUs,
-                         displayUncertaintyUs, displayKind, fixedPeriodNs);
+                         displayUncertaintyUs, displayKind, fixedPeriodNs, hints);
     }
 
 private:
@@ -261,6 +281,7 @@ private:
 
     ClockReader m_ReadClock;
     const bool m_FromDecoderOutput;
+    uint64_t m_FixedPeriodUs = 0;
     mutable QMutex m_Lock;
     uint64_t m_Epoch = 1;
     bool m_Closed = false;
