@@ -4,6 +4,7 @@
 
 #include "../../app/streaming/video/ffmpeg-renderers/pacer/vrr/vrrtargetwaiter.h"
 #include "vrrproductionsession.h"
+#include "../../app/streaming/video/ffmpeg-renderers/pacer/vrr/judderclock.h"
 #include "../../app/streaming/vrrratepolicy.h"
 #include "../../app/streaming/video/ffmpeg-renderers/pacer/vrr/vrrcatchup.h"
 #include "../../app/streaming/video/ffmpeg-renderers/pacer/vrr/vrrframedroppolicy.h"
@@ -4802,8 +4803,130 @@ void testSourceRelativeCadenceDetection()
 // learned reserve. Revision 7's fixed 2T pad and shared movement contract are
 // checked in tst_sourcegapsmoothing; it intentionally has a different budget.
 
+// Check the actual motion clock across RTP wrap, including a forced GPU
+// skip and a picture that was already stale before it reached the decoder.
+static void testJudderClock()
+{
+    for (unsigned fps : {40u, 60u, 84u, 104u, 109u}) {
+        Judder::RepairClock clock{};
+        uint64_t previous = 0, enqueue = 0;
+        const unsigned nominal = (1000000 + fps / 2) / fps;
+        unsigned accepted = 0, corrected = 0, badSpacing = 0;
+        for (unsigned i = 1; i <= 70 * fps; ++i) {
+            const int skew[] = {0, 65, 0, -65};
+            const uint32_t stamp = i * 90000 / fps + skew[i % 4];
+            const auto source = 2000000 + uint64_t(stamp) * 100 / 9;
+            const auto arrival = source + i * 1747 % 2700;
+            const auto start = std::max(arrival + 100, enqueue + 900);
+            const auto decoded = start + 3800 + i * 137 % 400;
+            const auto now = decoded + 100;
+            PacedFrame frame(nullptr, i, UINT32_MAX - 900000 + stamp, true, decoded);
+            frame.setDeliveryTimeline(arrival - 2500, arrival, start);
+            auto prior = clock;
+            auto slot = Judder::plan(&clock, frame, 1, now, previous, 8333, 500, 4000, source, now + 6000);
+            if (i > 10 * fps) {
+                accepted += slot.period != 0;
+                corrected += slot.phase > 0;
+                badSpacing += !slot.target || slot.target > arrival - 2500 + 25000 ||
+                    std::abs(int64_t(slot.target) - int64_t(previous) - nominal) > 500;
+                if (slot.phase > 0 && corrected == 1) {
+                    auto original = Judder::plan(&prior, frame, 1, now, previous, 8333, 500, 4000,
+                                                  source, now + 6000, false);
+                    expect(!original.phase && (!original.period || original.motion == frame.rtpTimestamp()),
+                           "a skipped reconstruction must use original motion");
+                }
+            }
+            previous = slot.target ? slot.target : now + 6000;
+            enqueue = std::max(previous - 1600, now + 210);
+        }
+        std::printf("Judder %u FPS, %u paced, %u corrected, %u spacing or age errors\n",
+                    fps, accepted, corrected, badSpacing);
+        expect(accepted == 60 * fps && corrected > 15 * fps && !badSpacing,
+               "repair must cover the whole steady window within tolerance and age budget");
+        const uint64_t now = previous + 5000;
+        PacedFrame stale(nullptr, 70 * fps + 1, clock.history[clock.count - 1].rtp + 90000 / fps, true, now);
+        stale.setDeliveryTimeline(now - 60000, now - 4200, now - 4000);
+        expect(!Judder::plan(&clock, stale, 1, now, previous, 8333, 500, 4000,
+                              clock.source + nominal, now + 5000).target,
+               "a 60 ms old frame cannot request a repair hold");
+    }
+}
+
+static void testJudderRepair()
+{
+    auto session = vrrProductionSession(1, 116, 120);
+    session.timingOptions = {500, 9950, 60, 500};
+    enum class Mode { Off, ScheduleOnly, Repair };
+    struct Result { double score, meanErrorUs, meanDelayUs; };
+    const auto replay = [&](Mode mode, bool stalls = false) {
+        uint64_t totalErrorUs = 0, totalDelayUs = 0;
+        VrrTimingController controller(session, true, vrrTimingParametersForSession(session, true, true));
+        Judder::RepairClock clock{};
+        uint64_t last = 0, enqueue = 0;
+        unsigned accepted = 0, early = 0, late = 0;
+        for (int i = 1; i <= 1800; ++i) {
+            const uint32_t ticks = i * 1500 + (i % 2 ? 90 : -90);
+            const uint64_t arrived = 2000000 + uint64_t(ticks)*100/9 + (i % 2 ? 5500 : 0);
+            const uint64_t start = std::max(arrived + 100, enqueue + 150);
+            const uint64_t decoded = start + 4000;
+            const uint64_t now = std::max(decoded + 10, last);
+            PacedFrame frame(nullptr, i, 0xffff0000u + ticks, true, decoded);
+            frame.setDecoderOutputComplete(true);
+            frame.setDeliveryTimeline(arrived - 500, arrived, start);
+            auto d = controller.schedule(frame, now);
+            auto slot = mode == Mode::Off ? Judder::RepairSlot{} : Judder::plan(&clock, frame, 1, now,
+                d.rebased || d.phaseDiscontinuity || d.sourceRateChanged ? 0 : last, 8333, 500, 4000,
+                d.sourceTimeUs + d.cadenceSmoothingUs, d.targetUs);
+            if (slot.target) {
+                if (mode == Mode::Repair && controller.applyJudderSlot(d, now, slot.target, slot.period))
+                    ++accepted;
+                early += slot.phase > 1;
+                late += slot.phase > 0 && slot.phase < 1;
+            }
+            // ScheduleOnly reproduces an external deadline without a scoring hook.
+            const auto target = mode == Mode::ScheduleOnly && slot.target ? slot.target : d.targetUs;
+            controller.notePreparationDuration(240, 0, now + 240);
+            enqueue = stalls && i % 20 == 0 ? target + 3000 : std::max(now + 240, target - 1600) + 150;
+            const auto boundary = std::max(target, enqueue);
+            controller.noteSubmission(true, false, boundary, enqueue);
+            if (i > 60) {
+                totalErrorUs += std::abs(int64_t(boundary) - int64_t(last) - 16667);
+                totalDelayUs += boundary - arrived;
+            }
+            last = boundary;
+        }
+        const auto stats = controller.intervalStats();
+        if (mode == Mode::Repair) {
+            expect(accepted > 1700, "scheduled repair must accept the measured 60 FPS clock");
+            expect(early > 700 && late > 700, "repair must handle early and late pictures across RTP wrap");
+        }
+        expect(stats.evaluatedUs > 29000000, "repair retains interval score coverage");
+        return Result{stats.qualityPercent(), totalErrorUs / 1740., totalDelayUs / 1740.};
+    };
+    const auto off = replay(Mode::Off), external = replay(Mode::ScheduleOnly);
+    const auto on = replay(Mode::Repair), stalls = replay(Mode::Repair, true);
+    std::printf("Judder repair off/on %.4f/%.4f%%, error %.1f/%.1f us, reassembly to handoff %.1f/%.1f us, "
+                "external schedule %.4f%%, with stalls %.4f%%\n", off.score, on.score,
+                off.meanErrorUs, on.meanErrorUs, off.meanDelayUs, on.meanDelayUs, external.score, stalls.score);
+    expect(on.score > off.score && on.meanErrorUs < off.meanErrorUs && on.meanDelayUs < off.meanDelayUs + 16667,
+           "on this input repair must improve cadence with less than one extra frame of delay");
+    expect(on.score > external.score && on.score >= 99.50 && stalls.score < 99.50,
+           "score follows the intended cadence while charging actual late submissions");
+
+    Judder::RepairClock clock{};
+    for (unsigned i = 1; i < 64; ++i) {
+        const uint64_t now = 1000000 + i * 8620;
+        PacedFrame frame(nullptr, i, i*776, true, now);
+        frame.setDeliveryTimeline(now-500, now-400, now-300);
+        expect(!Judder::plan(&clock, frame, 1, now, now-4000, 8333, 500, 2000, now, now+1000).target,
+               "near-refresh playback must keep ordinary VRR");
+    }
+}
+
 int main()
 {
+    testJudderClock();
+    testJudderRepair();
     if (std::getenv("MOONLIGHT_VRR_TEST_RESUME_ONLY")) {
         testPreparationPredictionCannotStarveAdmission();
         return failures ? 1 : 0;

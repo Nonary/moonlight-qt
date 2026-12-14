@@ -24,6 +24,7 @@ include(../globaldefs.pri)
 }
 
 TEMPLATE = app
+HEADERS += streaming/video/ffmpeg-renderers/pacer/vrr/judderclock.h
 
 # The following define makes your compiler emit warnings if you use
 # any feature of Qt which has been marked as deprecated (the exact warnings
@@ -502,6 +503,11 @@ win32 {
 }
 win32:!winrt {
     message(DXVA2 and D3D11VA renderers selected)
+
+    LIBS += -ld3dcompiler
+    SOURCES += streaming/video/ffmpeg-renderers/fsr/d3d11repair.cpp
+    HEADERS += streaming/video/ffmpeg-renderers/fsr/d3d11repair.h
+    RESOURCES += streaming/video/ffmpeg-renderers/fsr/repair.qrc
 
     SOURCES += \
         streaming/video/ffmpeg-renderers/dxva2.cpp \

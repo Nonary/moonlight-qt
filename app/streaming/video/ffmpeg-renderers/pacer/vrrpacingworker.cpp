@@ -8,6 +8,7 @@
 #include "vrr/vrrtargetwaiter.h"
 #include "vrr/vrrtimingcontroller.h"
 #include "vrr/vrrframedroppolicy.h"
+#include "vrr/judderclock.h"
 
 #include <Limelight.h>
 #include <QFileInfo>
@@ -368,6 +369,10 @@ int VrrPacingWorker::run()
 
     const bool compositorPaced = m_CompositorCadence != VrrCompositorCadence::Disabled;
     uint64_t previousPresentEntryUs = 0;
+    Judder::RepairClock repairClock{};
+    uint64_t lastRepairTargetUs = 0;
+    const unsigned repairMarginUs = m_NativeScheduledPresentation && !m_Config.fixedRefresh ?
+        m_Presenter->judderRepairMarginUs() : 0;
     QueuedFrame reservedFrame;
     bool reservedDiscontinuity = false;
     while (!isStopping()) {
@@ -494,6 +499,28 @@ int VrrPacingWorker::run()
         const uint64_t decisionTimeUs = LiGetMicroseconds();
         VrrTimingDecision decision = m_TimingController->schedule(
             frame, decisionTimeUs, previousDisplayUs);
+        Judder::RepairSlot repair{};
+        Judder::RepairClock priorClock;
+        VrrTimingDecision ordinary;
+        const bool interrupted = externalRebaseApplied || queueDiscontinuity || decision.rebased ||
+            decision.phaseDiscontinuity || decision.sourceRateChanged;
+        const auto previous = std::exchange(lastRepairTargetUs, uint64_t(0));
+        auto planRepair = [&](uint64_t now, bool allowShader) {
+            repair = Judder::plan(&repairClock, frame, frame.frame()->color_trc, now,
+                interrupted ? 0 : previous, uint32_t(m_TimingController->displayPeriodUs()),
+                m_Config.timingOptions.resolved(m_Config.latencyMode).toleranceUs, repairMarginUs,
+                decision.sourceTimeUs + decision.cadenceSmoothingUs, decision.targetUs, allowShader);
+            if (repair.target && !m_TimingController->applyJudderSlot(
+                    decision, now, repair.target, repair.period)) {
+                repair.phase = 0;
+                repairClock = {};
+            }
+        };
+        if (repairMarginUs) {
+            priorClock = repairClock;
+            ordinary = decision;
+            planRepair(decisionTimeUs, true);
+        }
         publishReceiveDeadline(frame, decision);
         noteSettledDelay(decisionTimeUs, decision.playoutDelayUs);
         FrameTelemetry telemetry;
@@ -685,6 +712,9 @@ int VrrPacingWorker::run()
         }
 
         VrrPresentRequest presentRequest;
+        presentRequest.retainOriginal = repair.retain;
+        presentRequest.repairSequence = uint32_t(frame.frameNumber());
+        presentRequest.repairPhase = repair.phase;
         presentRequest.captureStartHostUs = frame.captureStartHostUs();
         presentRequest.latchedPresentation = decision.latchedPresentation;
         presentRequest.collectDiagnostics = m_DeepTraceEnabled;
@@ -696,6 +726,21 @@ int VrrPacingWorker::run()
                 frame.frame(), frame.decodeBoundary(), presentRequest) :
             m_Presenter->prepareFrame(frame.frame(), frame.decodeBoundary(), presentRequest);
         telemetry.preparationEndUs = LiGetMicroseconds();
+        if (repair.phase > 0 && preparation.prepared && !preparation.reconstructed) {
+            // The renderer can lose its reference or upload lead during preparation.
+            // Re-plan the same original once, without scheduling a second picture.
+            m_TimingController->withdrawJudderSlot(decision, ordinary);
+            repairClock = priorClock;
+            planRepair(telemetry.preparationEndUs, false);
+            presentRequest.displayTargetUs = decision.targetUs;
+        }
+        if (preparation.reconstructed) {
+            decision.reconstructed = true;
+            // A synthetic phase has no measured capture instant. Keep the
+            // original RTP and delivery evidence for host timing diagnostics.
+            frame.setCaptureStartHostUs(0);
+            presentRequest.captureStartHostUs = 0;
+        }
         telemetry.preparationDurationUs =
             telemetry.preparationEndUs >= telemetry.preparationStartUs ?
                 telemetry.preparationEndUs - telemetry.preparationStartUs : 0;
@@ -944,7 +989,9 @@ int VrrPacingWorker::run()
             // Sleep before the final lifecycle check, outside the renderer.
             auto& hold = presentRequest.compositionWait;
             hold = m_TimingController->compositionHandoff(decision, telemetry.spacingCheckUs,
-                                                          frame.decoderQueueUs());
+                frame.decoderQueueUs(), repairMarginUs ?
+                    (frame.receiveUs() && frame.receiveUs() <= frame.reassembledUs() ?
+                        frame.receiveUs() : frame.reassembledUs()) : 0);
             if (hold.releaseUs > telemetry.spacingCheckUs + hold.fineUs)
                 m_TargetWaiter->sleepUntil(hold.releaseUs - hold.fineUs);
         }
@@ -1054,6 +1101,8 @@ int VrrPacingWorker::run()
         recordSubmission(frame, decision, feedback, telemetry.presentStartUs,
                          telemetry.presentEndUs,
                          telemetry);
+        if (repairMarginUs && feedback.presented && !feedback.cancelled && feedback.nativeTargetValid)
+            lastRepairTargetUs = telemetry.schedulingBoundaryUs;
         if (m_Telemetry != nullptr) {
             VrrTelemetrySample sample;
             sample.graph.submitted = feedback.presented && !feedback.cancelled;
@@ -1512,7 +1561,8 @@ void VrrPacingWorker::recordSubmission(
     Vrr13::PresentationObservation observation;
     observation.smoothness = m_TimingController->smoothnessSample(decision);
     m_LastCompositionId = 0;
-    if (m_TimingController->parameters().scheduledNearRefresh && feedback.nativeTargetValid &&
+    if ((m_TimingController->parameters().scheduledNearRefresh || decision.repairTarget) &&
+        feedback.nativeTargetValid &&
         feedback.presented && !feedback.cancelled && feedback.submissionIdValid &&
         feedback.nativeBackend == VrrNativePresentationBackend::Composition) {
         m_LastCompositionId = feedback.submissionId;

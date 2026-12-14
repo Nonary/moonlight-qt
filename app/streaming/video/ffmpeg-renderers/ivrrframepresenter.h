@@ -341,6 +341,11 @@ struct VrrPresentRequest {
     uint64_t flipProtectionWindowUs = 0;
     // A qualified early-flip path can finish a short wait after buffer setup.
     Vrr13::ScheduledHandoff::Wait compositionWait{};
+
+    // Only a renderer advertising judder repair receives pre-HUD requests.
+    bool retainOriginal = false;
+    uint32_t repairSequence = 0;
+    float repairPhase = 0;
 };
 
 struct VrrPrepareResult {
@@ -362,6 +367,7 @@ struct VrrPrepareResult {
     uint64_t renderUs = 0;
     uint64_t flushUs = 0;
     VrrPresentFeedback feedback;
+    bool reconstructed = false;
 };
 
 enum class VrrCompositorCadence { Disabled, WaylandFrameCallback, GamescopeFifo };
@@ -415,6 +421,7 @@ public:
     }
 
     virtual bool supportsScheduledPresentation() const { return false; }
+    virtual unsigned judderRepairMarginUs() const { return 0; }
     virtual bool supportsUltraLowLatencyVrr() const { return false; }
     // Pre-launch query on the selected renderer and output. Playback rechecks its real window.
     virtual bool probeNativePresentation(bool /*allowTearing*/, bool /*borderless*/) { return false; }

@@ -51,6 +51,19 @@ private slots:
         QCOMPARE(changed.count(), 2);
     }
 
+    void fsrJudderRepairIsIndependent()
+    {
+        auto* prefs = StreamingPreferences::get();
+        prefs->reload();
+        QVERIFY(!prefs->fsrJudderRepair);
+        prefs->fsrJudderRepair = true;
+        prefs->smoothVrrFrameTiming = false;
+        prefs->save();
+        prefs->reload();
+        QVERIFY(prefs->fsrJudderRepair);
+        QVERIFY(!prefs->smoothVrrFrameTiming);
+    }
+
     void framePacingMigration()
     {
         auto* prefs = StreamingPreferences::get();

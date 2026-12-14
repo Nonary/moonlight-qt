@@ -17,6 +17,14 @@ public:
         return std::min<uint64_t>(1600, periodUs / 5);
     }
 
+    static constexpr uint64_t RepairAgeUs = 25000;
+    static constexpr uint64_t queueChargeUs(uint64_t queued, uint64_t period)
+    {
+        // Up to 4 ms can overlap the previous submission. A full queued
+        // interval always cancels the next hold.
+        return queued >= period ? queued : queued - std::min<uint64_t>(queued, 4000);
+    }
+
     struct Wait {
         uint64_t releaseUs = 0;
         uint64_t fineUs = 0;
@@ -56,6 +64,13 @@ public:
         m_AdjustUs = m_LastFlip && frame == m_LastFrame + 1 && submitted > m_Submit &&
             display - m_LastFlip <= 2 * (period + leadUs(period)) ?
             (int64_t(upload) - int64_t(m_Upload)) / 4 : 0;
+        if (frame != m_LastFrame + 1 || !m_LastFlip || display - m_LastFlip > 3 * period)
+            m_Gaps[0] = m_Gaps[1] = m_Gaps[2] = 0;
+        else {
+            m_Gaps[2] = m_Gaps[1];
+            m_Gaps[1] = m_Gaps[0];
+            m_Gaps[0] = display - m_LastFlip;
+        }
         m_LastFrame = frame;
         m_LastFlip = display;
         m_Submit = submitted;
@@ -93,7 +108,33 @@ public:
         return {now + wait, tight ? std::min(wait, tail) : 0};
     }
 
+    Wait repairWait(uint64_t target, uint64_t now, uint64_t period, uint64_t stream,
+                    uint64_t queue, uint64_t lastSubmit, uint64_t gap, uint64_t shortest,
+                    uint64_t slot, uint64_t received) const
+    {
+        const auto interval = slot ? slot : (gap > stream && gap <= RepairAgeUs ? gap : stream);
+        if (!received || received > now || queue >= interval || !period) return {};
+        const auto charge = slot || (gap > period && gap <= RepairAgeUs) ?
+            queueChargeUs(queue, interval) : queue;
+        auto hold = plan(target, now, period, interval, charge, lastSubmit, gap, shortest);
+        const auto lead = leadUs(period);
+        if (!hold.releaseUs || now - received >= RepairAgeUs - lead) return {};
+        auto wait = std::min({hold.releaseUs - now, interval - charge, RepairAgeUs - lead - (now - received)});
+        const auto elapsed = now - m_LastFlip + wait;
+        const auto limit = 2 * period - lead;
+        // Advance an isolated slow submission only on a qualified early-flip
+        // path with three adjacent matches ending at the latest submission.
+        if (m_StillEarly && lastSubmit == m_Submit && m_Gaps[2] && elapsed > limit &&
+                elapsed <= 2 * period + 2 * lead &&
+                (m_Gaps[0] < limit) + (m_Gaps[1] < limit) + (m_Gaps[2] < limit) >= 2)
+            wait -= std::min({wait, lead, elapsed - limit + lead / 4});
+        if (!wait) return {};
+        const auto tail = hold.fineUs ? hold.fineUs : std::min<uint64_t>(500, period / 16);
+        return {now + wait, std::min(wait, tail)};
+    }
+
 private:
+    uint64_t m_Gaps[3]{};
     unsigned m_Early = 0;
     bool m_StillEarly = false;
     uint64_t m_LastFrame = 0, m_LastFlip = 0, m_Submit = 0, m_Upload = 0;

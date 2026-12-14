@@ -401,6 +401,9 @@ struct VrrTimingDecision {
 
     uint64_t renderStartUs = 0;
     uint64_t targetUs = 0;
+    bool repairTarget = false;
+    uint32_t repairPeriodUs = 0;
+    bool reconstructed = false;
     uint64_t guardUs = 0;
     uint64_t headroomUs = 0;
     uint64_t timingBudgetUs = 0;
@@ -458,9 +461,17 @@ public:
 
     VrrTimingDecision schedule(const PacedFrame& frame, uint64_t nowUs,
                                uint64_t previousDisplayUs = 0);
+    // Restore the ordinary plan if preparation kept the original picture.
+    void withdrawJudderSlot(VrrTimingDecision& decision, const VrrTimingDecision& ordinary)
+    {
+        decision = ordinary;
+        m_Pending.repairPeriodUs = 0;
+    }
+    bool applyJudderSlot(VrrTimingDecision& decision, uint64_t nowUs,
+                         uint64_t targetUs, uint64_t periodUs);
 
-    // Samples affect subsequent frames only. The current presentation target
-    // never moves after rendering has begun.
+    // Preparation samples affect subsequent frames only. A skipped shader
+    // can independently withdraw its proposal before native presentation.
     void notePreparationDuration(uint64_t preparationDurationUs,
                                  uint64_t acquisitionWaitUs = 0,
                                  uint64_t preparationCompleteUs = 0,
@@ -568,7 +579,7 @@ public:
     uint64_t earliestSubmissionUs() const;
     uint64_t lastSubmissionUs() const;
     Vrr13::ScheduledHandoff::Wait compositionHandoff(const VrrTimingDecision& decision,
-        uint64_t nowUs, uint64_t queueUs) const;
+        uint64_t nowUs, uint64_t queueUs, uint64_t repairReceivedUs = 0) const;
     // Frames that may wait in the pacing queue (admission and delay budget).
     size_t queuedFrameCapacity() const;
     // Display-spacing reference for the next present (see latchedFlipAnchor).
@@ -659,6 +670,7 @@ private:
         uint64_t deferredGpuReadyUs = 0;
         uint64_t preparationCompleteUs = 0;
         uint64_t intervalIntendedUs = 0;
+        uint32_t repairPeriodUs = 0;
         uint64_t smoothedRtpSlotUs = 0;
         uint64_t independentReadyUs = 0;
         uint64_t intervalSpacingFloorUs = 0, intervalScanoutFloorUs = 0;

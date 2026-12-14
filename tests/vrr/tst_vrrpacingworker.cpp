@@ -1659,6 +1659,69 @@ void testGamescopePacesEarlySubmissions(int streamRateHz)
            "Gamescope must apply buffer even after the preceding frame's next refresh");
 }
 
+void testJudderRepairWorker()
+{
+    class Presenter : public NativeScheduledPresenter {
+    public:
+        unsigned judderRepairMarginUs() const override { return 2000; }
+    } backend;
+    resetFakeClock();
+    QTemporaryDir directory;
+    const auto path = directory.filePath("repair.vrrtrace");
+    const auto priorTrace = qgetenv("MOONLIGHT_VRR_TRACE");
+    const auto priorDeep = qgetenv("MOONLIGHT_VRR_DEEP_TRACE");
+    qputenv("MOONLIGHT_VRR_TRACE", QFile::encodeName(path));
+    qputenv("MOONLIGHT_VRR_DEEP_TRACE", "1");
+    PacerTelemetry telemetry;
+    std::array<TrackedFrameLifetime, 48> lifetimes;
+    auto config = enabledConfig();
+    config.streamRateHz = 116;
+    config.timingOptions = {500, 9950, 60, 500};
+    {
+        FrozenTestClock clock;
+        g_FrozenTestClockUs.store(1000000);
+        VrrPacingWorker worker(&backend, config, &telemetry);
+        expect(worker.start(), "repair worker must start");
+        for (unsigned i = 0; i < lifetimes.size(); ++i) {
+            const auto ticks = (i + 1) * 1500 + (i % 2 ? 90 : -90);
+            const auto now = 1000000 + uint64_t(ticks) * 100 / 9;
+            g_FrozenTestClockUs.store(now);
+            auto input = makeTrackedPacedFrame(i + 1, ticks, now, lifetimes[i]);
+            input.setDecoderOutputComplete(true);
+            input.setDeliveryTimeline(now - 5000, now - 4500, now - 4000);
+            worker.submit(std::move(input));
+            if (!waitFor([&] { return backend.enqueues().size() > i; })) {
+                expect(false, "repair must submit before holding the next dequeue");
+                break;
+            }
+            const auto target = backend.enqueues()[i].targetUs;
+            g_FrozenTestClockUs.store(std::max(now, target));
+            if (!waitFor([&] { return telemetryStats(telemetry).vrrPresentedFrames == i + 1; })) {
+                expect(false, "each real picture must complete exactly once");
+                break;
+            }
+        }
+        clock.resume();
+    }
+    qputenv("MOONLIGHT_VRR_TRACE", priorTrace);
+    qputenv("MOONLIGHT_VRR_DEEP_TRACE", priorDeep);
+    unsigned corrections = 0, scheduled = 0;
+    for (const auto& request : backend.prepareRequests())
+        if (request.retainOriginal && request.repairPhase > 0) ++corrections;
+    const auto lines = readExpandedTrace(path).split('\n');
+    const auto columns = lines.value(0).split(',');
+    for (const auto& line : lines.mid(1)) {
+        const auto fields = line.split(',');
+        if (fields.size() != columns.size()) continue;
+        const auto value = [&](const char* key) { return fields.value(columns.indexOf(key)).toULongLong(); };
+        if (!value("fsr_period_us")) continue;
+        expect(value("fsr_target_us") == value("native_target_us") && !value("fsr_reconstructed"),
+               "a shader skip must preserve the accepted native deadline");
+        ++scheduled;
+    }
+    expect(corrections > 0 && scheduled > 24, "worker must pass phases and score scheduled originals");
+}
+
 void testNativeScheduledEnqueueCadenceAndLifecycle()
 {
     for (const char* variant : {"accepted", "late", "failed", "absorb"}) {
@@ -4784,6 +4847,7 @@ int main()
     runNamed("testGapRefreshOnFrameStart()", [&] { testGapRefreshOnFrameStart(); });
     runNamed("testShortAndAlreadyCompleteDecodeReadiness()", [&] { testShortAndAlreadyCompleteDecodeReadiness(); });
     runNamed("testTimestampedDecodeCompletion()", [&] { testTimestampedDecodeCompletion(); });
+    runNamed("testJudderRepairWorker()", [&] { testJudderRepairWorker(); });
     runNamed("testNativeScheduledEnqueueCadenceAndLifecycle()", [&] { testNativeScheduledEnqueueCadenceAndLifecycle(); });
     runNamed("testGamescopePacesEarlySubmissions(120)", [] { testGamescopePacesEarlySubmissions(120); });
     runNamed("testGamescopePacesEarlySubmissions(116)", [] { testGamescopePacesEarlySubmissions(116); });

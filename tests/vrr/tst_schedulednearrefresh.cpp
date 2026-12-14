@@ -302,6 +302,25 @@ void eligibility()
 void handoff()
 {
     using Guard = Vrr13::ScheduledHandoff;
+    Guard repair;
+    Us flip = 1000000;
+    for (unsigned i = 1; i <= 5; ++i) {
+        flip += 11000;
+        repair.observe(i, flip - 1350, flip + 1300, flip, Period);
+    }
+    auto release = [&](Us submit, Us queue, Us received) {
+        return repair.repairWait(flip + 17600, flip + 4000, Period, 8620, queue,
+                                 submit, 17600, 11000, 17600, received);
+    };
+    const auto matched = release(flip - 1350, 0, flip - 2000);
+    check(matched.releaseUs == flip + 14666 && matched.fineUs == 500,
+          "isolated slow flip needs a bounded advance");
+    check(release(flip - 1351, 0, flip - 2000).releaseUs == flip + 16000,
+          "unmatched feedback advanced a repair");
+    check(!release(flip - 1350, 17600, flip - 2000).releaseUs &&
+          !release(flip - 1350, 0, flip - 21000).releaseUs,
+          "repair held a full queue or an aged picture");
+
     Guard h;
     constexpr Us stream = 8621, now = 100000, target = now + 20000;
     auto plan = [&](Us queue, Us gap, Us shortest) {

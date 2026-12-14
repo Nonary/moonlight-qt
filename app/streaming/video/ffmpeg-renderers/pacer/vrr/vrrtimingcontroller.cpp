@@ -2717,6 +2717,25 @@ void VrrTimingController::noteSpacingDeficit(uint64_t deficitUs)
     }
 }
 
+// A prediction may change this one display slot, never the observed sender
+// clock or the eligibility of an interval. Score against the proposed period
+// so moving a deadline to accommodate a late arrival still costs points.
+bool VrrTimingController::applyJudderSlot(VrrTimingDecision& decision, uint64_t nowUs,
+                                          uint64_t targetUs, uint64_t periodUs)
+{
+    if (!m_Pending.valid || !m_Parameters.nativeScheduledPresentation || m_Config.fixedRefresh ||
+            !m_Pending.intervalValid || !m_HaveLastSubmission || decision.sourceRateChanged ||
+            (periodUs && periodUs <= m_DisplayPeriodUs) || periodUs > 25000 || targetUs <= nowUs ||
+            targetUs - nowUs > 25000 || targetUs < m_LastSubmissionUs ||
+            targetUs - m_LastSubmissionUs < m_DisplayPeriodUs) return false;
+    decision.repairTarget = true;
+    decision.repairPeriodUs = m_Pending.repairPeriodUs = uint32_t(periodUs);
+    decision.renderStartUs = nowUs;
+    decision.targetUs = decision.requestedPhaseTargetUs = targetUs;
+    decision.originalScanoutUs = decision.predictedScanoutUs = targetUs;
+    return true;
+}
+
 void VrrTimingController::noteSubmission(bool submitted, bool cancelled,
                                          uint64_t submissionUs, uint64_t actualSubmissionUs)
 {
@@ -2810,7 +2829,7 @@ void VrrTimingController::noteSubmission(bool submitted, bool cancelled,
             }
         }
         {
-            m_IntervalBuffer.observe({m_Pending.smoothness.frame, intervalIntendedUs,
+            Vrr13::IntervalBuffer::Sample sample{m_Pending.smoothness.frame, intervalIntendedUs,
                 intervalSubmittedUs, deadline, ready, p.applied,
                 submitted && !cancelled && m_Pending.intervalValid && m_Pending.hasPreparationDuration &&
                     intervalSampleValid,
@@ -2819,7 +2838,9 @@ void VrrTimingController::noteSubmission(bool submitted, bool cancelled,
                 m_Pending.smoothedRtpSlotUs,
                 m_Parameters.playoutVrr18IntervalFeedback >= Vrr18SourceCadenceFeedback ? m_SourcePeriodUs : 0,
                 m_Pending.intervalInputOnTime, m_Pending.independentReadyUs, true,
-                m_Pending.intervalFloorFollowsSubmission, m_Pending.intervalScanoutFloorUs},
+                m_Pending.intervalFloorFollowsSubmission, m_Pending.intervalScanoutFloorUs};
+            sample.playoutPeriodUs = m_Pending.repairPeriodUs;
+            m_IntervalBuffer.observe(sample,
                 playoutDelayMinimumUs(), playoutDelayMaximumUs(),
                 intervalHoldUs, m_Parameters.playoutMeanMissReleaseUsPerSecond,
                 true, m_Parameters.playoutOnTimeTargetPerMillion,
@@ -3348,10 +3369,14 @@ uint64_t VrrTimingController::shortestRecentGapUs(size_t window, size_t minimum)
 }
 
 Vrr13::ScheduledHandoff::Wait VrrTimingController::compositionHandoff(
-    const VrrTimingDecision& d, uint64_t nowUs, uint64_t queueUs) const
+    const VrrTimingDecision& d, uint64_t nowUs, uint64_t queueUs, uint64_t repairReceivedUs) const
 {
-    if (!m_Parameters.scheduledNearRefresh || !d.usedRtpTimestamp || d.rebased ||
+    if ((!m_Parameters.scheduledNearRefresh && !repairReceivedUs) || !d.usedRtpTimestamp || d.rebased ||
         d.phaseDiscontinuity || !d.cadenceEligible) return {};
+    if (repairReceivedUs)
+        return m_ScheduledHandoff.repairWait(d.targetUs, nowUs, m_DisplayPeriodUs,
+            m_ConfiguredStreamPeriodUs, queueUs, m_LastEnqueueUs, d.sourceIntervalUs,
+            shortestRecentGapUs(4, 4), d.repairPeriodUs, repairReceivedUs);
     return m_ScheduledHandoff.plan(d.targetUs, nowUs, m_DisplayPeriodUs,
         m_ConfiguredStreamPeriodUs, queueUs, m_LastEnqueueUs, d.sourceIntervalUs,
         shortestRecentGapUs(4, 4));
