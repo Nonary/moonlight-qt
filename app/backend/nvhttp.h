@@ -3,6 +3,7 @@
 #include "identitymanager.h"
 #include "nvapp.h"
 #include "nvaddress.h"
+#include "clienthdrpeak.h"
 #include "launchwarning.h"
 #include "streaming/video/pyrowave/pyrowavelinkpolicy.h"
 #include "streaming/video/pyrowave/pyrowavebandwidth.h"
@@ -192,6 +193,8 @@ public:
              int playStationGamepadMask,
              bool persistGameControllersOnDisconnect,
              bool clientVrrRequested,
+             bool sendClientHdrPeak,
+             const ClientHdrPeak& clientHdrPeak,
              QString& rtspSessionUrl,
              LaunchWarning::Warning& launchWarning);
 

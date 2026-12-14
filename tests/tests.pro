@@ -10,7 +10,9 @@ contains(CONFIG, tests) {
     launchWarning.file = $$PWD/backend/launchwarning.pro
     SUBDIRS += launchWarning
     SUBDIRS += updates
-    SUBDIRS += vrr
+    SUBDIRS += vrr hdr
+
+    hdr.file = $$PWD/hdr/hdr.pro
     SUBDIRS += haptics
     SUBDIRS += steamcontroller
     SUBDIRS += pyrowave
