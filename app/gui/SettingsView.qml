@@ -1539,6 +1539,16 @@ FocusScope {
                         ToolTip.text: qsTr("For a VRR display. With V-Sync, frames are presented as they arrive in borderless fullscreen, and the maximum frame rate becomes the below-refresh preset, such as 116 FPS at 120 Hz. Custom rates are preserved.")
                     }
 
+                    ConsoleCheckBox {
+                        width: parent.width
+                        visible: Qt.platform.os === "windows"
+                        enabled: StreamingPreferences.enableVrr && StreamingPreferences.enableVsync
+                        text: qsTr("Use synchronized DXGI for VRR")
+                        checked: StreamingPreferences.synchronizedDxgiVrr
+                        onToggled: StreamingPreferences.synchronizedDxgiVrr = checked
+                        description: qsTr("Try this if your display stays at its maximum refresh rate while streaming below that rate with VRR and V-Sync enabled. Reconnect the stream to apply. FSR Frame Smoothing requires the Composition presenter.")
+                    }
+
                     Timer {
                         id: gr10Detector
                         property int dockState: SystemProperties.Gr10Absent

@@ -114,6 +114,24 @@ private slots:
         prefs->customFps = true;
         QCOMPARE(prefs->resolvePresetFps(120, 120), 120);
     }
+
+    void synchronizedDxgiVrrIsOptIn()
+    {
+        auto* prefs = StreamingPreferences::get();
+        prefs->reload();
+        QVERIFY(!prefs->synchronizedDxgiVrr);
+        prefs->synchronizedDxgiVrr = true;
+        prefs->save();
+        prefs->reload();
+        QVERIFY(prefs->synchronizedDxgiVrr);
+        QVERIFY(!prefs->enableVrr);
+        QVERIFY(prefs->enableVsync);
+        prefs->synchronizedDxgiVrr = false;
+        prefs->save();
+        prefs->reload();
+        QVERIFY(!prefs->synchronizedDxgiVrr);
+    }
+
     void retiredDxgiWaitablePreference()
     {
         auto* prefs = StreamingPreferences::get();

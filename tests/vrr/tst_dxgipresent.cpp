@@ -50,6 +50,15 @@ int main()
                   "Composition requires qualified low-latency playback and yields to supported tearing");
             check(!compositionRequested(native, lowLatency, preferTearing, "0"), "DXGI override wins");
         }
+        check(vrrCompositionRequested(120, 165, false, nullptr),
+              "below-refresh VRR defaults to Composition");
+        check(!vrrCompositionRequested(120, 165, true, nullptr),
+              "the synchronized DXGI preference selects DXGI below refresh");
+        check(vrrCompositionRequested(120, 165, true, "1") &&
+              !vrrCompositionRequested(120, 165, false, "0"),
+              "explicit presenter overrides take precedence over the saved preference");
+        check(!vrrCompositionRequested(165, 165, false, nullptr),
+              "the default at full refresh remains DXGI");
         check(useAdmission(true, false), "DXGI fallback uses its configured waitable chain");
         check(!useAdmission(true, true), "composition must never acquire an idle DXGI chain permit");
         check(!useAdmission(false, false), "ordinary DXGI must not wait on an unavailable permit");

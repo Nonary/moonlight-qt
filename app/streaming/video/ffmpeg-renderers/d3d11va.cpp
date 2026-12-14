@@ -771,7 +771,7 @@ bool D3D11VARenderer::initialize(PDECODER_PARAMETERS params)
     const QByteArray compositionOverride = qgetenv("MOONLIGHT_VRR_COMPOSITION");
     m_CompositionRequested = (params->enableVrr && params->vrrDisplay && params->enableVsync ?
         DxgiWaitable::vrrCompositionRequested(params->frameRate, params->vrrDisplayRefreshHz,
-                                              compositionOverride.constData()) :
+                                              params->synchronizedDxgiVrr, compositionOverride.constData()) :
         DxgiWaitable::compositionRequested(params->enableVrr, params->ultraLowLatencyVrr,
                                            preferTearing, compositionOverride.constData())) &&
         D3D11CompositionPresenter::runtimeSupported();
@@ -959,8 +959,9 @@ bool D3D11VARenderer::initialize(PDECODER_PARAMETERS params)
     if (m_DecoderParams.enableVrr && m_VrrFallbackReason == VrrFallbackReason::NoFallback) {
         if (!m_CompositionPresenter.active()) {
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                        "DXGI selected: waitable=%d, maximum frame latency=%u",
-                        m_DxgiWaitableActive, m_DxgiWaitableActive ? DxgiWaitable::MaximumFrameLatency : 0);
+                        "DXGI selected: waitable=%d, maximum frame latency=%u, force synchronized flips=%d",
+                        m_DxgiWaitableActive, m_DxgiWaitableActive ? DxgiWaitable::MaximumFrameLatency : 0,
+                        m_VrrSyncFlips);
         }
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "D3D11 VRR backend enabled: refresh=%d Hz, presentation=%s",
@@ -2300,8 +2301,8 @@ void D3D11VARenderer::initializeVrrPresentationState(SDL_Window* window,
         rasterSamplingEnv[0] == '1' &&
         rasterSamplingEnv[1] == '\0';
     const char* syncFlipsEnv = SDL_getenv("MOONLIGHT_VRR_SYNC_FLIPS");
-    m_VrrSyncFlips = syncFlipsEnv != nullptr &&
-        syncFlipsEnv[0] == '1' && syncFlipsEnv[1] == '\0';
+    m_VrrSyncFlips = m_DecoderParams.synchronizedDxgiVrr ||
+        (syncFlipsEnv != nullptr && syncFlipsEnv[0] == '1' && syncFlipsEnv[1] == '\0');
     SDL_SysWMinfo windowInfo;
     SDL_VERSION(&windowInfo.version);
     if (window != nullptr &&

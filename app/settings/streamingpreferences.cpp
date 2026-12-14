@@ -166,6 +166,7 @@ void StreamingPreferences::reload()
     enableVrr = settings.value(SER_ENABLEVRR, false).toBool();
     savedBelowRefresh = enableVrr;
     ultraLowLatencyVrr = settings.value("ultralowlatencyvrr", false).toBool();
+    synchronizedDxgiVrr = settings.value("synchronizeddxgivrr", false).toBool();
     // DXGI queue admission is automatic when the fallback chain supports it.
     settings.remove(QStringLiteral("experimentaldxgiwaitable"));
     // VRR adaptive presentation always requires tearing permission. Remove
@@ -473,6 +474,7 @@ void StreamingPreferences::save()
     settings.setValue(SER_VSYNC, enableVsync);
     settings.setValue(SER_ENABLEVRR, enableVrr);
     settings.setValue("ultralowlatencyvrr", ultraLowLatencyVrr);
+    settings.setValue("synchronizeddxgivrr", synchronizedDxgiVrr);
     settings.setValue(SER_VRRLATENCYMODE, vrrLatencyMode);
     settings.setValue(SER_VRRTIMINGPRESETREVISION, CURRENT_VRR_TIMING_PRESET_REVISION);
     settings.setValue("vrrbufferpermille", vrrBufferPerMille());

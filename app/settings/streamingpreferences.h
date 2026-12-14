@@ -189,6 +189,7 @@ public:
     bool benqGr10VrrRestart() const;
     void setBenqGr10VrrRestart(bool enabled);
     Q_PROPERTY(bool ultraLowLatencyVrr MEMBER ultraLowLatencyVrr NOTIFY ultraLowLatencyVrrChanged)
+    Q_PROPERTY(bool synchronizedDxgiVrr MEMBER synchronizedDxgiVrr NOTIFY synchronizedDxgiVrrChanged)
     Q_PROPERTY(int vrrLatencyMode MEMBER vrrLatencyMode NOTIFY vrrLatencyModeChanged)
     Q_PROPERTY(int vrrBufferPerMille READ vrrBufferPerMille WRITE setVrrBufferPerMille NOTIFY vrrTimingChanged)
     Q_PROPERTY(int vrrTargetHundredths READ vrrTargetHundredths WRITE setVrrTargetHundredths NOTIFY vrrTimingChanged)
@@ -276,6 +277,7 @@ public:
     bool enableVsync;
     bool enableVrr;
     bool ultraLowLatencyVrr;
+    bool synchronizedDxgiVrr;
     int vrrLatencyMode;
     // Re-present the last frame inside a host gap longer than the panel's
     // adaptive-refresh floor, so the panel never engages its own
@@ -346,6 +348,7 @@ signals:
     void enableVsyncChanged();
     void enableVrrChanged();
     void ultraLowLatencyVrrChanged();
+    void synchronizedDxgiVrrChanged();
     void vrrLatencyModeChanged();
     void vrrTimingChanged();
     void smoothVrrFrameTimingChanged();

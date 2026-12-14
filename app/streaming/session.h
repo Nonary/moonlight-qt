@@ -233,7 +233,8 @@ private:
                        bool gamescopeMailbox = false, int vrrLatencyMode = 0,
                        bool gamescopeRepaint = false,
                        VrrTimingOptions vrrTimingOptions = {}, bool ultraLowLatencyVrr = false,
-                       bool vrrDisplay = false, bool fsrJudderRepair = false);
+                       bool vrrDisplay = false, bool fsrJudderRepair = false,
+                       bool synchronizedDxgiVrr = false);
 
     static
     void clStageStarting(int stage);
@@ -303,6 +304,7 @@ private:
         bool gamescopeRepaint = false;
         bool smoothVrrFrameTiming = true;
         bool fsrJudderRepair = false;
+        bool synchronizedDxgiVrr = false;
         int refreshRate = 0;
         StreamingPreferences::WindowMode effectiveWindowMode = StreamingPreferences::WM_WINDOWED;
         StreamingPreferences::VideoDecoderSelection decoderSelection = StreamingPreferences::VDS_AUTO;
