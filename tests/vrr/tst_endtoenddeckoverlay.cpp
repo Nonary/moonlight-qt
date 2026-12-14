@@ -101,13 +101,14 @@ static void checkOverlay(FFmpegVideoDecoder& decoder, VIDEO_STATS& stats, bool d
     char output[4096];
     decoder.stringifyVideoStats(stats, output, sizeof(output), detailed);
     const std::string text(output);
-    const std::string label("Glass to Glass Latency (estimate): ");
     assert(!text.empty() && text.back() == '\n');
     const auto lastStart = text.rfind('\n', text.size() - 2);
     assert(lastStart != std::string::npos);
-    assert(text.compare(lastStart + 1, label.size(), label) == 0);
-    assert(text.find(label) == lastStart + 1);
-    assert(text.substr(lastStart + 1 + label.size()) == endpoint);
+    if (text.substr(lastStart + 1) != endpoint) {
+        std::cerr << "Expected " << endpoint << "Actual " << text.substr(lastStart + 1);
+        assert(false);
+    }
+    assert(text.find(endpoint) == lastStart + 1);
     assert(text.find("Host pacing: ") < lastStart);
     if (!detailed) {
         assert(text.find("Client timing") == std::string::npos);
@@ -242,6 +243,21 @@ public:
 static void checkMainThreadPacing()
 {
     assert(SDL_InitSubSystem(SDL_INIT_EVENTS | SDL_INIT_TIMER) == 0);
+    // A build without Wayland still records the swap entry, never an
+    // error or a fabricated display event. No observer must still swap.
+    unsigned swaps = 0, samples = 0;
+    const CapturePresentObserver observer = [&](const VrrPresentFeedback& result) {
+        ++samples;
+        assert(result.nativeBackend == VrrNativePresentationBackend::BufferedRenderer);
+        assert(result.presented && result.submissionTimeValid && !result.submissionIdValid);
+        assert(!result.latchSampleValid && result.submissionTimeUs <= LiGetMicroseconds());
+    };
+    IFFmpegRenderer::observeSdlSwap({}, [&] { ++swaps; });
+    IFFmpegRenderer::observeSdlSwap(observer, [&] { ++swaps; SDL_SetError("swap failed"); });
+    assert(!samples);
+    IFFmpegRenderer::observeSdlSwap(observer, [&] { ++swaps; });
+    assert(swaps == 3 && samples == 1);
+
     MainThreadRenderer renderer;
     Pacer pacer(&renderer);
     assert(pacer.initialize(nullptr, 120, false, false, 120, false, {}, 1, {}));
@@ -311,69 +327,234 @@ int main()
     stats.vrrReadiness.interval.failedUs = 1750;
     stats.vrrReadiness.interval.weightedLossUs = 1750;
     stats.vrrOnTimeTargetPerMillion = 990000;
-    for (const bool detailed : {false, true}) {
-        checkOverlay(decoder, stats, detailed, "18.05 ms (to Present)\n");
-    }
+    const char* aggregate = "Pipeline to handoff only: estimated mean 18.05 ms\n";
+    const char* unknown = "Capture to display: N/A\n";
+    const char* os = "Capture to OS display: median 12.0 | p95 12.0 ms (clock \xC2\xB1" "0.3 ms)\n";
+    for (const bool detailed : {false, true}) checkOverlay(decoder, stats, detailed, aggregate);
 
     LiGetMicroseconds();
     std::this_thread::sleep_for(std::chrono::milliseconds(35));
     const uint64_t now = LiGetMicroseconds();
     assert(now > 24000);
-    Overlay::TimingGraphInput submit;
-    submit.submitted = submit.idValid = true;
+    using Vrr13::PresentationTimeKind;
+    VrrPresentFeedback submit;
+    submit.nativeBackendValid = true;
+    submit.nativeBackend = VrrNativePresentationBackend::Vulkan;
+    submit.presented = submit.submissionTimeValid = submit.submissionIdValid = true;
     submit.submissionId = 1;
-    submit.submissionUs = now - 18000;
-    telemetry.recordCapturePresentation(submit, now - 24000, 0);
+    submit.submissionTimeUs = now - 18000;
+    telemetry.recordCapturePresentation(submit, now - 24000, 0, now);
+    const char* handoff = "Capture to submit only: median 6.0 | p95 6.0 ms (clock \xC2\xB1" "0.3 ms)\n";
+    for (const bool detailed : {false, true}) checkOverlay(decoder, stats, detailed, handoff);
+
+    VrrPresentFeedback display;
+    display.nativeBackendValid = display.latchSampleValid = true;
+    display.nativeBackend = submit.nativeBackend;
+    display.latchSubmissionId = 1;
+    display.latchTimeKind = PresentationTimeKind::DisplayEvent;
+    display.presentationUncertaintyUs = 50;
+    display.latchTimeUs = now - 13000;
+    display.captureDisplayIsNested = true;
+    telemetry.recordCapturePresentation(display, 0, 0, now);
+    checkOverlay(decoder, stats, false, handoff);
+    display.captureDisplayIsNested = false;
+    display.latchTimeKind = PresentationTimeKind::DisplayEstimate;
+    telemetry.recordCapturePresentation(display, 0, 0, now);
     for (const bool detailed : {false, true}) {
         checkOverlay(decoder, stats, detailed,
-                     "18.05 ms (to Present)\n");
+            "Capture to display (Gamescope est.): median 11.0 | p95 11.0 ms (clock \xC2\xB1" "0.3 ms)\n");
     }
-
-    Overlay::TimingGraphInput display;
-    display.displayValid = true;
-    display.displayId = 1;
-    display.displayUs = now - 13000;
-    using Vrr13::PresentationTimeKind;
-    telemetry.recordCapturePresentation(display, 0, 50, PresentationTimeKind::DisplayEstimate);
-    for (const bool detailed : {false, true}) {
-        checkOverlay(decoder, stats, detailed, "11.0 / 11.0 / \xC2\xB1" "0.3 ms\n");
-    }
-
-    display.displayUs = now - 12000;
-    telemetry.recordCapturePresentation(display, 0, 50, PresentationTimeKind::DisplayEvent);
-    for (const bool detailed : {false, true}) {
-        checkOverlay(decoder, stats, detailed, "12.0 / 12.0 / \xC2\xB1" "0.3 ms\n");
-    }
+    display.latchTimeUs = now - 12000;
+    display.latchTimeKind = PresentationTimeKind::DisplayEvent;
+    telemetry.recordCapturePresentation(display, 0, 0, now);
+    for (const bool detailed : {false, true}) checkOverlay(decoder, stats, detailed, os);
 
     clockReady = false;
-    checkOverlay(decoder, stats, true, "18.05 ms (to Present)\n");
+    checkOverlay(decoder, stats, true, aggregate);
     clockReady = true;
-    checkOverlay(decoder, stats, true, "18.05 ms (to Present)\n");
-
+    checkOverlay(decoder, stats, true, aggregate);
     VIDEO_STATS fixed{};
-    checkOverlay(decoder, fixed, false, "N/A\n");
-    checkOverlay(decoder, fixed, true, "N/A\n");
-    telemetry.recordCapturePresentation(submit, now - 24000, 0);
-    telemetry.recordCapturePresentation(display, 0, 50, PresentationTimeKind::DisplayEvent);
-    checkOverlay(decoder, fixed, false, "12.0 / 12.0 / \xC2\xB1" "0.3 ms\n");
-    checkOverlay(decoder, fixed, true, "12.0 / 12.0 / \xC2\xB1" "0.3 ms\n");
+    checkOverlay(decoder, fixed, false, unknown);
+    checkOverlay(decoder, fixed, true, unknown);
+    telemetry.recordCapturePresentation(submit, now - 24000, 0, now);
+    telemetry.recordCapturePresentation(display, 0, 0, now);
+    checkOverlay(decoder, fixed, false, os);
+    checkOverlay(decoder, fixed, true, os);
 
     const auto epoch = telemetry.m_CaptureHistory->epoch();
     telemetry.resetCaptureLatency();
-    telemetry.m_CaptureHistory->record(submit, now - 24000, 0,
-        PresentationTimeKind::Unavailable, epoch); // An old Metal callback after an output change.
-    checkOverlay(decoder, fixed, false, "N/A\n");
-    telemetry.recordCapturePresentation(submit, now - 24000, 0);
+    telemetry.m_CaptureHistory->recordFeedback(submit, now - 24000, 0, now, epoch);
+    checkOverlay(decoder, fixed, false, unknown);
+    telemetry.recordCapturePresentation(submit, now - 24000, 0, now);
     clockOffsetUs = 7000;
-    submit.submissionId = 2;
-    submit.submissionUs = now - 10000;
-    telemetry.recordCapturePresentation(submit, now - 22000, 0);
-    checkOverlay(decoder, fixed, false, "N/A\n");
+    auto later = submit;
+    later.submissionId = 2;
+    later.submissionTimeUs = now - 10000;
+    telemetry.recordCapturePresentation(later, now - 22000, 0, now);
+    // The newly mapped submission is valid; the old display event is not.
+    checkOverlay(decoder, fixed, false,
+        "Capture to submit only: median 5.0 | p95 5.0 ms (clock \xC2\xB1" "0.3 ms)\n");
+    clockOffsetUs = 0;
 
+    // A delayed DXGI report on frame 2 identifies frame 1 at the refresh
+    // after the sample. The poll time and the raw QPC are both wrong endpoints.
+    submit.nativeBackend = later.nativeBackend = VrrNativePresentationBackend::Dxgi;
+    submit.captureFixedPeriodNs = later.captureFixedPeriodNs = 8333333;
+    later.latchSampleValid = later.latchQpcCorrelationValid = true;
+    later.latchRawSyncQpcFrequency = 10000000;
+    later.latchTimeKind = PresentationTimeKind::RefreshReference;
+    later.latchSubmissionId = 1;
+    later.latchPresentRefreshSequence = 100;
+    later.latchRefreshSequence = 99;
+    later.latchTimeUs = now - 16333;
+    telemetry.recordCapturePresentation(submit, now - 24000, 0, now - 17000);
+    telemetry.recordCapturePresentation(later, now - 15000, 0, now - 2000);
+    checkOverlay(decoder, stats, false, "Capture to display (DXGI est.): median 16.0 | p95 16.0 ms\n");
+    checkOverlay(decoder, stats, true,
+        "Capture to display (DXGI est.): median 16.0 [5.7-22.3] | p95 16.0 [5.7-22.3] ms (1/2 matched)\n");
+    assert(!telemetry.timingGraphSnapshot().points.size());
+
+    telemetry.resetCaptureLatency();
+    submit.captureFixedPeriodNs = 0; // No fixed refresh model for VRR.
+    telemetry.recordCapturePresentation(submit, now - 24000, 0, now - 17000);
+    telemetry.recordCapturePresentation(later, now - 15000, 0, now - 2000);
+    checkOverlay(decoder, stats, false,
+        "Capture to display (DXGI): median 5.7-22.3 | p95 5.7-22.3 ms\n");
+    submit.captureFixedPeriodNs = 8333333;
+
+    // The compositor can return its prediction before scanout. It must
+    // match an accepted submission and its time must pass before HUD use.
+    telemetry.resetCaptureLatency();
+    submit.nativeBackend = VrrNativePresentationBackend::Vulkan;
+    submit.captureFifo = true;
+    submit.capturePrediction = {1, now - 13000, 50};
+    telemetry.recordCapturePresentation(submit, now - 24000, 0, now - 16000);
+    assert(!telemetry.m_CaptureHistory->stats(now - 14000).displayed);
+    assert(telemetry.m_CaptureHistory->stats(now - 13000).displayed == 1);
+    checkOverlay(decoder, stats, false,
+        "Capture to display (Gamescope est.): median 11.0 | p95 11.0 ms (clock \xC2\xB1" "0.3 ms)\n");
+    submit.capturePrediction = {};
+    submit.captureFifo = false;
+    telemetry.recordCapturePresentation(display, 0, 0, now);
+    checkOverlay(decoder, stats, false, os);
+    assert(!telemetry.timingGraphSnapshot().points.size());
+
+    // A missing protocol still leaves the output rate for eligible fixed
+    // sessions. VRR without any prior samples cannot assume a fixed period.
+    for (auto backend : {VrrNativePresentationBackend::Wayland, VrrNativePresentationBackend::Vulkan,
+                         VrrNativePresentationBackend::Metal, VrrNativePresentationBackend::BufferedRenderer}) {
+        telemetry.resetCaptureLatency();
+        telemetry.m_CaptureHistory->setFixedRefresh(120);
+        submit.nativeBackend = backend;
+        submit.submissionTimeUs = now - 22000;
+        telemetry.recordCapturePresentation(submit, now - 24000, 0, now);
+        checkOverlay(decoder, stats, false,
+            "Capture to display (refresh model): median 3.7-21.0 ms (0-1 extra refresh)\n");
+    }
+    telemetry.resetCaptureLatency();
+    submit.nativeBackend = VrrNativePresentationBackend::Metal;
+    submit.submissionTimeUs = now - 18000;
+    submit.captureNextRefreshUs = now - 15000;
+    telemetry.recordCapturePresentation(submit, now - 24000, 0, now);
+    checkOverlay(decoder, stats, true,
+        "Capture to display (refresh model): median 8.7-17.6 ms (0-1 extra refresh)\n");
+    telemetry.resetCaptureLatency();
+    telemetry.m_CaptureHistory->setFixedRefresh(0);
+    telemetry.recordCapturePresentation(submit, now - 24000, 0, now);
+    checkOverlay(decoder, stats, false, handoff);
+    auto nextDrawable = submit;
+    nextDrawable.submissionId = 2;
+    nextDrawable.submissionTimeUs = now - 7000;
+    nextDrawable.captureNextRefreshUs = now - 2000;
+    telemetry.recordCapturePresentation(nextDrawable, now - 13000, 0, now);
+    assert(!telemetry.m_CaptureHistory->stats(now - 3000).predicted);
+    checkOverlay(decoder, stats, false, "Capture to display (target model): median 8.7-22.3 ms (est.)\n");
+    auto presented = display;
+    presented.nativeBackend = VrrNativePresentationBackend::Metal;
+    telemetry.recordCapturePresentation(presented, 0, 0, now);
+    checkOverlay(decoder, stats, false, os);
+    telemetry.resetCaptureLatency();
+    submit.nativeBackend = VrrNativePresentationBackend::SampleLayer;
+    submit.captureLayerReady = true;
+    submit.submissionTimeUs = now - 18000;
+    submit.captureNextRefreshUs = now - 15000;
+    telemetry.recordCapturePresentation(submit, now - 24000, 0, now);
+    checkOverlay(decoder, stats, false,
+        "Capture to display (refresh model): median 8.7-17.6 ms (0-1 extra refresh)\n");
+    auto observed = display;
+    observed.nativeBackend = submit.nativeBackend;
+    observed.latchTimeKind = PresentationTimeKind::DisplayEstimate;
+    observed.captureLayerEarliestUs = now - 7000;
+    observed.latchTimeUs = now - 2000;
+    telemetry.recordCapturePresentation(observed, 0, 0, now);
+    checkOverlay(decoder, stats, false,
+        "Capture to video layer (est.): median 16.7-22.3 | p95 16.7-22.3 ms\n");
+    submit.captureNextRefreshUs = 0;
+    telemetry.resetCaptureLatency();
+    telemetry.m_CaptureHistory->setFixedRefresh(120);
+    submit.submissionTimeUs = now - 22000;
+    telemetry.recordCapturePresentation(submit, now - 24000, 0, now);
+    checkOverlay(decoder, stats, false,
+        "Capture to display (refresh model): median 3.7-21.0 ms (0-1 extra refresh)\n");
+    telemetry.resetCaptureLatency();
+    submit.captureLayerReady = false;
+    submit.submissionTimeUs = now - 18000;
+    telemetry.recordCapturePresentation(submit, now - 24000, 0, now);
+    checkOverlay(decoder, stats, false, handoff);
+
+    // Without a negotiated clock, replace the 4.95 ms Present term with
+    // 15 ms from decoder output to matched display. No guessed queue depth.
+    clockReady = false;
+    for (auto backend : {VrrNativePresentationBackend::Dxgi, VrrNativePresentationBackend::Composition,
+                         VrrNativePresentationBackend::Vulkan, VrrNativePresentationBackend::Metal,
+                         VrrNativePresentationBackend::Wayland, VrrNativePresentationBackend::SampleLayer}) {
+        telemetry.m_CaptureHistory = std::make_shared<CapturePresentationHistory>(readCaptureClock, true);
+        submit.nativeBackend = later.nativeBackend = backend;
+        submit.submissionTimeUs = now - 21000;
+        telemetry.recordCapturePresentation(submit, 0, now - 23000, now - 17000);
+        if (backend == VrrNativePresentationBackend::Dxgi) {
+            checkOverlay(decoder, stats, false, "Estimated pipeline to display (refresh model): mean 17.10-33.77 ms\n");
+            telemetry.recordCapturePresentation(later, 0, now - 12000, now - 2000);
+            checkOverlay(decoder, stats, false, "Pipeline to display (DXGI est.): estimated mean 28.10 ms\n");
+            submit.submissionTimeUs = now - 18000;
+            telemetry.resetCaptureLatency();
+            submit.captureFixedPeriodNs = 0;
+            telemetry.recordCapturePresentation(submit, 0, now - 20000, now - 17000);
+            telemetry.recordCapturePresentation(later, 0, now - 12000, now - 2000);
+            checkOverlay(decoder, stats, false, "Estimated pipeline to display (DXGI): mean 15.10-31.10 ms\n");
+        }
+        else {
+            checkOverlay(decoder, stats, false, aggregate);
+            display.nativeBackend = backend;
+            display.latchTimeUs = now - 8000;
+            const bool layer = backend == VrrNativePresentationBackend::SampleLayer;
+            display.latchTimeKind = layer ? PresentationTimeKind::DisplayEstimate : PresentationTimeKind::DisplayEvent;
+            telemetry.recordCapturePresentation(display, 0, 0, now);
+            checkOverlay(decoder, stats, false, layer ?
+                "Pipeline to video layer (est.): estimated mean 28.10 ms\n" :
+                "Pipeline to OS display: estimated mean 28.10 ms\n");
+        }
+    }
+
+    for (auto backend : {VrrNativePresentationBackend::Wayland, VrrNativePresentationBackend::Vulkan,
+                         VrrNativePresentationBackend::Metal, VrrNativePresentationBackend::SampleLayer}) {
+        telemetry.m_CaptureHistory = std::make_shared<CapturePresentationHistory>(readCaptureClock, true);
+        telemetry.m_CaptureHistory->setFixedRefresh(120);
+        submit.nativeBackend = backend;
+        submit.submissionTimeUs = now - 21000;
+        const bool layer = backend == VrrNativePresentationBackend::SampleLayer;
+        submit.captureLayerReady = layer;
+        submit.captureFixedPeriodNs = layer ? 8333333 : 0;
+        submit.captureNextRefreshUs = layer ? now - 15000 : 0;
+        telemetry.recordCapturePresentation(submit, 0, now - 23000, now);
+        checkOverlay(decoder, stats, false, layer ?
+            "Estimated pipeline to display (refresh model): mean 21.10-29.43 ms\n" :
+            "Estimated pipeline to display (refresh model): mean 17.10-33.77 ms\n");
+    }
     setenv("MOONLIGHT_CAPTURE_TIMING", "0", 1);
-    checkOverlay(decoder, stats, false, "18.05 ms (to Present)\n");
-    checkOverlay(decoder, stats, true, "18.05 ms (to Present)\n");
-    checkOverlay(decoder, fixed, false, "N/A\n");
-    checkOverlay(decoder, fixed, true, "N/A\n");
+    checkOverlay(decoder, stats, false, aggregate);
+    checkOverlay(decoder, stats, true, aggregate);
+    checkOverlay(decoder, fixed, false, unknown);
+    checkOverlay(decoder, fixed, true, unknown);
     std::cout << "Production video stats: exact final row and all endpoints passed (compact and advanced)\n";
 }

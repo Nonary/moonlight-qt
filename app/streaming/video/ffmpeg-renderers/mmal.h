@@ -15,6 +15,7 @@ public:
     virtual bool prepareDecoderContext(AVCodecContext* context, AVDictionary** options) override;
     virtual void prepareToRender() override;
     virtual void renderFrame(AVFrame* frame) override;
+    void renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer) override;
     virtual enum AVPixelFormat getPreferredPixelFormat(int videoFormat) override;
     virtual int getRendererAttributes() override;
     virtual int getDecoderColorspace() override;

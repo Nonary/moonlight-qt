@@ -764,6 +764,7 @@ public:
     virtual void prepareToRender() override;
     virtual void cleanupRenderContext() override;
     virtual void renderFrame(AVFrame* frame) override;
+    void renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer) override;
     virtual enum AVPixelFormat getPreferredPixelFormat(int videoFormat) override;
     virtual bool isPixelFormatSupported(int videoFormat, AVPixelFormat pixelFormat) override;
     virtual int getRendererAttributes() override;

@@ -42,6 +42,8 @@ enum class VrrNativePresentationBackend : uint8_t {
     Composition = 3,
     Metal = 4,
     BufferedRenderer = 5, // CPU handoff. Native result and display identity are unavailable.
+    SampleLayer = 6, // Capture HUD only, next CVDisplayLink output prediction.
+    Wayland = 7, // Capture HUD only, buffered SDL/EGL surface commits.
 };
 
 // Observation-only D3DKMT raster sample bracketed on the Moonlight clock.
@@ -227,6 +229,17 @@ struct VrrPresentFeedback {
     bool latchSampleValid = false;
     bool captureTimingDiscontinuity = false;
     bool captureDisplayIsNested = false;
+    // HUD only. Zero for VRR, immediate/tearing presents and unknown modes.
+    uint64_t captureFixedPeriodNs = 0;
+    // Capture HUD observations only. Never route them into pacing decisions.
+    struct CapturePrediction {
+        uint64_t submissionId = 0, timeUs = 0, uncertaintyUs = 0;
+    } capturePrediction;
+    bool captureFifo = false;
+    bool captureLayerReady = false;
+    uint64_t captureNextRefreshUs = 0;
+    uint64_t captureLayerEarliestUs = 0;
+    uint64_t captureDiscardThroughId = 0;
     Vrr13::PresentationTimeKind latchTimeKind = Vrr13::PresentationTimeKind::Unavailable;
     uint64_t latchSubmissionId = 0;
     uint64_t latchTimeUs = 0;
@@ -346,6 +359,8 @@ struct VrrPresentRequest {
     bool retainOriginal = false;
     uint32_t repairSequence = 0;
     float repairPhase = 0;
+    // Local origin for the aggregate estimate on hosts without capture timing.
+    uint64_t decoderOutputUs = 0;
 };
 
 struct VrrPrepareResult {

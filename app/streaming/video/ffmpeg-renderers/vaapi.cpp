@@ -797,6 +797,11 @@ bool VAAPIRenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info)
 void
 VAAPIRenderer::renderFrame(AVFrame* frame)
 {
+    renderFrameWithCaptureTiming(frame, {});
+}
+
+void VAAPIRenderer::renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer)
+{
     VASurfaceID surface = (VASurfaceID)(uintptr_t)frame->data[3];
     AVHWDeviceContext* deviceContext = (AVHWDeviceContext*)m_HwContext->data;
     AVVAAPIDeviceContext* vaDeviceContext = (AVVAAPIDeviceContext*)deviceContext->hwctx;
@@ -890,14 +895,11 @@ VAAPIRenderer::renderFrame(AVFrame* frame)
 
         // This will draw the surface and any associated subpictures
         // NB: This can take a full VBlank period to complete!
-        vaPutSurface(vaDeviceContext->display,
-                     surface,
-                     m_XWindow,
-                     0, 0,
-                     frame->width, frame->height,
-                     dst.x, dst.y,
-                     dst.w, dst.h,
-                     NULL, 0, flags);
+        const auto startUs = observer ? LiGetMicroseconds() : 0;
+        const auto submitted = vaPutSurface(vaDeviceContext->display, surface, m_XWindow,
+                                            0, 0, frame->width, frame->height,
+                                            dst.x, dst.y, dst.w, dst.h, NULL, 0, flags);
+        if (submitted == VA_STATUS_SUCCESS) observeBufferedSubmission(observer, startUs);
 
         SDL_LockMutex(m_OverlayMutex);
 

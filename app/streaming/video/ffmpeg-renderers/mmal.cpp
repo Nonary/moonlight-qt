@@ -333,12 +333,18 @@ int MmalRenderer::getRendererAttributes()
 
 void MmalRenderer::renderFrame(AVFrame* frame)
 {
+    renderFrameWithCaptureTiming(frame, {});
+}
+
+void MmalRenderer::renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer)
+{
     MMAL_BUFFER_HEADER_T* buffer = (MMAL_BUFFER_HEADER_T*)frame->data[3];
     MMAL_STATUS_T status;
 
     // Update the destination display region in case the window moved
     updateDisplayRegion();
 
+    const auto startUs = observer ? LiGetMicroseconds() : 0;
     status = mmal_port_send_buffer(m_InputPort, buffer);
     if (status != MMAL_SUCCESS) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
@@ -350,5 +356,6 @@ void MmalRenderer::renderFrame(AVFrame* frame)
         // until rendering is complete. The reference is dropped in
         // InputPortCallback().
         mmal_buffer_header_acquire(buffer);
+        observeBufferedSubmission(observer, startUs);
     }
 }

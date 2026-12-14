@@ -641,6 +641,161 @@ static void testConfirmedDisplayRefresh()
 }
 
 namespace {
+void testDxgiCaptureLatency()
+{
+    using Vrr13::PresentationTimeKind;
+    CaptureLatency history;
+    auto submit = [&](uint64_t id, uint64_t period = 8333333) {
+        TimingGraphInput in;
+        in.backend = uint32_t(VrrNativePresentationBackend::Dxgi);
+        in.submissionId = id;
+        in.submitted = in.idValid = true;
+        in.submissionUs = 1000000;
+        history.record(in, 990000, 0, 150, 0, PresentationTimeKind::Unavailable, period);
+    };
+    auto report = [&](uint64_t id, uint64_t anchor, uint32_t present, uint32_t sync,
+                      uint64_t observed = 1030000, bool disjoint = false) {
+        TimingGraphInput in;
+        in.backend = uint32_t(VrrNativePresentationBackend::Dxgi);
+        in.refreshValid = true;
+        in.refreshDisjoint = disjoint;
+        in.refreshReportedId = id;
+        in.refreshTimeUs = anchor;
+        in.refreshPresentSequence = present;
+        in.refreshSyncSequence = sync;
+        in.refreshObservedUs = observed;
+        history.record(in, 0, 0, 0, 0, PresentationTimeKind::RefreshReference);
+        return history.stats(observed);
+    };
+    submit(41);
+    assert(!report(42, 1002000, 5, 5).displayed);
+    assert(!report(41, 999000, 5, 5).displayed);
+    assert(!report(41, 1025000, 6, 5).displayed);
+    assert(!report(41, 1030001, 5, 5).displayed);
+    assert(!report(41, 0, 5, 5).displayed);
+    assert(!report(41, 900000, 20, 5).displayed);
+    assert(!report(41, 1002000, 5, 5, 1100001).displayed);
+    const auto shown = report(41, 999000, 1, UINT32_MAX);
+    assert(shown.displayKind == PresentationTimeKind::DisplayEstimate && shown.displayed == 1);
+    assert(shown.medianUs == 25667 && shown.p95Us == 25667);
+    assert(shown.displayWindow.valid && shown.displayWindow.medianLowUs == 9849 &&
+           shown.displayWindow.medianHighUs == 40151);
+    assert(report(41, 1010000, 5, 5).medianUs == 25667); // Duplicate poll.
+    assert(!report(41, 1010000, 5, 5, 1030000, true).valid);
+    submit(42);
+    assert(!report(41, 1010000, 5, 5).displayed);
+    assert(report(42, 1024000, UINT32_MAX, 0).medianUs == 25667);
+    history.clear();
+    submit(43, 16683333); // Fractional output rate.
+    assert(report(43, 1002000, 6, 5).medianUs == 28683);
+    history.clear();
+    submit(44, 0); // VRR or tearing has no fixed-refresh projection.
+    const auto interval = report(44, 1002000, 5, 5);
+    assert(interval.displayed == 1 && interval.valid && !interval.medianUs);
+    assert(interval.displayWindow.rangeOnly && interval.displayWindow.medianLowUs == 9849 &&
+           interval.displayWindow.medianHighUs == 40151);
+    assert(report(44, 1002000, 5, 5, 1040000).displayWindow.medianHighUs == 40151);
+
+    // Identical 10 ms capture-to-submit spans and the same late poll. Only
+    // the refresh on which this ID appeared changes between the three runs.
+    for (uint32_t extra = 0; extra <= 2; ++extra) {
+        history.clear();
+        submit(45);
+        assert(history.stats(1000000).medianUs == 10000);
+        const auto result = report(45, 1002000, 5 + extra, 5);
+        assert(result.displayed == 1 && !result.displayWindow.rangeOnly);
+        assert(result.medianUs == 12000 + (8333333 * extra + 500) / 1000);
+    }
+}
+
+void testMissingPresentation()
+{
+    using Vrr13::PresentationTimeKind;
+    CaptureLatency history;
+    CaptureDisplayHints hints;
+    hints.periodUs = 8333;
+    hints.fifo = true;
+    auto backend = VrrNativePresentationBackend::Vulkan;
+    auto kind = PresentationTimeKind::DisplayEvent;
+    auto submit = [&](uint64_t id, uint64_t time, uint64_t advance = 0) {
+        TimingGraphInput in;
+        in.backend = uint32_t(backend);
+        in.submitted = in.idValid = true;
+        in.submissionId = id;
+        in.submissionUs = time;
+        hints.targetUs = advance ? time + advance : 0;
+        history.record(in, time - 10000, 0, 0, 0, PresentationTimeKind::Unavailable, 0, hints);
+    };
+    auto display = [&](uint64_t id, uint64_t time) {
+        TimingGraphInput in;
+        in.backend = uint32_t(backend);
+        in.displayValid = true;
+        in.displayId = id;
+        in.displayUs = time;
+        history.record(in, 0, 0, 0, 0, kind);
+    };
+    // A FIFO burst has more than one pending frame. A mailbox can supersede
+    // the earlier frames and must not inherit the same queue delay.
+    for (bool fifo : {true, false}) {
+        history.clear();
+        hints.fifo = fifo;
+        for (unsigned i = 0; i < 3; ++i) submit(i + 1, 1000000 + i * 1000);
+        assert(!history.stats(1004000).predicted);
+        const auto model = history.stats(1050000);
+        assert(model.model == CaptureModel::Refresh && !model.displayed && model.predicted == 3);
+        assert(model.displayWindow.medianLowUs == (fifo ? 19333 : 12000));
+        assert(model.displayWindow.medianHighUs == model.displayWindow.medianLowUs + 16666);
+        assert(PerformanceStats::formatCaptureLatency(model).find("p95") == std::string::npos);
+        display(1, 1005000);
+        assert(history.stats(1050000).displayKind == PresentationTimeKind::DisplayEvent);
+    }
+
+    // No nominal VRR extrapolation. Both a desktop presentation event
+    // and Gamescope's matched estimate can provide a recent delay history.
+    for (const auto source : {VrrNativePresentationBackend::Metal, VrrNativePresentationBackend::Wayland,
+                              VrrNativePresentationBackend::Composition, VrrNativePresentationBackend::Vulkan}) {
+        backend = source;
+        kind = backend == VrrNativePresentationBackend::Vulkan ?
+            PresentationTimeKind::DisplayEstimate : PresentationTimeKind::DisplayEvent;
+        const bool scheduled = backend == VrrNativePresentationBackend::Vulkan ||
+            backend == VrrNativePresentationBackend::Composition;
+        history.clear();
+        hints = {};
+        for (unsigned i = 0; i < 32; ++i) {
+            submit(i + 1, 2000000 + 10000 * i, scheduled ? 5000 : 0);
+            display(i + 1, 2003000 + 10000 * i);
+        }
+        for (unsigned i = 32; i < 82; ++i) submit(i + 1, 2000000 + 10000 * i, scheduled ? 6000 : 0);
+        const auto learned = history.stats(2850000);
+        assert(learned.model == CaptureModel::RecentReports && learned.medianUs == (scheduled ? 14000 : 13000));
+        assert(learned.predicted == 50 && !learned.displayed);
+        assert(PerformanceStats::formatCaptureLatency(learned).find("recent model") != std::string::npos);
+        // Forecasts never extend the training window. With accepted
+        // targets, only the on-target vs next-target scenario remains.
+        for (unsigned i = 82; i < 282; ++i) submit(i + 1, 2000000 + 10000 * i, scheduled ? 6000 : 0);
+        const auto expired = history.stats(4850000);
+        if (scheduled) {
+            assert(expired.model == CaptureModel::PairedTargets && !expired.displayed);
+            assert(expired.displayWindow.medianLowUs == 16000 && expired.displayWindow.medianHighUs == 26000);
+        }
+        else assert(expired.displayKind == PresentationTimeKind::Unavailable);
+    }
+    history.clear();
+    submit(1, 4900000, 5000);
+    submit(2, 4901000, 4000); // Same target, no evidence of a later opportunity.
+    assert(!history.stats(4950000).predicted);
+    history.clear();
+    submit(1, 5000000);
+    assert(!history.stats(5100000).predicted);
+    hints.periodUs = 8333;
+    hints.discardThroughId = 2;
+    submit(2, 5100000);
+    assert(!history.stats(5200000).predicted);
+    hints.discardThroughId = 0;
+    submit(3, 5200000);
+    assert(history.stats(5300000).predicted == 1);
+}
+
 void testCaptureLatency()
 {
     CAPTURE_CLOCK_SAMPLE clock{};
@@ -744,6 +899,8 @@ void testCaptureLatency()
 int main(int argc, char** argv)
 {
     testCaptureLatency();
+    testDxgiCaptureLatency();
+    testMissingPresentation();
     testLaneIntervals();
     testConfirmedDisplayRefresh();
     testBufferCoverage();
@@ -1115,12 +1272,16 @@ int main(int argc, char** argv)
                 CaptureLatencyStats capture;
                 capture.valid = true;
                 capture.displayKind = Vrr13::PresentationTimeKind::DisplayEvent;
+                if (!fourK) {
+                    capture.backend = VrrNativePresentationBackend::Vulkan;
+                    capture.displayKind = Vrr13::PresentationTimeKind::DisplayEstimate;
+                }
                 capture.medianUs = 24500;
                 capture.p95Us = 26600;
                 capture.uncertaintyUs = 401;
                 const auto text = moonlight +
                     PerformanceStats::formatVrr(5700, 1250, 98.25, 999500) +
-                    PerformanceStats::formatGlassToGlass(capture) + (graphOnly ? " " : "");
+                    PerformanceStats::formatCaptureLatency(capture) + (graphOnly ? " " : "");
                 const auto name = std::string(fourK ? "4k" : "deck") + (graphOnly ? "-graph" : "-stats-graph");
                 if (!previewFolder.isEmpty()) qputenv("MOONLIGHT_OVERLAY_TEST_PREVIEW", qPrintable(previewFolder + "/" + QString::fromStdString(name) + ".bmp"));
                 manager.setOutputSize(width, height);

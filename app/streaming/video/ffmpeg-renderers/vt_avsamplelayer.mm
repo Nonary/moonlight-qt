@@ -2,6 +2,9 @@
 // libavutil both defining AVMediaType
 #define AVMediaType AVMediaType_FFmpeg
 #include "vt.h"
+#include "macdisplaytiming.h"
+#include <CaptureClock.h>
+#include <atomic>
 #include "pacer/pacer.h"
 #undef AVMediaType
 
@@ -112,7 +115,7 @@ public:
     displayLinkOutputCallback(
         CVDisplayLinkRef displayLink,
         const CVTimeStamp* /* now */,
-        const CVTimeStamp* /* vsyncTime */,
+        const CVTimeStamp* output,
         CVOptionFlags,
         CVOptionFlags*,
         void *displayLinkContext)
@@ -121,6 +124,16 @@ public:
 
         SDL_assert(displayLink == me->m_DisplayLink);
 
+        uint64_t period = 0;
+        if (output && (output->flags & kCVTimeStampVideoRefreshPeriodValid) &&
+                output->videoTimeScale > 0 && output->videoRefreshPeriod > 0) {
+            const double periodNs = 1.0e9 * output->videoRefreshPeriod / output->videoTimeScale;
+            if (periodNs >= 1.0e6 && periodNs <= 1.0e8) period = uint64_t(periodNs + 0.5);
+        }
+        me->m_RefreshPeriodNs.store(period, std::memory_order_relaxed);
+        me->m_OutputTicks.store(output && (output->flags & kCVTimeStampHostTimeValid) ?
+                                    output->hostTime : 0, std::memory_order_release);
+        if (!me->m_WaitForVsync) return kCVReturnSuccess;
         SDL_LockMutex(me->m_VsyncMutex);
         SDL_CondSignal(me->m_VsyncPassed);
         SDL_UnlockMutex(me->m_VsyncMutex);
@@ -142,6 +155,7 @@ public:
             status = CVDisplayLinkCreateWithActiveCGDisplays(&m_DisplayLink);
         }
         else {
+            m_ScreenKnown = true;
             CGDirectDisplayID displayId = [[screen deviceDescription][@"NSScreenNumber"] unsignedIntValue];
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "NSWindow on display: %x",
@@ -165,8 +179,11 @@ public:
 
         // The CVDisplayLink callback uses these, so we must initialize them before
         // starting the callbacks.
-        m_VsyncMutex = SDL_CreateMutex();
-        m_VsyncPassed = SDL_CreateCond();
+        if (m_WaitForVsync) {
+            m_VsyncMutex = SDL_CreateMutex();
+            m_VsyncPassed = SDL_CreateCond();
+            if (!m_VsyncMutex || !m_VsyncPassed) return false;
+        }
 
         status = CVDisplayLinkStart(m_DisplayLink);
         if (status != kCVReturnSuccess) {
@@ -181,7 +198,7 @@ public:
 
     virtual void waitToRender() override
     {
-        if (m_DisplayLink != nullptr) {
+        if (m_WaitForVsync && m_DisplayLink != nullptr) {
             // Vsync is enabled, so wait for a swap before returning
             SDL_LockMutex(m_VsyncMutex);
             if (SDL_CondWaitTimeout(m_VsyncPassed, m_VsyncMutex, 100) == SDL_MUTEX_TIMEDOUT) {
@@ -193,7 +210,12 @@ public:
     }
 
     // Caller frees frame after we return
-    virtual void renderFrame(AVFrame* frame) override
+    void renderFrame(AVFrame* frame) override
+    {
+        renderFrameWithCaptureTiming(frame, {});
+    }
+
+    void renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer) override
     { @autoreleasepool {
         OSStatus status;
         CVPixelBufferRef pixBuf = reinterpret_cast<CVPixelBufferRef>(frame->data[3]);
@@ -297,9 +319,45 @@ public:
             return;
         }
 
+        VrrPresentFeedback feedback;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140400
+        if (observer && m_ScreenKnown && m_SlowLayerReads < 2) {
+            if (@available(macOS 14.4, *)) {
+                const auto before = LiGetMicroseconds();
+                CVPixelBufferRef displayed = [m_DisplayLayer.sampleBufferRenderer copyDisplayedPixelBuffer];
+                const auto after = LiGetMicroseconds();
+                // Stop sampling on renderers where the optional lookup
+                // repeatedly costs more than the clock-read budget.
+                if (after < before || after - before > 500) ++m_SlowLayerReads;
+                if (displayed) {
+                    m_Timing.observe(feedback, reinterpret_cast<uintptr_t>(displayed), before, after);
+                    CVPixelBufferRelease(displayed);
+                }
+            }
+        }
+#endif
+        const bool predict = observer && m_ScreenKnown && m_DisplayLayer.readyForMoreMediaData;
+        const uint64_t submittedUs = observer ? LiGetMicroseconds() : 0;
         [m_DisplayLayer enqueueSampleBuffer:sampleBuffer];
-
         CFRelease(sampleBuffer);
+
+        if (observer && m_DisplayLayer.status != AVQueuedSampleBufferRenderingStatusFailed) {
+            feedback.nativeBackendValid = true;
+            feedback.nativeBackend = VrrNativePresentationBackend::SampleLayer;
+            feedback.presented = feedback.submissionIdValid = feedback.submissionTimeValid = true;
+            feedback.submissionId = ++m_SubmissionId;
+            feedback.submissionTimeUs = submittedUs;
+            feedback.captureLayerReady = predict;
+            const uint64_t output = predict ? m_OutputTicks.load(std::memory_order_acquire) : 0;
+            feedback.captureFixedPeriodNs = m_RefreshPeriodNs.load(std::memory_order_relaxed);
+            if (output != m_OutputTicks.load(std::memory_order_acquire)) feedback.captureFixedPeriodNs = 0;
+            const uint64_t before = LiGetMicroseconds();
+            const uint64_t now = CVGetCurrentHostTime();
+            const uint64_t after = LiGetMicroseconds();
+            m_Timing.enqueued(feedback, reinterpret_cast<uintptr_t>(pixBuf), output, now,
+                              CVGetHostClockFrequency(), before, after);
+            observer(feedback);
+        }
     }}
 
     virtual bool initialize(PDECODER_PARAMETERS params) override
@@ -389,11 +447,11 @@ public:
 
             [contentView addSubview: m_StreamView];
 
-            if (params->enableVsync) {
-                if (!initializeVsyncCallback(&info)) {
-                    return false;
-                }
-            }
+            m_WaitForVsync = params->enableVsync;
+            // Without V-Sync, observe output targets only. Do not introduce
+            // an admission wait or fail playback if timing is unavailable.
+            if ((m_WaitForVsync || captureTimingRequested()) &&
+                    !initializeVsyncCallback(&info) && m_WaitForVsync) return false;
         }
 
         return true;
@@ -482,6 +540,13 @@ private:
     dispatch_block_t m_OverlayUpdateBlocks[Overlay::OverlayMax];
     NSTextField* m_OverlayTextFields[Overlay::OverlayMax];
     CVDisplayLinkRef m_DisplayLink;
+    bool m_WaitForVsync = false, m_ScreenKnown = false;
+    std::atomic<uint64_t> m_OutputTicks{0}, m_RefreshPeriodNs{0};
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140400
+    unsigned m_SlowLayerReads = 0;
+#endif
+    uint64_t m_SubmissionId = 0;
+    SampleLayerTiming m_Timing;
     int m_LastColorSpace;
     CGColorSpaceRef m_ColorSpace;
     SDL_mutex* m_VsyncMutex;

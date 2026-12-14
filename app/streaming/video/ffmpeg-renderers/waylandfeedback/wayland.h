@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../ivrrframepresenter.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -22,12 +23,46 @@ struct Feedback {
     Outcome outcome = Outcome::Unavailable;
     Quality quality = Quality::Unavailable;
 };
+// Returns true for a usable display report or a reset. A paint callback
+// alone is not presentation evidence.
+bool applyWaylandFeedback(const Feedback& sample, VrrPresentFeedback& feedback);
+
 // All proxies live on a private event queue. Only the render thread dispatches
 // callbacks after initialization; SDL retains ownership of the display/surface.
 class WaylandFeedback {
 public:
     ~WaylandFeedback();
     bool initialize(SDL_Window* window);
+    bool initializeDesktop(SDL_Window* window);
+    template<class Swap, class Observer>
+    void swapWithFeedback(Swap swap, const Observer& observer)
+    {
+        if (!observer) {
+            swap();
+            return;
+        }
+        VrrPresentFeedback result;
+        result.nativeBackendValid = true;
+        result.nativeBackend = m_Initialized ? VrrNativePresentationBackend::Wayland :
+                                              VrrNativePresentationBackend::BufferedRenderer;
+        result.submissionId = ++m_SwapId;
+        if (m_Initialized) request(result.submissionId);
+        SDL_ClearError();
+        result.submissionTimeUs = LiGetMicroseconds();
+        swap();
+        // SDL2 swap calls return void. An error invalidates the pending
+        // request so a later commit cannot inherit this frame's identity.
+        if (*SDL_GetError()) {
+            clear();
+            result.captureTimingDiscontinuity = true;
+        }
+        else {
+            result.presented = result.submissionTimeValid = result.submissionIdValid = true;
+            Feedback sample;
+            while (m_Initialized && poll(sample) && !applyWaylandFeedback(sample, result)) {}
+        }
+        observer(result);
+    }
     bool initialize(wl_display* display, wl_surface* surface);
     void request(uint64_t id, bool trackPaint = false);
     void clear();
@@ -56,6 +91,8 @@ private:
     static void frameDone(void*, wl_callback*, uint32_t);
     void finish(Pending* pending, Feedback result);
     void pump();
+    bool m_Initialized = false;
+    uint64_t m_SwapId = 0;
     wl_display* m_Display = nullptr;
     wl_surface* m_Surface = nullptr;
     wl_surface* m_SurfaceWrapper = nullptr;

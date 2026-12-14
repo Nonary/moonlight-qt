@@ -716,6 +716,7 @@ int VrrPacingWorker::run()
         presentRequest.repairSequence = uint32_t(frame.frameNumber());
         presentRequest.repairPhase = repair.phase;
         presentRequest.captureStartHostUs = frame.captureStartHostUs();
+        presentRequest.decoderOutputUs = frame.decoderOutputUs();
         presentRequest.latchedPresentation = decision.latchedPresentation;
         presentRequest.collectDiagnostics = m_DeepTraceEnabled;
         if (m_NativeScheduledPresentation) presentRequest.displayTargetUs = decision.targetUs;
@@ -1097,7 +1098,7 @@ int VrrPacingWorker::run()
                 telemetry.renderWaitOvershootUs,
                 targetWait.schedulerDelayUs, targetWait.schedulerDelayValid);
         }
-        if (m_Telemetry) m_Presenter->collectCaptureEstimate(feedback);
+        if (m_Telemetry && !m_Telemetry->localDisplayTiming()) m_Presenter->collectCaptureEstimate(feedback);
         recordSubmission(frame, decision, feedback, telemetry.presentStartUs,
                          telemetry.presentEndUs,
                          telemetry);
@@ -1596,23 +1597,18 @@ void VrrPacingWorker::recordSubmission(
 
     // Buffered renderers supply their native capture observations through renderFrameWithCaptureTiming().
     if (m_Telemetry != nullptr && !m_Presenter->readsSourceOnlyAtPresent()) {
-        Overlay::TimingGraphInput event;
-        event.backend = feedback.nativeBackendValid ? uint32_t(feedback.nativeBackend) : 0;
-        event.submitted = observation.submitted && feedback.submissionTimeValid;
-        event.idValid = observation.idValid;
-        event.submissionId = observation.id;
-        event.submissionUs = feedback.submissionTimeUs;
-        // This input goes only to the capture HUD. Predictions can be a little
-        // ahead of the poll; the HUD waits until the estimated time has passed.
-        event.displayValid = observation.sampleValid && !feedback.captureDisplayIsNested &&
-            (observation.timeKind == Vrr13::PresentationTimeKind::DisplayEstimate ||
-             (observation.timeKind == Vrr13::PresentationTimeKind::DisplayEvent &&
-              observation.sampleTime <= observation.observed));
-        event.displayId = observation.sampleId;
-        event.displayUs = observation.sampleTime;
-        if (feedback.captureTimingDiscontinuity) m_Telemetry->resetCaptureLatency();
-        m_Telemetry->recordCapturePresentation(event, frame.captureStartHostUs(), observation.uncertainty,
-                                               observation.timeKind);
+        if (m_Telemetry->localDisplayTiming() && m_NativeScheduledPresentation &&
+                feedback.nativeBackend == VrrNativePresentationBackend::Vulkan) {
+            // Newly enabled Gamescope estimates for older hosts belong only to
+            // the HUD. Do not feed them to the controller, trace or graph.
+            auto capture = feedback;
+            m_Presenter->collectCaptureEstimate(capture);
+            m_Telemetry->recordCapturePresentation(capture, 0, frame.decoderOutputUs(), operationEndUs);
+        }
+        else {
+            m_Telemetry->recordCapturePresentation(feedback, frame.captureStartHostUs(),
+                                                   frame.decoderOutputUs(), operationEndUs);
+        }
     }
 }
 

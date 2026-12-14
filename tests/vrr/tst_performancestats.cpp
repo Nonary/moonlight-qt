@@ -17,28 +17,44 @@ int main(int argc, char** argv)
     assert(formatVrr(0, 0, std::nullopt, 0) ==
            "Adaptive buffer: 0.00 ms\nPacing score: collecting | Goal: N/A\n");
 
-    const auto fallback = estimateLatencyToPresent(1.8, 3, 7.04, 2.78, 4.55);
-    assert(!estimateLatencyToPresent(1.8, 0, 7.04, 2.78, 4.55));
-    assert(!estimateLatencyToPresent(0, 3, 7.04, 2.78, 4.55));
-
     CaptureLatencyStats capture;
     using Vrr13::PresentationTimeKind;
-    assert(formatGlassToGlass(capture) == "Glass to Glass Latency (estimate): N/A\n");
-    assert(formatGlassToGlass(capture, fallback) ==
-           "Glass to Glass Latency (estimate): 17.67 ms (to Present)\n");
+    const auto fallback = estimatePipelineLatency(capture, 1.8, 3, 7.04, 2.78, 4.55);
+    assert(!estimatePipelineLatency(capture, 1.8, 0, 7.04, 2.78, 4.55));
+    assert(!estimatePipelineLatency(capture, 0, 3, 7.04, 2.78, 4.55));
+    assert(formatCaptureLatency(capture) == "Capture to display: N/A\n");
+    assert(formatCaptureLatency(capture, fallback) == "Pipeline to handoff only: estimated mean 17.67 ms\n");
     capture.valid = true;
     capture.medianUs = 11300;
     capture.p95Us = 14200;
     capture.uncertaintyUs = 401;
-    assert(formatGlassToGlass(capture, fallback) ==
-           "Glass to Glass Latency (estimate): 17.67 ms (to Present)\n");
+    assert(formatCaptureLatency(capture, fallback) ==
+           "Capture to submit only: median 11.3 | p95 14.2 ms (clock \xC2\xB1" "0.5 ms)\n");
     capture.displayKind = PresentationTimeKind::DisplayEvent;
-    const auto glassToGlass = formatGlassToGlass(capture, fallback);
-    assert(glassToGlass == "Glass to Glass Latency (estimate): 11.3 / 14.2 / \xC2\xB1" "0.5 ms\n");
+    const auto display = formatCaptureLatency(capture, fallback);
+    assert(display == "Capture to OS display: median 11.3 | p95 14.2 ms (clock \xC2\xB1" "0.5 ms)\n");
     capture.displayKind = PresentationTimeKind::DisplayEstimate;
-    assert(formatGlassToGlass(capture, fallback) == glassToGlass);
+    assert(formatCaptureLatency(capture, fallback) ==
+           "Capture to display (est.): median 11.3 | p95 14.2 ms (clock \xC2\xB1" "0.5 ms)\n");
+    capture.backend = VrrNativePresentationBackend::Vulkan;
+    assert(formatCaptureLatency(capture).find("Gamescope est.") != std::string::npos);
+    capture.backend = VrrNativePresentationBackend::SampleLayer;
+    assert(formatCaptureLatency(capture).find("video layer (est.)") != std::string::npos);
+    capture.backend = VrrNativePresentationBackend::Dxgi;
+    capture.displayed = 2;
+    capture.eligible = 3;
+    capture.displayWindow = {8155, 12001, 10900, 17660, true};
+    assert(formatCaptureLatency(capture) ==
+           "Capture to display (DXGI est.): median 11.3 | p95 14.2 ms\n");
+    assert(formatCaptureLatency(capture, fallback, true) ==
+           "Capture to display (DXGI est.): median 11.3 [8.1-12.1] | p95 14.2 [10.9-17.7] ms (2/3 matched)\n");
+    capture.meanUs = 7000;
+    capture.fromDecoderOutput = true;
+    const auto local = estimatePipelineLatency(capture, 1.8, 3, 7.04, 2.78, 4.55);
+    assert(formatCaptureLatency(capture, local) == "Pipeline to display (DXGI est.): estimated mean 20.12 ms\n");
+    assert(formatCaptureLatency(capture) == "Capture to display: N/A\n");
     if (argc > 1 && std::string(argv[1]) == "--fixture") {
-        std::cout << buffer << glassToGlass;
+        std::cout << buffer << display;
         return 0;
     }
 

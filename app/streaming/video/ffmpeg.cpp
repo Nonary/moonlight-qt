@@ -1250,17 +1250,17 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
     if (length <= 0) return;
     const auto capture = m_Pacer && captureTimingRequested() ?
         m_Pacer->captureLatencyStats() : CaptureLatencyStats{};
-    std::optional<double> latencyToPresent;
+    std::optional<PerformanceStats::PipelineLatency> pipelineMs;
     if (stats.framesWithHostProcessingLatency && stats.receivedFrames &&
             stats.decodedFrames && stats.renderedFrames) {
-        latencyToPresent = PerformanceStats::estimateLatencyToPresent(
+        pipelineMs = PerformanceStats::estimatePipelineLatency(capture,
             stats.totalHostProcessingLatency / (stats.framesWithHostProcessingLatency * 10.0),
             stats.lastRtt,
             stats.totalReassemblyTimeUs / (stats.receivedFrames * 1000.0),
             (stats.totalDecodeTimeUs + stats.totalDecodeHoldTimeUs) / (stats.decodedFrames * 1000.0),
             stats.totalClientProcessingTimeUs / (stats.renderedFrames * 1000.0));
     }
-    const auto footer = PerformanceStats::formatGlassToGlass(capture, latencyToPresent);
+    const auto footer = PerformanceStats::formatCaptureLatency(capture, pipelineMs, detailed);
     const int footerLength = static_cast<int>(footer.size());
     if (footerLength >= length) {
         stringifyVideoStatsBody(stats, output, length, detailed);
