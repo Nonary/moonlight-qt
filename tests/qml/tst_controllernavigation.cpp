@@ -1792,7 +1792,12 @@ private slots:
         QVERIFY(root->property("toolbarFocused").toBool());
         settleLayout(engine, root);
         auto* footerConfirm = visualItem(root->contentItem(), "footerHint_confirm"); QVERIFY(footerConfirm);
-        QVERIFY(footerConfirm->isVisible() && footerConfirm->width() > 0);
+        auto* footerBack = visualItem(root->contentItem(), "footerHint_back"); QVERIFY(footerBack);
+        // On Qt 6.2 Select becomes visible before the footer layout moves Back
+        // out of its old slot. Wait for separate hit targets before clicking.
+        QTRY_VERIFY(footerConfirm->isVisible() && !footerConfirm->boundingRect().isEmpty());
+        QTRY_VERIFY(!footerConfirm->mapRectToItem(footerBack, footerConfirm->boundingRect())
+                         .intersects(footerBack->boundingRect()));
         bool selectHint = false;
         for (auto* item : footerConfirm->findChildren<QQuickItem*>())
             if (item->property("text").toString() == "Select") selectHint = true;
@@ -2589,6 +2594,8 @@ ApplicationWindow {
         if (!returnedToMenu) QTest::qFail("Controller Left did not return to the Settings category menu", __FILE__, __LINE__);
     }
     void shellHostLibrarySettingsAndSmallWindow() {
+        // This case restores focus to All games, even when an earlier case exited with recent games.
+        QSettings().remove("ui/recentApps/host-one");
         QQmlApplicationEngine engine;
         engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
         const auto directory=QUrl::fromLocalFile(QStringLiteral(CONSOLE_GUI_PATH)+"/");

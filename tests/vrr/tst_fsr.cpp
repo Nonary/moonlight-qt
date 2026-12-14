@@ -1,6 +1,5 @@
 // Exercise the same resources and video pass as D3D11VA without a window.
-#undef NDEBUG
-#include <cassert>
+#include "assertions.h"
 #include <cstdio>
 #include <initializer_list>
 #include "../../app/streaming/video/ffmpeg-renderers/fsr/d3d11repair.h"
