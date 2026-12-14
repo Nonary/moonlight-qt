@@ -20,11 +20,11 @@ ROOT = Path(__file__).resolve().parents[2]
 class MacosBonjourVerificationTests(unittest.TestCase):
     def test_packaged_service_is_required_when_source_declares_bonjour(self):
         workflow = (ROOT / '.github/workflows/build-win-mac.yml').read_text()
-        step = workflow.split('      - name: Verify nightly universal macOS DMG\n', 1)[1]
-        step = step.split('\n      - name:', 1)[0]
-        match = re.search(r"^          python3 - [^\n]* <<'PY'\n.*?^          PY$", step, re.M | re.S)
-        self.assertIsNotNone(match)
-        command = textwrap.dedent(match[0])
+        # Match the actual source-to-bundle check independently of the step's display name.
+        checks = re.findall(r"""^          python3 - app/Info\.plist "\$app/Contents/Info\.plist" <<'PY'\n.*?^          PY$""",
+                            workflow, re.M | re.S)
+        self.assertEqual(len(checks), 1, "Expected one packaged Info.plist verification command")
+        command = textwrap.dedent(checks[0])
 
         key = 'NSBonjourServices'
         service = '_nvstream._tcp'

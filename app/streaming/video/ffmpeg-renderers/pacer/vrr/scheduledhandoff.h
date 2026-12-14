@@ -51,7 +51,7 @@ public:
     {
         if (!submitted || display < submitted || display <= m_LastFlip) return;
         if (!m_LastFlip || display - m_LastFlip >= StaleUs) *this = {};
-        const auto earlyUs = target - std::min(target, display);
+        const auto earlyUs = target - (std::min)(target, display);
         if (m_Early < 3) {
             m_Early = earlyUs > 1000 ? m_Early + 1 : 0;
         }
@@ -84,28 +84,28 @@ public:
             !period || target <= now || target - now > HorizonUs || queue >= stream) return {};
         const auto lead = leadUs(period);
         const auto room = target - now;
-        auto wait = room - std::min(room, lead);
-        const auto margin = stream - std::min(stream, period);
+        auto wait = room - (std::min)(room, lead);
+        const auto margin = stream - (std::min)(stream, period);
         if (m_StillEarly && lastSubmit && lastSubmit <= now && margin && margin <= lead / 2 &&
             gap && gap <= period + lead) {
-            const auto reserve = lead - std::min(margin, lead / 4);
+            const auto reserve = lead - (std::min)(margin, lead / 4);
             const int64_t limit = int64_t(margin / 8);
             const auto adjustment = lastSubmit == m_Submit ? std::clamp(m_AdjustUs, -limit, limit) : 0;
             const auto spacing = uint64_t(int64_t(stream) + adjustment);
             const auto elapsed = now - lastSubmit;
             if (elapsed < spacing && room > reserve)
-                wait = std::max(wait, std::min(spacing - elapsed, room - reserve));
+                wait = (std::max)(wait, (std::min)(spacing - elapsed, room - reserve));
         }
         // Only four consecutive slower source gaps can extend the cap. A
         // backlog of one requested frame always bypasses the hold.
-        const auto cap = shortest >= stream + stream / 4 ? std::min(shortest, 2 * stream) : stream;
-        wait = std::min(wait, cap - queue);
+        const auto cap = shortest >= stream + stream / 4 ? (std::min)(shortest, 2 * stream) : stream;
+        wait = (std::min)(wait, cap - queue);
         if (!wait) return {};
         const bool tight = (target > m_LastFlip && target - m_LastFlip <= period + lead) ||
                            (gap && gap <= period + lead);
         const auto tail = m_StillEarly ? std::min<uint64_t>(1000, period / 10) :
                                          std::min<uint64_t>(500, period / 16);
-        return {now + wait, tight ? std::min(wait, tail) : 0};
+        return {now + wait, tight ? (std::min)(wait, tail) : 0};
     }
 
     Wait repairWait(uint64_t target, uint64_t now, uint64_t period, uint64_t stream,
@@ -119,7 +119,7 @@ public:
         auto hold = plan(target, now, period, interval, charge, lastSubmit, gap, shortest);
         const auto lead = leadUs(period);
         if (!hold.releaseUs || now - received >= RepairAgeUs - lead) return {};
-        auto wait = std::min({hold.releaseUs - now, interval - charge, RepairAgeUs - lead - (now - received)});
+        auto wait = (std::min)({hold.releaseUs - now, interval - charge, RepairAgeUs - lead - (now - received)});
         const auto elapsed = now - m_LastFlip + wait;
         const auto limit = 2 * period - lead;
         // Advance an isolated slow submission only on a qualified early-flip
@@ -127,10 +127,10 @@ public:
         if (m_StillEarly && lastSubmit == m_Submit && m_Gaps[2] && elapsed > limit &&
                 elapsed <= 2 * period + 2 * lead &&
                 (m_Gaps[0] < limit) + (m_Gaps[1] < limit) + (m_Gaps[2] < limit) >= 2)
-            wait -= std::min({wait, lead, elapsed - limit + lead / 4});
+            wait -= (std::min)({wait, lead, elapsed - limit + lead / 4});
         if (!wait) return {};
         const auto tail = hold.fineUs ? hold.fineUs : std::min<uint64_t>(500, period / 16);
-        return {now + wait, std::min(wait, tail)};
+        return {now + wait, (std::min)(wait, tail)};
     }
 
 private:
