@@ -42,7 +42,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.build_macos && '["windows-2025", "macos-26"]' || '["windows-2025"]') }}
+        # The hosted ARM64 pool can time out before checkout. The DMG is
+        # still built and verified for both x86_64 and arm64 on Intel.
+        os: ${{ fromJSON(inputs.build_macos && '["windows-2025", "macos-26-intel"]' || '["windows-2025"]') }}
         qt_version: ['6.11.1']
 
     runs-on: ${{ matrix.os }}
@@ -327,7 +329,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build/tests-macos
-          (cd build/tests-macos && qmake ../../tests/tests.pro CONFIG+=tests CONFIG+=release QMAKE_APPLE_DEVICE_ARCHS=arm64 && make -j2)
+          (cd build/tests-macos && qmake ../../tests/tests.pro CONFIG+=tests CONFIG+=release QMAKE_APPLE_DEVICE_ARCHS="$(uname -m)" && make -j2)
           build/tests-macos/vrr/tst_vrrtimingcontroller
           build/tests-macos/vrr/tst_vrrratepolicy
           build/tests-macos/vrr/tst_vrrreplayconfig
