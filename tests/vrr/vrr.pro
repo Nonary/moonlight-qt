@@ -21,6 +21,8 @@ compositionpresentpolicy.file = $$PWD/compositionpresentpolicy.pro
 SUBDIRS += compositionpresentpolicy
 
 win32 {
+    fsr.file = $$PWD/fsr.pro
+    SUBDIRS += fsr
     compositionprobe.file = $$PWD/compositionprobe.pro
     SUBDIRS += compositionprobe
 }

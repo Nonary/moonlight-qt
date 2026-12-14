@@ -2250,6 +2250,18 @@ ApplicationWindow {
         QTest::keyClick(root, Qt::Key_Space);
         QTRY_COMPARE(prefs->smoothVrrFrameTiming, !smoothing);
         prefs->setProperty("smoothVrrFrameTiming", smoothing);
+        auto* fsr = root->findChild<QQuickItem*>("fsrJudderRepairRow");
+        QVERIFY(fsr);
+#ifdef Q_OS_WIN
+        QVERIFY(fsr->isVisible());
+        const bool repair = prefs->fsrJudderRepair;
+        QVERIFY(QMetaObject::invokeMethod(fsr, "activateSetting"));
+        QTRY_COMPARE(prefs->fsrJudderRepair, !repair);
+        QCOMPARE(prefs->smoothVrrFrameTiming, smoothing);
+        prefs->setProperty("fsrJudderRepair", repair);
+#else
+        QVERIFY(!fsr->isVisible());
+#endif
         QVERIFY(!prefs->enableVsync);
         prefs->setProperty("enableVsync", vsyncBefore);
         auto* done = root->findChild<QQuickItem*>("desktopSettingsDone");

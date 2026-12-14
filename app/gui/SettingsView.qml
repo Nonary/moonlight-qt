@@ -1493,6 +1493,20 @@ FocusScope {
                     }
 
                     ConsoleCheckBox {
+                        objectName: "fsrJudderRepairRow"
+                        visible: Qt.platform.os === "windows"
+                        width: parent.width
+                        hoverEnabled: true
+                        text: qsTr("FSR Judder Repair")
+                        font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
+                        checked: StreamingPreferences.fsrJudderRepair
+                        onToggled: StreamingPreferences.fsrJudderRepair = checked
+                        ToolTip.delay: 1000
+                        ToolTip.visible: !settingsShell.desktopPreferences && hovered
+                        ToolTip.text: qsTr("On Windows with D3D11, VRR and V-Sync, smooths uneven game timing using AMD FSR 3. Uses the VRR interval tolerance. Requires refresh headroom. Allow one extra frame of latency. Fast motion may show artifacts. Applies on the next stream.")
+                    }
+
+                    ConsoleCheckBox {
                         width: parent.width
                         hoverEnabled: true
                         objectName: "belowRefreshPreset"

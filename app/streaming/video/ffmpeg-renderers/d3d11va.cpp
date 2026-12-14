@@ -311,6 +311,9 @@ D3D11VARenderer::~D3D11VARenderer()
         texture.Reset();
     }
 
+    if (m_RepairMarginUs)
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "FSR Judder Repair: %u reconstructed pictures", m_RepairPasses);
+    m_Repair = {};
     m_OverlayPixelShader.Reset();
 
     m_OverlayBlendState.Reset();
@@ -1008,6 +1011,16 @@ bool D3D11VARenderer::initialize(PDECODER_PARAMETERS params)
 
     if (!setupRenderingResources()) {
         return false;
+    }
+
+    if (params->fsrJudderRepair && !params->testOnly) {
+        if (params->vrrDisplay && params->enableVsync && m_CompositionPresenter.active() &&
+                m_Repair.initialize(m_RenderDevice.Get())) {
+            m_RepairMarginUs = m_DisplayWidth > 1920 || m_DisplayHeight > 1080 ? 4000 : 2000;
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "FSR Judder Repair active on scheduled VRR");
+        }
+        else SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                         "FSR Judder Repair unavailable, using ordinary frame pacing");
     }
 
     return true;
@@ -2622,8 +2635,8 @@ void D3D11VARenderer::queueRenderDeviceReset()
     SDL_PushEvent(&event);
 }
 
-bool D3D11VARenderer::prepareFrameForPresent(AVFrame* frame,
-                                             uint64_t decodeBoundary)
+bool D3D11VARenderer::prepareFrameForPresent(AVFrame* frame, uint64_t decodeBoundary,
+                                             const VrrPresentRequest* request, VrrPrepareResult* result)
 {
     if (frame == nullptr || m_RenderDeviceContext == nullptr ||
             m_RenderTargetView == nullptr || m_SwapChain == nullptr) {
@@ -2653,6 +2666,14 @@ bool D3D11VARenderer::prepareFrameForPresent(AVFrame* frame,
     if (!renderVideo(frame, decodeBoundary)) {
         m_RenderDeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
         return false;
+    }
+    if (m_RepairMarginUs && request && result && request->retainOriginal) {
+        const uint64_t now = LiGetMicroseconds();
+        const unsigned margin = m_DisplayWidth > 1920 || m_DisplayHeight > 1080 ? 4000 : 2000;
+        const float phase = request->displayTargetUs >= now + margin ? request->repairPhase : 0;
+        result->reconstructed = m_Repair.draw(m_RenderDeviceContext.Get(), m_RenderTargetView.Get(),
+                                              request->repairSequence, phase);
+        if (result->reconstructed) ++m_RepairPasses;
     }
     for (int i = 0; i < Overlay::OverlayMax; i++) {
         renderOverlay((Overlay::OverlayType)i);
@@ -3025,6 +3046,12 @@ VrrFallbackReason D3D11VARenderer::checkSupport() const
 VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame,
                                                uint64_t decodeBoundary)
 {
+    return prepareFrame(frame, decodeBoundary, {});
+}
+
+VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame, uint64_t decodeBoundary,
+                                               const VrrPresentRequest& request)
+{
     VrrPrepareResult result;
     if (m_VrrSuspended || frame == nullptr) {
         return result;
@@ -3080,7 +3107,7 @@ VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame,
         return result;
     }
 
-    if (!prepareFrameForPresent(frame, decodeBoundary)) {
+    if (!prepareFrameForPresent(frame, decodeBoundary, &request, &result)) {
         releasePreparedVrrFrame();
         return result;
     }
@@ -4101,6 +4128,7 @@ bool D3D11VARenderer::setupRenderingResources()
 
 bool D3D11VARenderer::setupSwapchainDependentResources()
 {
+    m_Repair.resetHistory();
     HRESULT hr;
 
     // Create our render target view
@@ -4331,5 +4359,6 @@ QString D3D11VARenderer::getCalibrationIdentity()
         .arg(driver.QuadPart).arg(m_DecodeDevice == m_RenderDevice)
         .arg(m_CompositionPresenter.active() ? "composition" : "dxgi")
         .arg(1).arg(m_CompositionPresenter.active() ? 1 : 0) +
-        (m_DxgiWaitableActive ? QString("|waitable=2") : QString());
+        (m_DxgiWaitableActive ? QString("|waitable=2") : QString()) +
+        (m_RepairMarginUs ? QString("|fsr-judder=1") : QString());
 }

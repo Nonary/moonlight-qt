@@ -5,9 +5,11 @@ refresh slots (`fix/fixed-refresh-slots`, 2026-11-30). Every Moonlight-owned
 decoded frame enters the adaptive buffer through one controller. V-Sync and
 the VRR setting decide how it meets the display. With V-Sync and the VRR
 setting on a display with refresh headroom, the session presents for variable
-refresh exactly as `e77ff437` did: same presenter selection, latch and
+refresh with the usual presenter selection, latch and
 synchronization classification, borderless window, calibration identity and
-startup reserve. With V-Sync on any other display, presentation is on fixed
+startup reserve by default. Windows FSR Judder Repair has its own calibration
+identity and can adjust scheduled deadlines (section 10.5). With V-Sync on
+any other display, presentation is on fixed
 refreshes and the controller plans whole refreshes (section 9.1). V-Sync off
 presents at the buffered source deadline. The VRR setting also selects the
 below-refresh maximum FPS preset. Ultra Low Latency requests a qualified native
@@ -778,6 +780,12 @@ presentation floor. With 8.0 ms covered and readiness at 8.6 ms, the observer
 sees a 0.6 ms miss before applying tolerance.
 
 The buffer uses the rolling Pacing score shown with the timing target.
+For a scheduled FSR repair slot, the intended interval for that adjacent
+pair is the predicted period. The observed handoff is still the later of
+the accepted native deadline and the actual submission. A pushed deadline
+or a late enqueue can lose points even when the shader runs. A skipped
+shader pass keeps the schedule. Ordinary intervals use the source timeline
+as before. Neither case overwrites RTP or the separate delivery observations.
 The observer accumulates closed buckets and caches the still-active tail of
 the preceding time block. This avoids scanning five minutes of history on
 ordinary frames. For weighted comparisons close to the control threshold it
@@ -1634,6 +1642,43 @@ completed capture in the canonical trace roots (`20260926-131302-979`) remains
 exploratory: old and new replay both exit 3 with identical fidelity results
 (6,622 exact targets and tear classifications, 6,621 exact submissions). This
 change has not been validated in a new live gameplay stream.
+
+### 10.5 FSR Judder Repair
+
+On Windows, **Settings → FSR Judder Repair** is independent of Frame Pacing,
+off by default and read at the next connection. Allow an extra frame of
+latency. This port of Moonlight 7 core-repair 0.3.2 and Core VRR 1.6.0
+uses the existing M6 worker and D3D11 Composition presenter. It requires
+VRR, V-Sync and native scheduled presentation. Other paths keep their
+usual behavior. The renderer advertises support only after shader setup
+succeeds.
+
+[`judderclock.h`](app/streaming/video/ffmpeg-renderers/pacer/vrr/judderclock.h)
+fits the previous 12–32 original RTP timestamps, with a shorter fit for
+changing rates. A stable 40–125 FPS source must have at least one third of
+a display interval of headroom. On a 120 Hz panel a 60 FPS game in a 116 FPS
+stream can qualify, while actual 116 FPS playback stays on ordinary VRR.
+Packet completion and decode service estimate readiness in the worker's
+`LiGetMicroseconds` clock. Gaps, lost continuity, transfer changes and
+restarts discard history. The controller accepts at most one future slot
+per frame. The worker retains its existing post-enqueue wait.
+
+The VRR interval tolerance gates motion correction. The
+[video shader](app/streaming/video/ffmpeg-renderers/fsr/video.hlsl) uses
+a video motion field and the [AMD FSR 3 interpolation pass](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h)
+for late pictures. Early ones can project forward by up to a quarter of
+the observed motion. Both references are real pre-overlay pictures.
+Missing references, packet loss, extreme phases and less than 2 ms of
+remaining time (4 ms above 1080p) skip correction. No additional frame
+is presented. Fast motion and game UI can show artifacts.
+
+The optional trace columns `fsr_target_us`, `fsr_period_us` and
+`fsr_reconstructed` distinguish accepted schedules from reconstruction
+dispatches. A dispatch may leave individual pixels untouched. Reconstructed
+pictures omit the capture timestamp. Replay consumes recorded slots and
+cannot infer new GPU costs or physical display timing. The Windows
+`tst_fsr` test reads back 8-bit and 10-bit WARP output. The controller and
+worker suites cover interval scoring, late submissions and skipped passes.
 
 ## 11. Other presentation paths
 

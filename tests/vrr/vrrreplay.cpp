@@ -13359,10 +13359,18 @@ int main(int argc, char* argv[])
             simulatedController->rebase();
             ++metrics.capturedRebaseEventsReplayed;
         }
-        const VrrTimingDecision referenceDecision =
-            referenceController->schedule(frame, decisionUs);
-        const VrrTimingDecision simulatedDecision =
-            simulatedController->schedule(frame, simulatedDecisionUs);
+        VrrTimingDecision referenceDecision = referenceController->schedule(frame, decisionUs);
+        VrrTimingDecision simulatedDecision = simulatedController->schedule(frame, simulatedDecisionUs);
+        // Replay the admitted repair proposal as input. Older traces lack it.
+        if (traceContains("fsr_period_us")) {
+            const auto period = optionalUnsignedField(fields, traceColumn("fsr_period_us"));
+            const auto target = optionalUnsignedField(fields, traceColumn("fsr_target_us"));
+            if (period || target) {
+                if (!referenceController->applyJudderSlot(referenceDecision, decisionUs, target, period))
+                    ++metrics.invalidControllerLifecycleRows;
+                simulatedController->applyJudderSlot(simulatedDecision, simulatedDecisionUs, target, period);
+            }
+        }
         if (traceContains("trajectory_resync_dropped")) {
             const bool resyncDrop=optionalUnsignedField(fields,traceColumn("trajectory_resync_dropped"))!=0;
             const bool resyncDeferred=optionalUnsignedField(fields,traceColumn("trajectory_resync_deferred"))!=0;
