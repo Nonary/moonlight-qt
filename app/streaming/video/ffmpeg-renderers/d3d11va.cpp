@@ -312,7 +312,7 @@ D3D11VARenderer::~D3D11VARenderer()
     }
 
     if (m_RepairMarginUs)
-        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "FSR Judder Repair: %u reconstructed pictures", m_RepairPasses);
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "FSR Frame Smoothing: %u reconstructed pictures", m_RepairPasses);
     m_Repair = {};
     m_OverlayPixelShader.Reset();
 
@@ -1017,10 +1017,10 @@ bool D3D11VARenderer::initialize(PDECODER_PARAMETERS params)
         if (params->vrrDisplay && params->enableVsync && m_CompositionPresenter.active() &&
                 m_Repair.initialize(m_RenderDevice.Get())) {
             m_RepairMarginUs = m_DisplayWidth > 1920 || m_DisplayHeight > 1080 ? 4000 : 2000;
-            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "FSR Judder Repair active on scheduled VRR");
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "FSR Frame Smoothing active on scheduled VRR");
         }
         else SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                         "FSR Judder Repair unavailable, using ordinary frame pacing");
+                         "FSR Frame Smoothing unavailable, using ordinary frame pacing");
     }
 
     return true;

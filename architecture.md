@@ -7,7 +7,7 @@ the VRR setting decide how it meets the display. With V-Sync and the VRR
 setting on a display with refresh headroom, the session presents for variable
 refresh with the usual presenter selection, latch and
 synchronization classification, borderless window, calibration identity and
-startup reserve by default. Windows FSR Judder Repair has its own calibration
+startup reserve by default. Windows FSR Frame Smoothing has its own calibration
 identity and can adjust scheduled deadlines (section 10.5). With V-Sync on
 any other display, presentation is on fixed
 refreshes and the controller plans whole refreshes (section 9.1). V-Sync off
@@ -1668,9 +1668,9 @@ exploratory: old and new replay both exit 3 with identical fidelity results
 (6,622 exact targets and tear classifications, 6,621 exact submissions). This
 change has not been validated in a new live gameplay stream.
 
-### 10.5 FSR Judder Repair
+### 10.5 FSR Frame Smoothing
 
-On Windows, **Settings → FSR Judder Repair** is independent of Frame Pacing,
+On Windows, **Settings → FSR Frame Smoothing** is independent of Frame Pacing,
 off by default and read at the next connection. Allow an extra frame of
 latency. This port of Moonlight 7 core-repair 0.3.6 and Core VRR 1.6.2
 (M7 commit `6bcc2c8`)
@@ -2287,7 +2287,8 @@ the distance outside the range of those estimates, allowing a sustained rate
 change or ramp to carry through. At sequence boundaries a single available
 estimate suffices. The newest two intervals can be revised as evidence arrives.
 Errors use the Pacing score's tolerance and severity weighting. Host interval
-duration supplies the weight and the RTP clock ages the configured history.
+duration supplies the weight. The RTP clock ages a fixed 20-second Host pacing
+history, independent of the client playback and Pacing score history.
 Missing frame identities, repeated stamps and gaps of a second or more break
 the cadence fit. A backward clock jump starts a new history. This diagnostic
 reflects game and host capture timestamp variation. Packet arrival, decoding,
