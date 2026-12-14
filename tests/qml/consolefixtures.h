@@ -92,6 +92,7 @@ public:
     QList<int> ids = {1, 2, 3, 4, 5};
     QSet<int> hiddenIds;
     ConsoleSession* launchSession = nullptr;
+    QList<int> launchedAppIds;
     int runningAppId = 0;
     QHash<int, QUrl> artworkOverrides;
     bool sleepAvailable() const { return false; }
@@ -108,7 +109,8 @@ public:
         const int game = ids[row] - 1;
         const QStringList names={"Forza Horizon 5","Hollow Knight","No Man’s Sky","Control","Desktop"};
         const QStringList art={"fixture-racing.svg","fixture-hollow.svg","fixture-space.svg","fixture-control.svg","no_app_image.png"};
-        return {{"name",names[game]},{"appid",ids[row]},{"boxart",artworkOverrides.value(ids[row], QUrl("qrc:/res/"+art[game]))},
+        return {{"name", names.value(game, QString("Game %1").arg(ids[row]))}, {"appid",ids[row]},
+            {"boxart",artworkOverrides.value(ids[row], QUrl("qrc:/res/"+art.value(game, "no_app_image.png")))},
             {"running",ids[row] == runningAppId},{"hidden",hiddenIds.contains(ids[row])},{"directLaunch",false}};
     }
     Q_INVOKABLE void initialize(QObject*,int,bool) {}
@@ -116,7 +118,10 @@ public:
     Q_INVOKABLE int getDirectLaunchAppIndex() const { return -1; }
     Q_INVOKABLE int getRunningAppId() const { return runningAppId; }
     Q_INVOKABLE QString getRunningAppName() const { return get(indexOfApp(runningAppId)).value("name").toString(); }
-    Q_INVOKABLE ConsoleSession* createSessionForApp(int) { return launchSession; }
+    Q_INVOKABLE ConsoleSession* createSessionForApp(int row) {
+        if (launchSession) launchedAppIds.append(ids.at(row));
+        return launchSession;
+    }
     Q_INVOKABLE void requestHostSleep() {}
     Q_INVOKABLE void setAppHidden(int row,bool hidden) {
         if (row < 0 || row >= ids.size()) return;
@@ -128,8 +133,8 @@ public:
         if (row < 0) return;
         beginRemoveRows({}, row, row); ids.removeAt(row); endRemoveRows();
     }
-    void insertApp(int id) {
-        beginInsertRows({}, 0, 0); ids.prepend(id); endInsertRows();
+    void insertApp(int id, int row = 0) {
+        beginInsertRows({}, row, row); ids.insert(row, id); endInsertRows();
     }
     void refreshArtwork(int id) {
         const int row = ids.indexOf(id);

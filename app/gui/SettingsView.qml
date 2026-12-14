@@ -329,6 +329,20 @@ FocusScope {
                 visible: !searchField.text && !searchField.activeFocus
                 text: Qt.platform.os === "osx" ? "⌘F" : "Ctrl+F"; color: "#9ba4af"; font.pixelSize: 12
             }
+            ToolButton {
+                objectName: "clearSettingsSearch"
+                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                width: searchField.height; height: width
+                visible: searchField.text.length > 0
+                focusPolicy: Qt.NoFocus
+                text: "×"
+                font.pixelSize: 20
+                Accessible.name: qsTr("Clear search")
+                ToolTip.text: Accessible.name
+                ToolTip.visible: hovered
+                ToolTip.delay: 500
+                onClicked: { searchField.clear(); settingsShell.searchFocus() }
+            }
             onTextChanged: {
                 if (text.trim() && !settingsShell.catalog.length) settingsShell.buildSearchCatalog()
                 else if (!text.trim()) settingsShell.catalog = []
