@@ -1,4 +1,5 @@
 #include "pyrowavedecoder.h"
+#include "fsr/vulkanrepair.h"
 #include "vulkantiming.h"
 #include "pyrowaveplacebo.h"
 #include <chrono>
@@ -38,6 +39,9 @@ int main(int argc, char** argv)
     const bool aligned = std::getenv("PW_ALIGN_SUBMIT") != nullptr;
     const int sceneHold = std::getenv("PW_SCENE_HOLD") ? std::atoi(std::getenv("PW_SCENE_HOLD")) : 1;
     require(sceneHold >= 1 && sceneHold <= 12, "invalid scene hold count");
+    const bool fsr = std::getenv("PW_FSR") != nullptr;
+    const int fps = std::getenv("PW_FPS") ? std::atoi(std::getenv("PW_FPS")) : 116;
+    require(fps == 116 || fps == 120, "PW_FPS must be 116 or 120");
     bool wsi = std::getenv("PW_WSI");
     bool paced = wsi || std::getenv("PW_PACED");
     SDL_Window* window = nullptr;
@@ -107,6 +111,7 @@ int main(int argc, char** argv)
     std::mutex lock;
     {
         PyroWavePlaceboPool pool(instance, vk, lock);
+        VulkanJudderRepair repair;
         PyroWaveDecoder client;
         PyroWaveDecoder::Config config{};
         config.width = 3840;
@@ -121,7 +126,7 @@ int main(int argc, char** argv)
         for (int i = -12; i < frames; ++i) {
             if (i == 0) origin = Clock::now();
             if (i >= 0 && paced)
-                std::this_thread::sleep_until(origin + std::chrono::nanoseconds(1000000000LL * i / 116));
+                std::this_thread::sleep_until(origin + std::chrono::nanoseconds(1000000000LL * i / fps));
             if (wsi) SDL_PumpEvents();
             auto& encoded = !alternate.empty() && ((i + 12) / sceneHold) % 2 != 0 ? alternate : records;
             auto start = Clock::now();
@@ -157,11 +162,17 @@ int main(int argc, char** argv)
                                  out.repr.bits.color_depth, int(out.color.primaries), int(out.color.transfer));
                 if (i >= 0) require(out.color.transfer == PL_COLOR_TRC_PQ && out.repr.bits.color_depth >= 10, "HDR10 swapchain required");
             }
-            require(pl_render_image(renderer, &source, &out, &pl_render_fast_params), "HDR draw");
+            auto render = pl_render_fast_params;
+            if (fsr) {
+                repair.prepare(source, frame->buf[0], uint32_t(i + 12),
+                               i % 2 ? .75f : 1.25f, true, render);
+            }
+            require(pl_render_image(renderer, &source, &out, &render), "HDR draw");
+            if (fsr) require(repair.finish(true) == (i != -12), "FSR dispatch");
             if (wsi && aligned) {
                 pl_gpu_flush(vk->gpu);
                 if (i >= 0)
-                    std::this_thread::sleep_until(origin + std::chrono::nanoseconds(1000000000LL * i / 116 + 7500000));
+                    std::this_thread::sleep_until(origin + std::chrono::nanoseconds(1000000000LL * i / fps + 7500000));
             }
             if (wsi) {
                 timing.begin(i + 13);

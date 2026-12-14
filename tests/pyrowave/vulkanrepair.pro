@@ -1,0 +1,10 @@
+TEMPLATE = app
+TARGET = tst_vulkanrepair
+QT -= gui
+CONFIG += c++17 console link_pkgconfig testcase
+PKGCONFIG += libplacebo libavutil
+FSR = $$PWD/../../app/streaming/video/ffmpeg-renderers/fsr
+INCLUDEPATH += $$FSR
+SOURCES += $$PWD/tst_vulkanrepair.cpp $$FSR/vulkanrepair.cpp
+HEADERS += $$FSR/vulkanrepair.h
+RESOURCES += $$FSR/vulkan.qrc

@@ -1659,12 +1659,15 @@ void testGamescopePacesEarlySubmissions(int streamRateHz)
            "Gamescope must apply buffer even after the preceding frame's next refresh");
 }
 
-void testJudderRepairWorker()
+void testJudderRepairWorker(bool matched = false)
 {
     class Presenter : public NativeScheduledPresenter {
     public:
         unsigned judderRepairMarginUs() const override { return 2000; }
+        bool repairsAtDisplayCadence() const override { return matchedRate; }
+        bool matchedRate = false;
     } backend;
+    backend.matchedRate = matched;
     resetFakeClock();
     QTemporaryDir directory;
     const auto path = directory.filePath("repair.vrrtrace");
@@ -1675,7 +1678,7 @@ void testJudderRepairWorker()
     PacerTelemetry telemetry;
     std::array<TrackedFrameLifetime, 48> lifetimes;
     auto config = enabledConfig();
-    config.streamRateHz = 116;
+    config.streamRateHz = matched ? 120 : 116;
     config.timingOptions = {500, 9950, 60, 500};
     {
         FrozenTestClock clock;
@@ -1683,7 +1686,8 @@ void testJudderRepairWorker()
         VrrPacingWorker worker(&backend, config, &telemetry);
         expect(worker.start(), "repair worker must start");
         for (unsigned i = 0; i < lifetimes.size(); ++i) {
-            const auto ticks = (i + 1) * 1500 + (i % 2 ? 90 : -90);
+            const auto ticks = matched ? (i + 1) * 750 + (i % 2 ? 65 : 0) :
+                                         (i + 1) * 1500 + (i % 2 ? 90 : -90);
             const auto now = 1000000 + uint64_t(ticks) * 100 / 9;
             g_FrozenTestClockUs.store(now);
             auto input = makeTrackedPacedFrame(i + 1, ticks, now, lifetimes[i]);
@@ -1719,7 +1723,9 @@ void testJudderRepairWorker()
                "a shader skip must preserve the accepted native deadline");
         ++scheduled;
     }
-    expect(corrections > 0 && scheduled > 24, "worker must pass phases and score scheduled originals");
+    expect(corrections > 0, "worker must pass correction phases");
+    expect(matched ? scheduled == 0 : scheduled > 24,
+           "only scheduled repair can replace the native deadline");
 }
 
 void testNativeScheduledEnqueueCadenceAndLifecycle()
@@ -4848,6 +4854,7 @@ int main()
     runNamed("testShortAndAlreadyCompleteDecodeReadiness()", [&] { testShortAndAlreadyCompleteDecodeReadiness(); });
     runNamed("testTimestampedDecodeCompletion()", [&] { testTimestampedDecodeCompletion(); });
     runNamed("testJudderRepairWorker()", [&] { testJudderRepairWorker(); });
+    runNamed("testJudderRepairWorker(matched)", [&] { testJudderRepairWorker(true); });
     runNamed("testNativeScheduledEnqueueCadenceAndLifecycle()", [&] { testNativeScheduledEnqueueCadenceAndLifecycle(); });
     runNamed("testGamescopePacesEarlySubmissions(120)", [] { testGamescopePacesEarlySubmissions(120); });
     runNamed("testGamescopePacesEarlySubmissions(116)", [] { testGamescopePacesEarlySubmissions(116); });

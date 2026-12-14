@@ -2471,11 +2471,12 @@ bool FFmpegVideoDecoder::initializePyroWave(PDECODER_PARAMETERS params)
     config.tenBit = (params->videoFormat & VIDEO_FORMAT_MASK_10BIT) != 0;
 #ifndef Q_OS_WIN32
     config.vulkanPool = m_BackendRenderer->getPyroWaveVulkanPool();
-#ifdef Q_OS_DARWIN
-    // The Mac path requires shared GPU planes; a failed interop setup cannot
-    // silently turn a high-bandwidth GPU codec into CPU readback and upload.
+#if defined(Q_OS_DARWIN) || defined(Q_OS_LINUX)
+    // Live PyroWave needs shared planes. Reject an incompatible renderer
+    // during negotiation instead of reading back and uploading every frame.
     config.requireSharedOutput = true;
     if (config.vulkanPool == nullptr) {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "PyroWave requires shared Vulkan output");
         reset();
         return false;
     }

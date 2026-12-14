@@ -1971,6 +1971,17 @@ ApplicationWindow {
         auto* action = root->findChild<QQuickItem*>("pyrowaveCalibrationOpen");
         auto* page = root->findChild<QQuickItem*>("settingsCategories")->parentItem();
         QCOMPARE(page->property("desktopPreferences").toBool(), !controller);
+#ifdef Q_OS_LINUX
+        auto* repair = root->findChild<QQuickItem*>("fsrJudderRepairRow");
+        QVERIFY(repair);
+        QCOMPARE(repair->isVisible(), pyroWave);
+        if (pyroWave) {
+            const bool saved = prefs->fsrJudderRepair;
+            QVERIFY(QMetaObject::invokeMethod(repair, "activateSetting"));
+            QTRY_COMPARE(prefs->fsrJudderRepair, !saved);
+            prefs->setProperty("fsrJudderRepair", saved);
+        }
+#endif
         if (!pyroWave) {
             QVERIFY(!action->isVisible());
             return;

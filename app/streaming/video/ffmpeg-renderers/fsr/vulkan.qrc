@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/fsr">
+        <file>vulkan.glsl</file>
+        <file>ffx_frameinterpolation.h</file>
+    </qresource>
+</RCC>

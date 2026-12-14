@@ -1790,6 +1790,23 @@ cannot infer new GPU costs or physical display timing. The Windows
 `tst_fsr` test reads back 8-bit and 10-bit WARP output. The controller and
 worker suites cover interval scoring, late submissions and skipped passes.
 
+On Linux, the same preference is available for PyroWave. Vulkan playback
+with V-Sync and the native presenter uses the [video shader](app/streaming/video/ffmpeg-renderers/fsr/vulkan.glsl)
+through a libplacebo RGB hook. It searches the two original luma planes
+at tile resolution, checks the projected colors, then samples the shared
+planes with the input YUV matrix before output color mapping and overlays.
+The worker retains one original decoder slot during steady playback. A gap,
+suspension, transfer change or incompatible geometry prevents reuse.
+The optional ahead-of-schedule preparation thread skips these frames because
+it cannot yet know the correction phase.
+
+When the compositor owns cadence, refresh is fixed, the stream matches
+refresh or there is no native target, the shader can adjust motion while the
+ordinary worker retains its deadlines. These frames can have
+`fsr_reconstructed` with no FSR target. Timed VRR below refresh uses the
+scheduled repair clock and retains its original-picture fallback. The
+Linux `tst_vulkanrepair` test reads back a PQ pan, a cut and discontinuities.
+
 ## 11. Other presentation paths
 
 The shared presenter interface separates support checks, decode-boundary
@@ -2026,6 +2043,14 @@ and display interval score accept measured events only.
 Gamescope in Ultra Low Latency mode or at full refresh bounds its completion polling to 125 µs sleeps around
 the expected return, based on the previous retirement and the display period.
 Outside that window it can sleep up to 1 ms. Only a matching record opens the slot.
+
+Linux PyroWave playback requires a shared Vulkan device. An incompatible
+device fails the codec probe so negotiation can select a standard codec.
+Readback remains available to standalone diagnostics. At full refresh with
+compositor-paced FIFO, PyroWave renders directly to the admitted swapchain
+image, saving the full-size staging blit. Fixed-refresh Wayland retains its
+deferred target when Ultra Low Latency permits preparation before admission.
+The decode timeline and source retirement checks still apply.
 
 At full refresh on Wayland and Gamescope, and with Ultra Low Latency
 on Gamescope, FIFO sets the cadence and commits are

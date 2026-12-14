@@ -48,9 +48,14 @@ InterpolationSourceColor SampleTextureBilinear(FfxBoolean isCurrent, FfxFloat32x
     FfxFloat32x2 fReprojectedUv = fUv + fMotionVector * (isCurrent ? 2-2*phase : 2*phase);
     // The video adapter rejects the border before dispatching a pixel.
     // Hardware bilinear filtering therefore covers the entire footprint.
+#ifdef FFX_SAMPLE_VIDEO
+    // The Vulkan presenter samples the original YUV planes directly.
+    FfxFloat32x3 fColor = FFX_SAMPLE_VIDEO(isCurrent, fReprojectedUv);
+#else
     FfxFloat32x3 fColor = isCurrent ?
         following.SampleLevel(linearClamp, fReprojectedUv, 0).rgb :
         previous.SampleLevel(linearClamp, fReprojectedUv, 0).rgb;
+#endif
 
     result.fRaw               = fColor;
     result.fLinear            = RawRGBToLinear(fColor);
@@ -87,8 +92,21 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
     InterpolationSourceColor fPrevColorGame = SampleTextureBilinear(false, fUvInScreenSpace, +gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get in previous frame buffer, the color of interpolated pixel
     InterpolationSourceColor fCurrColorGame = SampleTextureBilinear(true, fUvInScreenSpace, -gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get color in current framebuffer, of color of interpolated pixel
 
+#ifdef FFX_SAMPLE_VIDEO
+    // Both motion fields come from the same video search. Reuse the
+    // reprojected samples for confidence and optical flow.
+    if (!videoMatch(fPrevColorGame.fRaw, fCurrColorGame.fRaw))
+    {
+        fInPaintingWeight = 1.0f;
+        fInterpolatedColor = fCurrColorGame.fRaw;
+        return;
+    }
+    InterpolationSourceColor fPrevColorOF = fPrevColorGame;
+    InterpolationSourceColor fCurrColorOF = fCurrColorGame;
+#else
     InterpolationSourceColor fPrevColorOF = SampleTextureBilinear(false, fUvInScreenSpace, +ofMv.fMotionVector * fUvLetterBoxScale, DisplaySize());
     InterpolationSourceColor fCurrColorOF = SampleTextureBilinear(true, fUvInScreenSpace, -ofMv.fMotionVector * fUvLetterBoxScale, DisplaySize());
+#endif
 
     FfxFloat32 fDisoccludedFactor = 0.0f;
 

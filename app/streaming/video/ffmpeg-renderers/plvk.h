@@ -86,6 +86,10 @@ public:
         return m_VrrDisplay ? supportsScheduledPresentation() : canLatchAdaptivePresent();
     }
     bool supportsScheduledPresentation() const override;
+#if defined(HAVE_PYROWAVE) && defined(Q_OS_LINUX)
+    unsigned judderRepairMarginUs() const override { return m_RepairMarginUs; }
+    bool repairsAtDisplayCadence() const override { return m_Repair != nullptr; }
+#endif
     VrrCompositorCadence compositorCadence() const override;
     bool waitForFrameAdmission() override;
     void collectCaptureEstimate(VrrPresentFeedback& feedback) override;
@@ -214,6 +218,11 @@ private:
     std::mutex m_CommandLock;
 #if defined(HAVE_PYROWAVE) && defined(Q_OS_LINUX)
     std::unique_ptr<PyroWavePlaceboPool> m_PyroWavePool;
+    std::unique_ptr<class VulkanJudderRepair> m_Repair;
+    unsigned m_RepairMarginUs = 0;
+    const VrrPresentRequest* m_RepairRequest = nullptr;
+    bool m_Reconstructed = false;
+    unsigned m_RepairPasses = 0;
 #endif
 
 #ifdef Q_OS_LINUX

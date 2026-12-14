@@ -1169,7 +1169,7 @@ FocusScope {
                     ToolTip.delay: 1000
                     ToolTip.timeout: 8000
                     ToolTip.visible: !settingsShell.desktopPreferences && hovered && slider.pyroWave
-                    ToolTip.text: qsTr("PyroWave is a GPU wavelet codec. It needs a wired connection with hundreds of Mbps to spare and a host with PyroWave support; other hosts fall back to H.264. On Linux, GPU readback and upload may limit frame rate.")
+                    ToolTip.text: qsTr("PyroWave is a GPU wavelet codec. It needs a wired connection with hundreds of Mbps to spare and a host with PyroWave support; other hosts fall back to H.264. Linux requires Vulkan support for shared decoder surfaces.")
                 }
                 }
 
@@ -1508,7 +1508,8 @@ FocusScope {
 
                     ConsoleCheckBox {
                         objectName: "fsrJudderRepairRow"
-                        visible: Qt.platform.os === "windows"
+                        visible: Qt.platform.os === "windows" ||
+                                 (Qt.platform.os === "linux" && SystemProperties.hasPyroWave && slider.pyroWave)
                         width: parent.width
                         hoverEnabled: true
                         text: qsTr("FSR Frame Smoothing")
@@ -1517,7 +1518,9 @@ FocusScope {
                         onToggled: StreamingPreferences.fsrJudderRepair = checked
                         ToolTip.delay: 1000
                         ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                        ToolTip.text: qsTr("Uses AMD FSR to help absorb microstuttering and judder in games with uneven frame pacing. Currently requires VRR, V-Sync, D3D11 and refresh headroom. Uses the VRR interval tolerance. Allow one extra frame of latency. Fast motion may show artifacts. Applies on the next stream.")
+                        ToolTip.text: Qt.platform.os === "linux" ?
+                            qsTr("Smooths uneven game motion in PyroWave streams with Vulkan and V-Sync. Uses the VRR interval tolerance. Fast motion may show artifacts. Applies on the next stream.") :
+                            qsTr("Uses AMD FSR to help absorb microstuttering and judder in games with uneven frame pacing. Currently requires VRR, V-Sync, D3D11 and refresh headroom. Uses the VRR interval tolerance. Allow one extra frame of latency. Fast motion may show artifacts. Applies on the next stream.")
                     }
 
                     ConsoleCheckBox {

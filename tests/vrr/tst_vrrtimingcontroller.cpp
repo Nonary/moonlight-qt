@@ -4807,6 +4807,25 @@ void testSourceRelativeCadenceDetection()
 // skip and a picture that was already stale before it reached the decoder.
 static void testJudderClock()
 {
+    // 120 Hz FIFO owns the deadline. Only change the phase of an otherwise
+    // eligible picture, including across RTP wrap. A gap drops the reference.
+    for (unsigned jitter : {0u, 65u}) {
+        Judder::RepairClock clock{};
+        unsigned early = 0, late = 0;
+        for (unsigned i = 1; i < 240; ++i) {
+            const uint32_t stamp = UINT32_MAX - 60000 + i * 750 + (i % 2 ? jitter : 0);
+            const uint64_t now = 2000000 + i * 8333;
+            PacedFrame frame(nullptr, i + (i >= 120), stamp, true, now);
+            frame.setDeliveryTimeline(now - 4000, now - 3000, now - 2800);
+            const auto slot = Judder::predict(&clock, frame, 1, now, now - 8333, 8333, 500, 0, true, true);
+            expect(!slot.target && !slot.period, "FIFO repair must not retime submissions");
+            if (i == 120) expect(!slot.phase && !slot.retain, "gap must discard repair history");
+            early += slot.phase > 1;
+            late += slot.phase > 0 && slot.phase < 1;
+        }
+        expect(jitter ? early > 50 && late > 50 : early + late == 0,
+               "matched FIFO repairs early and late motion only on uneven input");
+    }
     for (unsigned fps : {40u, 60u, 84u, 104u, 109u}) {
         Judder::RepairClock clock{};
         uint64_t previous = 0, enqueue = 0;

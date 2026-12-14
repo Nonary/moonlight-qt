@@ -25,6 +25,10 @@ win32:contains(QT_ARCH, x86_64) {
     d3d11.file = $$PWD/d3d11.pro
     SUBDIRS += d3d11
 }
+linux:packagesExist(libplacebo) {
+    vulkanrepair.file = $$PWD/vulkanrepair.pro
+    SUBDIRS += vulkanrepair
+}
 linux:contains(QT_ARCH, x86_64) {
     roundtrip.file = $$PWD/roundtrip.pro
     SUBDIRS += roundtrip

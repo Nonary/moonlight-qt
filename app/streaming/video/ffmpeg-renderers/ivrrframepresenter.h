@@ -437,6 +437,8 @@ public:
 
     virtual bool supportsScheduledPresentation() const { return false; }
     virtual unsigned judderRepairMarginUs() const { return 0; }
+    // A FIFO compositor can own the slots while the shader corrects motion.
+    virtual bool repairsAtDisplayCadence() const { return false; }
     virtual bool supportsUltraLowLatencyVrr() const { return false; }
     // Pre-launch query on the selected renderer and output. Playback rechecks its real window.
     virtual bool probeNativePresentation(bool /*allowTearing*/, bool /*borderless*/) { return false; }

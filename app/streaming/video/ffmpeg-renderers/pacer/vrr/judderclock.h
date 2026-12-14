@@ -197,7 +197,8 @@ static inline uint64_t repair_deadline(const RepairClock* clock, uint32_t phase,
 }
 
 inline RepairSlot predict(RepairClock* clock, const PacedFrame& frame, int transfer, uint64_t now,
-    uint64_t previous, uint32_t refresh, uint32_t threshold, uint32_t margin, bool allowShader = true)
+    uint64_t previous, uint32_t refresh, uint32_t threshold, uint32_t margin, bool allowShader = true,
+    bool displayCadence = false)
 {
     RepairSlot out { };
     const auto decoded = frame.decodeCompleteUs();
@@ -236,7 +237,9 @@ inline RepairSlot predict(RepairClock* clock, const PacedFrame& frame, int trans
         double slope = fit.period, prediction = fit.next;
         uint32_t short_span = last - clock->history[count - 6].rtp;
         // Keep 10% of a refresh interval free for catch-up (109 FPS at 120 Hz).
-        double rate_floor = refresh * 1.1 * 9 / 100;
+        // A compositor-owned FIFO needs no catch-up slot. Allow a matched
+        // source within 1% of refresh without changing its actual deadlines.
+        double rate_floor = refresh * (displayCadence ? .99 : 1.1) * 9 / 100;
         if (rate_floor < 720)
             rate_floor = 720;
         // RTP resolution is one tick. At a rate boundary, periodic jitter
@@ -262,11 +265,19 @@ inline RepairSlot predict(RepairClock* clock, const PacedFrame& frame, int trans
                 clock->recovering = 0;
             const uint32_t nominal = (uint32_t)(slope * 100 / 9 + .5);
             const int32_t offset = clock->target == previous ? (int32_t)(clock->phase - last) : 0;
-            uint32_t slot = repair_motion_slot(clock, fit, offset, gap, refresh);
+            uint32_t slot = repair_motion_slot(clock, fit, offset, gap,
+                                               displayCadence ? refresh * 9 / 10 : refresh);
             uint32_t error = gap > slot ? gap - slot : slot - gap;
             int needs_repair = error * 100 >= threshold * 9;
             bool candidate = allowShader && needs_repair && !frame.lostPackets() && !clock->lost;
             int reconstruct = candidate && slot * 2 >= gap && slot * 4 <= gap * 5;
+            if (displayCadence) {
+                // Motion only. Anchor every correction to the last real
+                // picture and keep the worker's existing submission time.
+                if (reconstruct && now - frame.reassembledUs() < Vrr13::ScheduledHandoff::RepairAgeUs)
+                    out.phase = float(slot) / gap;
+                goto remember;
+            }
             if (needs_repair && !reconstruct)
                 slot = gap;
 

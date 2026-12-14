@@ -371,7 +371,11 @@ int VrrPacingWorker::run()
     uint64_t previousPresentEntryUs = 0;
     Judder::RepairClock repairClock{};
     uint64_t lastRepairTargetUs = 0;
-    const unsigned repairMarginUs = m_NativeScheduledPresentation && !m_Config.fixedRefresh ?
+    const bool supportsCadenceRepair = m_Presenter && m_Presenter->repairsAtDisplayCadence();
+    const bool cadenceRepair = supportsCadenceRepair &&
+        (!m_NativeScheduledPresentation || m_Config.fixedRefresh || compositorPaced ||
+         m_Config.streamRateHz >= m_Config.displayRefreshHz);
+    const unsigned repairMarginUs = m_NativeScheduledPresentation && !m_Config.fixedRefresh && !cadenceRepair ?
         m_Presenter->judderRepairMarginUs() : 0;
     QueuedFrame reservedFrame;
     bool reservedDiscontinuity = false;
@@ -516,7 +520,12 @@ int VrrPacingWorker::run()
                 repairClock = {};
             }
         };
-        if (repairMarginUs) {
+        if (cadenceRepair) {
+            repair = Judder::predict(&repairClock, frame, frame.frame()->color_trc, decisionTimeUs,
+                interrupted ? 0 : previous, uint32_t(m_TimingController->displayPeriodUs()),
+                m_Config.timingOptions.resolved(m_Config.latencyMode).toleranceUs, 0, true, true);
+        }
+        else if (repairMarginUs) {
             priorClock = repairClock;
             ordinary = decision;
             planRepair(decisionTimeUs, true);
@@ -714,7 +723,8 @@ int VrrPacingWorker::run()
         VrrPresentRequest presentRequest;
         presentRequest.retainOriginal = repair.retain;
         presentRequest.repairSequence = uint32_t(frame.frameNumber());
-        presentRequest.repairPhase = repair.phase;
+        presentRequest.repairPhase = supportsCadenceRepair && repairMarginUs && decision.targetUs < nowUs + repairMarginUs ?
+            0 : repair.phase;
         presentRequest.captureStartHostUs = frame.captureStartHostUs();
         presentRequest.decoderOutputUs = frame.decoderOutputUs();
         presentRequest.latchedPresentation = decision.latchedPresentation;
@@ -727,7 +737,7 @@ int VrrPacingWorker::run()
                 frame.frame(), frame.decodeBoundary(), presentRequest) :
             m_Presenter->prepareFrame(frame.frame(), frame.decodeBoundary(), presentRequest);
         telemetry.preparationEndUs = LiGetMicroseconds();
-        if (repair.phase > 0 && preparation.prepared && !preparation.reconstructed) {
+        if (repairMarginUs && repair.phase > 0 && preparation.prepared && !preparation.reconstructed) {
             // The renderer can lose its reference or upload lead during preparation.
             // Re-plan the same original once, without scheduling a second picture.
             m_TimingController->withdrawJudderSlot(decision, ordinary);
@@ -1102,7 +1112,8 @@ int VrrPacingWorker::run()
         recordSubmission(frame, decision, feedback, telemetry.presentStartUs,
                          telemetry.presentEndUs,
                          telemetry);
-        if (repairMarginUs && feedback.presented && !feedback.cancelled && feedback.nativeTargetValid)
+        if (feedback.presented && !feedback.cancelled &&
+                (cadenceRepair || (repairMarginUs && feedback.nativeTargetValid)))
             lastRepairTargetUs = telemetry.schedulingBoundaryUs;
         if (m_Telemetry != nullptr) {
             VrrTelemetrySample sample;

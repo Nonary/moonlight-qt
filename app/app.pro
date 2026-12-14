@@ -634,6 +634,9 @@ pyrowave {
         streaming/video/pyrowave/pyrowaveframing.h \
         streaming/video/pyrowave/pyrowavesurfaces.h
     linux {
+        SOURCES += streaming/video/ffmpeg-renderers/fsr/vulkanrepair.cpp
+        HEADERS += streaming/video/ffmpeg-renderers/fsr/vulkanrepair.h
+        RESOURCES += streaming/video/ffmpeg-renderers/fsr/vulkan.qrc
         SOURCES += streaming/video/pyrowave/pyrowaveplacebo.cpp
         HEADERS += streaming/video/pyrowave/pyrowaveplacebo.h
     }
