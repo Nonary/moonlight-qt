@@ -319,6 +319,19 @@ jobs:
           (cd build/tests-updates && qmake ../../tests/updates/updates.pro CONFIG+=release && make -j2 && ./tst_autoupdatechecker)
           (cd build/tests-timing && qmake ../../tests/vrr/macdisplaytiming.pro CONFIG+=release && make -j2 && ./tst_macdisplaytiming)
 
+      # Compiling the test tree can take nine minutes on Intel. Give the
+      # suites their full timeout even when the build runs slowly.
+      - name: Build macOS VRR diagnostics and settings tests
+        if: runner.os == 'macOS'
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/tests-macos
+          cd build/tests-macos
+          qmake ../../tests/tests.pro CONFIG+=tests CONFIG+=release QMAKE_APPLE_DEVICE_ARCHS="$(uname -m)"
+          make -j2
+
       - name: Test macOS VRR diagnostics and settings
         if: runner.os == 'macOS'
         timeout-minutes: 10
@@ -328,8 +341,6 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: |
           set -euo pipefail
-          mkdir -p build/tests-macos
-          (cd build/tests-macos && qmake ../../tests/tests.pro CONFIG+=tests CONFIG+=release QMAKE_APPLE_DEVICE_ARCHS="$(uname -m)" && make -j2)
           build/tests-macos/vrr/tst_vrrtimingcontroller
           build/tests-macos/vrr/tst_vrrratepolicy
           build/tests-macos/vrr/tst_vrrreplayconfig
