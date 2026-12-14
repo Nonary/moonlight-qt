@@ -18,7 +18,7 @@ REQUIRED_TESTS = {
     "tst_productionpolicybaseline", "tst_intervalpolicybaseline", "tst_inputgoalintegration",
     "tst_vrrtracemetrics", "tst_sourcegapsmoothing", "tst_vrrtimingcontroller",
     "tst_vrrpacingworker", "tst_vrrreplayconfig", "tst_vrrratepolicy",
-    "tst_inputaccounting",
+    "tst_inputaccounting", "tst_schedulednearrefresh",
     "tst_phasetrajectory", "tst_receivedriftclock", "tst_rollingquantile",
     "tst_vrrcacheidentity", "tst_overlay", "tst_performancestats",
     "tst_incomingframetiming", "tst_presentationclock", "tst_dxgipresent",
@@ -26,6 +26,10 @@ REQUIRED_TESTS = {
 }
 QT_TESTS = {"tst_vrrratepolicy", "tst_vrrreplayconfig", "tst_vrrdiagnostics"}
 READINESS_FIXTURES = ("ready", "unverified", "waited", "retried")
+COMPOSITION_FIXTURES = {
+    "composition": "MOONLIGHT_VRR_TEST_EXPORT_COMPOSITION_TRACE",
+    "near-refresh": "MOONLIGHT_VRR_TEST_EXPORT_NEAR_TRACE",
+}
 
 
 def require_tests(executables):
@@ -158,6 +162,10 @@ def main():
             env.pop(key, None)
         fixture_root = output / "readiness"
         env["MOONLIGHT_VRR_TEST_EXPORT_FIXED_RESERVE_TRACE"] = str(fixture_root)
+        traces = {kind: Path(str(fixture_root) + f"-{kind}.vrrtrace") for kind in READINESS_FIXTURES}
+        for kind, variable in COMPOSITION_FIXTURES.items():
+            traces[kind] = output / f"{kind}.vrrtrace"
+            env[variable] = str(traces[kind])
         for name, program in sorted(executables.items()):
             command = [str(program)]
             if name == "tst_overlay":
@@ -170,10 +178,9 @@ def main():
         run_program([str(replay), "--help"], output / "replay-help.txt", env, args.timeout_seconds)
         if not (output / "replay-help.txt").stat().st_size:
             raise RuntimeError("Replay help output is empty")
-        for kind in READINESS_FIXTURES:
-            trace = Path(str(fixture_root) + f"-{kind}.vrrtrace")
+        for kind, trace in traces.items():
             if not trace.is_file() or not trace.stat().st_size:
-                raise RuntimeError(f"Worker did not export the {kind} readiness fixture")
+                raise RuntimeError(f"Worker did not export the {kind} fixture")
             result_path = output / f"replay-{kind}.json"
             run_program([str(replay), str(trace), "--require-exact-baseline", "--output", str(result_path)],
                         output / f"replay-{kind}.log", env, args.timeout_seconds)
@@ -211,7 +218,8 @@ def main():
         for directory in (output, output_root):
             (directory / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     if summary["passed"]:
-        print(f"Passed {len(summary['tests'])} suites, four exact readiness replays and three corrupt-proof rejections")
+        print(f"Passed {len(summary['tests'])} suites, {len(summary['exact_replay'])} exact replays "
+              f"and {len(summary['rejected_replay'])} corrupt-proof rejections")
     return 0 if summary["passed"] else 1
 
 

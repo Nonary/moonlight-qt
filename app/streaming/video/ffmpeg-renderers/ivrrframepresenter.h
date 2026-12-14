@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include "pacer/vrr/presentationtiming.h"
+#include "pacer/vrr/scheduledhandoff.h"
 
 struct AVFrame;
 class VrrPreparedFrame;
@@ -338,6 +339,8 @@ struct VrrPresentRequest {
     // when evidence is missing, stale, pending or active. Only presentAdaptive()
     // consults it; zero explicitly disables this additional protection.
     uint64_t flipProtectionWindowUs = 0;
+    // A qualified early-flip path can finish a short wait after buffer setup.
+    Vrr13::ScheduledHandoff::Wait compositionWait{};
 };
 
 struct VrrPrepareResult {
@@ -417,6 +420,9 @@ public:
     virtual bool probeNativePresentation(bool /*allowTearing*/, bool /*borderless*/) { return false; }
     virtual bool probeUltraLowLatencyVrr() const { return false; }
 
+    // Nonblocking peek at the last accepted content ID. Leave the event
+    // available to the ordinary feedback, graph and latency consumers.
+    virtual uint64_t previousDisplayTimeUs(uint64_t /*presentId*/) { return 0; }
     virtual bool supportsGapRefresh() const { return false; }
     // Called by the idle pacing worker. Reuse only previously displayed
     // content, and leave decoded-frame admission and display targets alone.

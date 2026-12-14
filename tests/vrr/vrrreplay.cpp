@@ -13359,10 +13359,12 @@ int main(int argc, char* argv[])
             simulatedController->rebase();
             ++metrics.capturedRebaseEventsReplayed;
         }
+        const auto previousDisplayUs = traceContains("previous_display_us") ?
+            optionalUnsignedField(fields, traceColumn("previous_display_us")) : 0;
         const VrrTimingDecision referenceDecision =
-            referenceController->schedule(frame, decisionUs);
+            referenceController->schedule(frame, decisionUs, previousDisplayUs);
         const VrrTimingDecision simulatedDecision =
-            simulatedController->schedule(frame, simulatedDecisionUs);
+            simulatedController->schedule(frame, simulatedDecisionUs, previousDisplayUs);
         if (traceContains("trajectory_resync_dropped")) {
             const bool resyncDrop=optionalUnsignedField(fields,traceColumn("trajectory_resync_dropped"))!=0;
             const bool resyncDeferred=optionalUnsignedField(fields,traceColumn("trajectory_resync_deferred"))!=0;

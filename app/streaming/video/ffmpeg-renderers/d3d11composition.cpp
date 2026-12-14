@@ -327,7 +327,8 @@ HRESULT D3D11CompositionPresenter::present(uint64_t& id)
 }
 
 HRESULT D3D11CompositionPresenter::present(uint64_t targetUs, uint64_t (*clockUs)(),
-                                          uint64_t& id, PresentResult* result)
+                                          uint64_t& id, PresentResult* result,
+                                          Vrr13::ScheduledHandoff::Wait wait)
 {
     id = 0;
     if (result) *result = {};
@@ -387,7 +388,7 @@ HRESULT D3D11CompositionPresenter::present(uint64_t targetUs, uint64_t (*clockUs
     const size_t acquired = m_Acquired;
     // Keep the actual API enqueue boundary distinct from clock correlation,
     // ownership queries, and feedback processing performed by this wrapper.
-    observation.submissionTimeUs = clockUs ? clockUs() : 0;
+    observation.submissionTimeUs = clockUs ? wait.finish(clockUs, [] { YieldProcessor(); }) : 0;
     hr = m_Manager->Present();
     observation.submissionEndUs = clockUs ? clockUs() : 0;
     cancel();
@@ -476,6 +477,17 @@ bool D3D11CompositionPresenter::pollPresentStatus(PresentStatusFrame& frame)
     frame = m_StatusFrames.front();
     m_StatusFrames.pop_front();
     return true;
+}
+
+uint64_t D3D11CompositionPresenter::previousDisplayTimeUs(uint64_t presentId, uint64_t (*clockUs)())
+{
+    if (!m_Manager || !presentId || presentId != m_LastContentId || m_GapRefreshId > presentId) return 0;
+    drainStatistics();
+    if (m_LastObservedDisplayId != presentId) return 0;
+    const auto beforeUs = clockUs();
+    const auto reference = presentationTime100ns();
+    return PresentationClockSample::translate(m_LastObservedDisplayTime100ns,
+                                               reference, beforeUs, clockUs()).timeUs;
 }
 
 bool D3D11CompositionPresenter::pollDisplayedFrame(uint64_t (*clockUs)(), DisplayedFrame& frame)

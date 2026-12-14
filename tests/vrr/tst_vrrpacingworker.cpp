@@ -3075,12 +3075,23 @@ private:
 
 class SynchronizedCompositionPresenter : public FakeVrrFramePresenter {
 public:
+    bool scheduled = false;
+    bool supportsScheduledPresentation() const override { return scheduled; }
+    uint64_t previousDisplayTimeUs(uint64_t id) override
+    {
+        if (!scheduled || id != m_Id || !m_PreviousSubmissionUs) return 0;
+        const auto display = m_PreviousSubmissionUs + 500;
+        return display <= LiGetMicroseconds() ? display : 0;
+    }
+
     bool alwaysSynchronizesAdaptivePresent() const override { return true; }
 
     VrrPresentFeedback presentAdaptive(const VrrPresentRequest& request) override
     {
         auto feedback = FakeVrrFramePresenter::presentAdaptive(request);
         feedback.nativeBackend = VrrNativePresentationBackend::Composition;
+        feedback.nativeTargetValid = request.displayTargetUs != 0;
+        feedback.nativeTargetUs = request.displayTargetUs;
         feedback.nativePresentTimingValid = true;
         feedback.nativePresentStartUs = feedback.submissionTimeUs;
         feedback.nativePresentEndUs = LiGetMicroseconds();
@@ -3430,7 +3441,7 @@ void testD3D11ReadinessBeforeTarget()
     }
 }
 
-void testSynchronizedCompositionFeedback()
+void testSynchronizedCompositionFeedback(bool scheduled)
 {
     resetFakeClock();
     QTemporaryDir traceDirectory;
@@ -3439,6 +3450,7 @@ void testSynchronizedCompositionFeedback()
     qputenv("MOONLIGHT_VRR_TRACE", QFile::encodeName(tracePath));
     qputenv("MOONLIGHT_VRR_DEEP_TRACE", "1");
     SynchronizedCompositionPresenter backend;
+    backend.scheduled = scheduled;
     backend.setCanLatch(true);
     auto config = enabledConfig();
     config.streamRateHz = 116;
@@ -3475,7 +3487,22 @@ void testSynchronizedCompositionFeedback()
     const int capability = columns.indexOf("param_native_synchronized_presentation");
     expect(capability >= 0 && lines.value(1).split(',').value(capability) == "1",
            "exact replay must capture the presenter's constant synchronized mode");
-    if (const char* exportPath = SDL_getenv("MOONLIGHT_VRR_TEST_EXPORT_COMPOSITION_TRACE")) {
+    const int nearRefresh = columns.indexOf("param_scheduled_near_refresh");
+    const int previous = columns.indexOf("previous_display_us");
+    expect(nearRefresh >= 0 && previous >= 0 &&
+           lines.value(1).split(',').value(nearRefresh) == (scheduled ? "1" : "0"),
+           "the captured policy must distinguish scheduled composition");
+    const bool observed = std::any_of(lines.begin() + 1, lines.end(), [previous](const QByteArray& line) {
+        return line.split(',').value(previous).toULongLong() != 0;
+    });
+    expect(observed == scheduled, "only scheduled composition may peek the previous display event");
+    const bool held = std::any_of(requests.begin(), requests.end(), [](const VrrPresentRequest& request) {
+        return request.compositionWait.releaseUs != 0;
+    });
+    expect(held == scheduled, "matched early composition flips must qualify the scheduled hold");
+    const auto exportName = scheduled ? "MOONLIGHT_VRR_TEST_EXPORT_NEAR_TRACE" :
+                                        "MOONLIGHT_VRR_TEST_EXPORT_COMPOSITION_TRACE";
+    if (const char* exportPath = SDL_getenv(exportName)) {
         if (*exportPath) expect(QFile::copy(tracePath, QString::fromLocal8Bit(exportPath)),
                               "composition feedback fixture must export for exact replay");
     }
@@ -4782,7 +4809,10 @@ int main()
     runNamed("testFailedCancellationNativeEvidenceIsTraced()", [&] { testFailedCancellationNativeEvidenceIsTraced(); });
     runNamed("testMetalPresentationFeedback()", [&] { testMetalPresentationFeedback(); });
     runNamed("testD3D11ReadinessBeforeTarget()", [&] { testD3D11ReadinessBeforeTarget(); });
-    runNamed("testSynchronizedCompositionFeedback()", [&] { testSynchronizedCompositionFeedback(); });
+    runNamed("testSynchronizedCompositionFeedback()", [&] {
+        testSynchronizedCompositionFeedback(false);
+        testSynchronizedCompositionFeedback(true);
+    });
     runNamed("testDxgiConfirmedRefreshFeedback()", [&] { testDxgiConfirmedRefreshFeedback(); });
     runNamed("testDxgiGuardWithoutAlignmentTrace()", [&] { testDxgiGuardWithoutAlignmentTrace(); });
     runNamed("testMetalFailedPreparationFeedback()", [&] { testMetalFailedPreparationFeedback(); });

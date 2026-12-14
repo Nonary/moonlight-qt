@@ -47,6 +47,7 @@ public:
     bool supportsScheduledPresentation() const override { return m_CompositionPresenter.active(); }
     bool probeNativePresentation(bool, bool borderless) override;
     bool supportsUltraLowLatencyVrr() const override { return m_CompositionPresenter.active(); }
+    uint64_t previousDisplayTimeUs(uint64_t presentId) override;
     bool supportsGapRefresh() const override { return m_CompositionGapRefresh; }
     void refreshDisplayedFrame(uint64_t priorId, uint64_t nextSlotUs, uint64_t periodUs) override;
     void clearScheduledPresentation() override;

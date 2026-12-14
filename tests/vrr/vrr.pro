@@ -107,6 +107,8 @@ linux:packagesExist(wayland-client wayland-server) {
 
 phasetrajectory.file = $$PWD/phasetrajectory.pro
 SUBDIRS += phasetrajectory
+schedulednearrefresh.file = $$PWD/schedulednearrefresh.pro
+SUBDIRS += schedulednearrefresh
 inputgoalintegration.file = $$PWD/inputgoalintegration.pro
 SUBDIRS += inputgoalintegration
 # Synthetic buffer development gate and extended historical regression contracts.

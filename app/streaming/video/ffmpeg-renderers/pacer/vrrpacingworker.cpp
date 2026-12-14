@@ -489,9 +489,11 @@ int VrrPacingWorker::run()
             m_RebaseOnNextFrameFlags = 0;
             externalRebaseApplied = true;
         }
+        const auto previousDisplayUs = !externalRebaseApplied && m_LastCompositionId ?
+            m_Presenter->previousDisplayTimeUs(m_LastCompositionId) : 0;
         const uint64_t decisionTimeUs = LiGetMicroseconds();
         VrrTimingDecision decision = m_TimingController->schedule(
-            frame, decisionTimeUs);
+            frame, decisionTimeUs, previousDisplayUs);
         publishReceiveDeadline(frame, decision);
         noteSettledDelay(decisionTimeUs, decision.playoutDelayUs);
         FrameTelemetry telemetry;
@@ -937,8 +939,14 @@ int VrrPacingWorker::run()
         else {
             telemetry.spacingCheckUs = LiGetMicroseconds();
             telemetry.spacingRecheckUs = telemetry.spacingCheckUs;
-            // The controller reserved display spacing. CPU enqueue is
-            // intentionally early and must not be checked against a flip floor.
+            // Keep early enqueue unless matched Composition flips proved
+            // that Windows is displaying before the requested deadline.
+            // Sleep before the final lifecycle check, outside the renderer.
+            auto& hold = presentRequest.compositionWait;
+            hold = m_TimingController->compositionHandoff(decision, telemetry.spacingCheckUs,
+                                                          frame.decoderQueueUs());
+            if (hold.releaseUs > telemetry.spacingCheckUs + hold.fineUs)
+                m_TargetWaiter->sleepUntil(hold.releaseUs - hold.fineUs);
         }
 
         // The mathematical floor and its correction can add another
@@ -1503,6 +1511,13 @@ void VrrPacingWorker::recordSubmission(
         telemetry.schedulingBoundaryUs, telemetry.submissionBoundaryUs);
     Vrr13::PresentationObservation observation;
     observation.smoothness = m_TimingController->smoothnessSample(decision);
+    m_LastCompositionId = 0;
+    if (m_TimingController->parameters().scheduledNearRefresh && feedback.nativeTargetValid &&
+        feedback.presented && !feedback.cancelled && feedback.submissionIdValid &&
+        feedback.nativeBackend == VrrNativePresentationBackend::Composition) {
+        m_LastCompositionId = feedback.submissionId;
+        observation.smoothness.compositionTargetUs = feedback.nativeTargetUs;
+    }
     observation.submitted = feedback.presented && !feedback.cancelled;
     observation.idValid = feedback.submissionIdValid;
     observation.id = feedback.submissionId;

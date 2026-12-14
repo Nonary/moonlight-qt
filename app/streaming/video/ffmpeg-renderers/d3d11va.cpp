@@ -3241,7 +3241,8 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
         D3D11CompositionPresenter::PresentResult nativeTarget;
         const HRESULT hr = request.displayTargetUs != 0 ?
             m_CompositionPresenter.present(request.displayTargetUs, LiGetMicroseconds,
-                                           m_CompositionPresentId, &nativeTarget) :
+                                           m_CompositionPresentId, &nativeTarget,
+                                           request.compositionWait) :
             m_CompositionPresenter.present(m_CompositionPresentId);
         feedback.nativePresentEndUs = LiGetMicroseconds();
         // Preserve the enqueue boundary even if rendering is still in flight.
@@ -3677,6 +3678,15 @@ void D3D11VARenderer::setSuspended(bool suspended)
         m_VrrPriorPresentCountValid = false;
         m_VrrPriorFrameStatsValid = false;
     }
+}
+
+uint64_t D3D11VARenderer::previousDisplayTimeUs(uint64_t presentId)
+{
+    lockPresentation();
+    const auto displayed = m_VrrSuspended ? 0 :
+        m_CompositionPresenter.previousDisplayTimeUs(presentId, LiGetMicroseconds);
+    unlockPresentation();
+    return displayed;
 }
 
 void D3D11VARenderer::refreshDisplayedFrame(uint64_t priorId, uint64_t nextSlotUs, uint64_t periodUs)

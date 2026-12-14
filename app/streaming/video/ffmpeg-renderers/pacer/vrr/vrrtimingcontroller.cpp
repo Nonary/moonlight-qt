@@ -115,7 +115,8 @@ std::string vrrCalibrationPolicy(const VrrTimingParameters& parameters)
     // Fields added after a policy shipped stay out of the identity while
     // they hold their default, so earlier VRR calibration remains valid.
 #define VRR_CALIBRATION_PARAMETER(type, jsonName, memberName, defaultValue) \
-    if (std::string(#jsonName) != "fixed_refresh_slots" || parameters.memberName != defaultValue) { \
+    if (parameters.memberName != defaultValue || (std::string(#jsonName) != "fixed_refresh_slots" && \
+            std::string(#jsonName) != "scheduled_near_refresh")) { \
         result += "\n" #jsonName "="; \
         result += std::to_string(parameters.memberName); \
     }
@@ -153,6 +154,13 @@ VrrTimingParameters vrrTimingParametersForSession(
     const auto options = config.timingOptions.resolved(latencyMode);
     const bool vrr18 = config.vrr18IntervalFeedback;
     parameters.unlatchedGuardUsesSourceSlack = vrr18;
+    // Qualify only requests within twice the recommended period margin.
+    // 1 / fps <= 2 / protectedHz - 1 / displayHz, without rounding to Hz.
+    const int64_t protectedHz = VrrRatePolicy::protectedRateForRefresh(config.displayRefreshHz);
+    parameters.scheduledNearRefresh = vrr18 && !fixedRefresh && nativeScheduledPresentation &&
+        protectedHz > 0 && config.streamRateHz > 0 && config.streamRateHz < config.displayRefreshHz &&
+        config.streamRateHz * (2LL * config.displayRefreshHz - protectedHz) >=
+            protectedHz * config.displayRefreshHz;
     parameters.playoutVrr18IntervalFeedback = vrr18 ? Vrr18LatchedDirectGrowthBudget : 0;
     parameters.playoutIntervalToleranceUs = options.toleranceUs;
     // Presets change only the four user-visible values. Admission, release,
@@ -462,8 +470,10 @@ void VrrTimingController::reset()
         m_Parameters.maximumBaseGuardUs);
 
     m_HaveLastSubmission = false;
+    m_HaveScheduledDeadline = false;
     m_CatchupActive = false;
     m_LastSubmissionUs = 0;
+    m_LastEnqueueUs = 0;
     m_SpacingAnchorUs = 0;
     m_NativeLatchPending = false;
     m_NativeLatchFlipUs = 0;
@@ -556,6 +566,7 @@ void VrrTimingController::clearTimeline(bool retainLearnedBudgets)
     // A rebase moves the slot basis for every rate layer's evidence alike.
     for (auto& layer : m_InputLayers) layer.buffer.breakSequence();
     m_PresentationPrediction.reset();
+    m_ScheduledHandoff = {};
     m_PresentTiming.breakSequence();
     m_SubmissionCadence.breakSequence();
     m_DisplayCadence.breakSequence();
@@ -770,8 +781,11 @@ uint64_t VrrTimingController::sourceMappingUs(const PacedFrame& frame) const
 }
 
 VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
-                                                 uint64_t nowUs)
+                                                 uint64_t nowUs, uint64_t previousDisplayUs)
 {
+    if (!m_Parameters.scheduledNearRefresh || !m_LastEnqueueUs ||
+        previousDisplayUs < m_LastEnqueueUs || previousDisplayUs > nowUs ||
+        nowUs - previousDisplayUs > 100000) previousDisplayUs = 0;
     m_Pending = PendingFrame {};
     learnDecodeGpu(frame);
     m_SmoothingEngaged = false;
@@ -1335,7 +1349,19 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
     }
     if (limitedBuffers) {
         const uint64_t desiredRecoveryUs = targetUs - std::min(targetUs, physicalTargetUs);
-        const uint64_t recoveryUs = m_ExtraBufferSlew.recovery(desiredRecoveryUs);
+        uint64_t recoveryUs = m_ExtraBufferSlew.recovery(desiredRecoveryUs);
+        if (m_Parameters.scheduledNearRefresh && m_HaveScheduledDeadline &&
+                !m_Parameters.fixedRefreshSlots && m_HaveLastSubmission && trajectory.continuity &&
+                !rebased && !reseedPhase && !cadence.phaseDiscontinuity &&
+                cadence.eligible && cadence.usedRtpTimestamp && cadence.frameDelta == 1) {
+            // Never extend an already distant deadline or delay a mandatory floor.
+            const auto horizonUs = saturatingAdd(nowUs, Vrr13::ScheduledHandoff::HorizonUs);
+            if (originalTargetUs < horizonUs) {
+                const auto spacingUs = nearRefreshRecoveryUs(nowUs, previousDisplayUs, originalTargetUs,
+                    trajectory.intendedIntervalUs, playoutDelayUs);
+                recoveryUs = std::max(recoveryUs, std::min(spacingUs, horizonUs - originalTargetUs));
+            }
+        }
         targetUs = std::max(physicalTargetUs, saturatingAdd(originalTargetUs, recoveryUs));
         // Keep known input readiness out of the requested phase. Otherwise a
         // late input would move its own scoring deadline and erase the miss.
@@ -1401,6 +1427,7 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
     }
 
     VrrTimingDecision decision;
+    decision.previousDisplayUs = previousDisplayUs;
     decision.trajectory = trajectory;
     decision.frameNumber = uint64_t(frame.frameNumber());
     decision.smoothnessProtectionUs = m_Parameters.playoutPredictionOnly ?
@@ -2929,6 +2956,12 @@ void VrrTimingController::noteSubmission(bool submitted, bool cancelled,
             submissionUs;
         m_HaveLastSubmission = true;
         m_LastSubmissionUs = submissionUs;
+        m_LastEnqueueUs = enqueueUs;
+        // Untargeted FIFO also advertises scheduling. Require at least
+        // one accepted future deadline before carrying phase from a slot.
+        // Otherwise every late CPU enqueue can push the next wait later.
+        if (!cancelled && m_Parameters.nativeScheduledPresentation && submissionUs > enqueueUs)
+            m_HaveScheduledDeadline = true;
 
         if (!cancelled) {
 
@@ -3039,9 +3072,8 @@ void VrrTimingController::noteFixedRefreshPresentation(const Vrr13::Presentation
 void VrrTimingController::notePresentation(const Vrr13::PresentationObservation& observation)
 {
     if (m_Parameters.fixedRefreshSlots != 0) noteFixedRefreshPresentation(observation);
-    // Production retains native cadence as diagnostic evidence. schedule()
-    // ignores this model's lead/floor; buffer growth uses client submission
-    // intervals with readiness attribution, independently of display feedback.
+    // Scheduled recovery can use matched flips for spacing. Buffer growth
+    // still uses client intervals and independent readiness attribution.
     if (!m_Parameters.playoutPredictionEnabled) return;
     if (!m_Parameters.playoutSmoothnessFeedbackEnabled) {
         m_PresentationPrediction.observe(observation,
@@ -3061,6 +3093,10 @@ void VrrTimingController::notePresentation(const Vrr13::PresentationObservation&
                                                                         uint64_t observed, uint64_t submittedUs,
                                                                         uint64_t plannedUs) {
         if (observation.timeKind == Vrr13::PresentationTimeKind::DisplayEvent) {
+            if (sample.compositionTargetUs) {
+                m_ScheduledHandoff.observe(sample.frame, submittedUs, sample.compositionTargetUs,
+                                            sample.at, m_DisplayPeriodUs);
+            }
             m_DisplayCadence.observe({sample.frame, sample.sourceTimestampUs, sample.at,
                 observed, sample.uncertainty, sample.sourceTimestampValid},
                 intervalQualityToleranceUs(m_Parameters));
@@ -3291,6 +3327,158 @@ uint64_t VrrTimingController::recoveryHeadroomUs() const
 {
     const uint64_t occupied = std::max(m_DisplayPeriodUs, typicalRenderUs());
     return m_SourcePeriodUs > occupied ? m_SourcePeriodUs - occupied : 0;
+}
+
+// Only adjacent source frames in the current clock epoch provide evidence.
+uint64_t VrrTimingController::shortestRecentGapUs(size_t window, size_t minimum) const
+{
+    const auto count = m_CadenceSamples.size();
+    if (count < 2 || m_CadenceSamples.back().frameOrdinal != m_SourceFrameOrdinal) return 0;
+    uint64_t shortest = 0;
+    size_t gaps = 0;
+    for (size_t i = 1; i <= window && i < count; ++i) {
+        const auto& next = m_CadenceSamples[count - i];
+        const auto& prior = m_CadenceSamples[count - i - 1];
+        if (next.frameOrdinal - prior.frameOrdinal != 1 || next.rtpTicks <= prior.rtpTicks) break;
+        const auto gapUs = rtpTicksToUs(next.rtpTicks - prior.rtpTicks);
+        ++gaps;
+        if (!shortest || gapUs < shortest) shortest = gapUs;
+    }
+    return gaps >= minimum ? shortest : 0;
+}
+
+Vrr13::ScheduledHandoff::Wait VrrTimingController::compositionHandoff(
+    const VrrTimingDecision& d, uint64_t nowUs, uint64_t queueUs) const
+{
+    if (!m_Parameters.scheduledNearRefresh || !d.usedRtpTimestamp || d.rebased ||
+        d.phaseDiscontinuity || !d.cadenceEligible) return {};
+    return m_ScheduledHandoff.plan(d.targetUs, nowUs, m_DisplayPeriodUs,
+        m_ConfiguredStreamPeriodUs, queueUs, m_LastEnqueueUs, d.sourceIntervalUs,
+        shortestRecentGapUs(4, 4));
+}
+
+// Leave headroom for brief bursts without imposing a permanent rate cap.
+// Scheduled VRR needs this spacing even when source smoothing is off.
+uint64_t VrrTimingController::nearRefreshRecoveryUs(uint64_t nowUs, uint64_t previousDisplayUs,
+                                                    uint64_t nominalUs,
+                                                    uint64_t intervalUs, uint64_t bufferUs) const
+{
+    const auto protectedHz = VrrRatePolicy::protectedRateForRefresh(m_Config.displayRefreshHz);
+    const auto protectedUs = periodForRate(protectedHz, m_DisplayPeriodUs);
+    if (protectedUs <= m_DisplayPeriodUs || m_ConfiguredStreamPeriodUs <= m_DisplayPeriodUs)
+        return 0;
+    // Only requests within one more recommendation margin qualify.
+    const auto headroomUs = protectedUs - m_DisplayPeriodUs;
+    if (m_ConfiguredStreamPeriodUs > protectedUs + headroomUs)
+        return 0;
+
+    // Keep five eighths of the margin after a late flip. At 116/120
+    // this gives 8513 us (117.47 Hz). Twelve gaps at panel rate then
+    // cost 2160 us of the 4 ms carry, leaving room for the handoff.
+    const auto marginUs = std::min(protectedUs, m_ConfiguredStreamPeriodUs) - m_DisplayPeriodUs;
+    const auto guardUs = marginUs * 5 / 8;
+    const auto toleranceUs = intervalQualityToleranceUs(m_Parameters);
+    const auto leadUs = Vrr13::ScheduledHandoff::leadUs(m_DisplayPeriodUs);
+    // A report read after this Present is one frame too late for a sudden
+    // miss. Include the newest matching flip without consuming it twice.
+    const auto latestFlipUs = std::max(previousDisplayUs, m_PresentationPrediction.floor(nowUs, 0, 0));
+    const auto displayFloor = [latestFlipUs](uint64_t gap) {
+        return latestFlipUs ? saturatingAdd(latestFlipUs, gap) : uint64_t(0);
+    };
+    // Allow the fitted cadence to dip during a burst. At lower rates
+    // intervene only if a matched flip missed the last accepted deadline
+    // by more than an upload lead. Never extrapolate a slow frame.
+    if (m_SourcePeriodUs > protectedUs + 3 * headroomUs) {
+        const auto slowGuardUs = std::min(leadUs, guardUs + toleranceUs);
+        const auto floorUs = displayFloor(m_DisplayPeriodUs + slowGuardUs);
+        if (floorUs <= saturatingAdd(m_LastSubmissionUs, m_DisplayPeriodUs + slowGuardUs + leadUs))
+            return 0;
+        // A measured miss can consume more than one upload lead. The
+        // next slow slot has room to release the ordinary carry limit.
+        return std::min(catchupCarryLimitUs(), floorUs - std::min(floorUs, nominalUs));
+    }
+
+    // The score still uses the selected tolerance. For display spacing
+    // leave at least the standard 500 us correction window on both halves
+    // of a short/long pair. A tighter scoring band (e.g. 200 us) otherwise
+    // clips the recovery on the long gap and ratchets the deadline later.
+    const auto correctionUs = std::max(toleranceUs, Vrr13::IntervalBuffer::ToleranceUs);
+    const auto transientUs = leadUs + correctionUs;
+    // Clamping only the short half of an alternating pair adds delay
+    // every two frames. Use the last accepted slot as our clock. Give
+    // a run at panel rate the full recovery margin, including the first
+    // gap when it is within one RTP tick of a refresh.
+    const auto minimumUs = m_DisplayPeriodUs + guardUs;
+    const auto count = m_CadenceSamples.size();
+    const bool fastPair = count >= 3 && m_CadenceSamples.back().frameOrdinal == m_SourceFrameOrdinal &&
+        m_SourceFrameOrdinal - m_CadenceSamples[count - 3].frameOrdinal == 2 &&
+        rtpTicksToUs(m_UnwrappedRtpTicks - m_CadenceSamples[count - 3].rtpTicks) < 2 * minimumUs;
+    constexpr auto tickUs = (kMicrosecondsPerSecond + kRtpClockRate - 1) / kRtpClockRate;
+    const bool atRefresh = intervalUs >= m_DisplayPeriodUs && intervalUs <= m_DisplayPeriodUs + tickUs;
+    const auto serviceUs = std::min(leadUs, m_PresentationPrediction.lead(nowUs));
+    auto gapUs = std::max(minimumUs, intervalUs - std::min(intervalUs, correctionUs));
+    // When the adaptive buffer is already draining, let it move the
+    // nominal deadline earlier instead of reacquiring the released time.
+    const bool buffered = bufferUs >= leadUs;
+    const bool needsHeadroom = !buffered && (fastPair || atRefresh);
+    if (!needsHeadroom && m_RequestedPlayoutDelayUs >= bufferUs) {
+        // Repay only phase beyond the unbuffered upload and its guard.
+        // If the buffer covers the upload, allow a tolerance at each
+        // end of the pair and spread larger corrections over more slots.
+        const auto slotUs = saturatingAdd(m_LastSubmissionUs, m_ConfiguredStreamPeriodUs);
+        const auto uncoveredUs = serviceUs - std::min(serviceUs, bufferUs);
+        const auto basisUs = saturatingAdd(nominalUs, uncoveredUs + (serviceUs ? guardUs : 0));
+        const auto debtUs = slotUs - std::min(slotUs, basisUs);
+        const auto allowanceUs = buffered ? correctionUs * 2 : correctionUs;
+        const auto excessUs = debtUs - std::min(debtUs, allowanceUs);
+        // Per-frame debt release still respects the selected score band.
+        const auto drainUs = std::min(toleranceUs / 2, 1 + debtUs / Vrr13::PhaseTrajectory::DrainCarryDivisor +
+            excessUs / (buffered ? 8 : 2));
+        gapUs = std::max(gapUs, m_ConfiguredStreamPeriodUs - std::min(m_ConfiguredStreamPeriodUs, drainUs));
+    }
+    const auto fromSubmission = saturatingAdd(m_LastSubmissionUs, gapUs);
+
+    // A measured enqueue-to-flip time near the full submission lead
+    // includes deliberate waiting. Keep the cadence in this case, but
+    // discount half the margin when projecting an unreported upload.
+    const auto uploadLimitUs = leadUs - std::min(leadUs, marginUs / 2);
+    const auto displayGapUs = intervalUs < m_DisplayPeriodUs || serviceUs > uploadLimitUs ? gapUs : minimumUs;
+    auto fromDisplay = displayFloor(displayGapUs);
+    // Reports can arrive one or more frames late. If a short submission
+    // lead left the last frame exposed to upload cost, estimate that cost
+    // from fresh matched flips. A missing or stale history gives zero.
+    const auto estimateUs = saturatingAdd(m_LastEnqueueUs, std::min(serviceUs, uploadLimitUs));
+    if (fromDisplay < fromSubmission && estimateUs > m_LastSubmissionUs) {
+        fromDisplay = std::max(fromDisplay, saturatingAdd(estimateUs, displayGapUs));
+    }
+    // Repeated short leads can make every flip a little late. Don't
+    // accumulate that offset through a burst. A measured miss beyond
+    // the projected upload plus the guard can spend the remaining carry
+    // even if the previous enqueue left less than a full upload lead.
+    if (!buffered && estimateUs > m_LastSubmissionUs &&
+        fromDisplay <= saturatingAdd(estimateUs, displayGapUs + guardUs) &&
+        fromDisplay <= saturatingAdd(fromSubmission, correctionUs)) {
+        const bool protectPair = !fastPair || intervalUs < m_DisplayPeriodUs;
+        const auto limitUs = transientUs + (protectPair ? correctionUs : 0);
+        fromDisplay = std::min(fromDisplay, saturatingAdd(nominalUs, limitUs));
+    }
+    const auto floorUs = std::max(fromSubmission, fromDisplay);
+
+    // Do not borrow another lead while smoothing a source gap too short
+    // for the display. Alternating short/long gaps would repeatedly spend
+    // and release that lead. Respect the native smoother phase limit.
+    const auto budgetUs = playoutDelayMaximumUs();
+    const auto unusedUs = budgetUs - std::min(budgetUs, bufferUs);
+    const auto shortestUs = m_DisplayPeriodUs - std::min(m_DisplayPeriodUs, correctionUs);
+    // A sub-frame buffer has less room for a run of fast gaps. Use
+    // up to one additional submission lead inside the same carry limit.
+    const auto shortfallUs = m_DisplayPeriodUs - std::min(m_DisplayPeriodUs, budgetUs);
+    const auto recentUs = shortestRecentGapUs(8, 1);
+    const bool shortGap = m_Config.smoothFrameTiming && recentUs && recentUs < shortestUs;
+    const auto allowanceUs = shortGap ? correctionUs :
+        transientUs + std::min(leadUs, shortfallUs / 2);
+    return std::min({catchupCarryLimitUs(), saturatingAdd(unusedUs, allowanceUs),
+                     floorUs - std::min(floorUs, nominalUs)});
 }
 
 uint64_t VrrTimingController::catchupCarryLimitUs() const

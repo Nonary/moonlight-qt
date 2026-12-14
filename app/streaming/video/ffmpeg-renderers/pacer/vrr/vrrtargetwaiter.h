@@ -54,6 +54,14 @@ public:
     VrrTargetWaitResult waitUntil(uint64_t deadlineUs,
                                   uint64_t additionalWakeLeadUs = 0) const;
 
+    // One coarse sleep only. The Composition presenter owns the bounded
+    // tail so setup and lifecycle checks do not add to the hold.
+    void sleepUntil(uint64_t deadlineUs) const
+    {
+        const auto now = m_Hooks.nowUs();
+        if (now < deadlineUs) m_Hooks.sleepForUs(deadlineUs - now);
+    }
+
     // Default monotonic source for callers that also use this method to stamp
     // decode completion.  Integrations using another epoch must provide a
     // matching nowUs hook instead.

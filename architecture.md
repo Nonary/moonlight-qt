@@ -757,6 +757,24 @@ controller also uses bounded phase-trajectory catch-up, readiness and display
 floors, and presenter-specific latch protection. Applied input buffering,
 planned extra delay, queue capacity and retained phase are distinct quantities.
 
+Near the panel limit, scheduled VRR protects display spacing with Reduce Judder
+off or on. The configured stream must be below refresh and within twice the
+period margin of the recommended rate. Recovery starts only after a presenter
+accepts a future deadline. Untargeted FIFO, fixed refresh and full refresh keep
+their existing clocks. For a 116 FPS request on a 120 Hz panel the guard keeps
+five eighths of the available margin, giving a temporary 8,513 µs minimum gap.
+The controller tracks the last accepted slot and matched flips, pays back
+phase gradually and allows sustained faster delivery to reach panel rate.
+Recovery is bounded by the carry limit and a 40 ms planning horizon.
+A lower source rate requires evidence of a missed flip before the extra
+guard applies.
+
+The correction can smooth at least 500 µs of short/long sender variation.
+The selected tolerance still determines the interval score and bounds the
+rate of release. Uniform output can score below a tight target when the
+sender moves outside that band. The captured `scheduled_near_refresh` policy
+and optional `previous_display_us` observation default to zero on old traces.
+
 After a confirmed source-clock jump, the controller recomputes the nominal
 submission deadline from the new clock mapping. Phase recovery and the render
 wait use that deadline and still respect readiness and display spacing.
@@ -1574,17 +1592,24 @@ keeps every controller decision latched without claiming DXGI flag switching.
 The independent `native_scheduled_presentation` flag enforces a display-period
 deadline floor and permits early CPU enqueue. `submission_us` records actual
 native enqueue; `native_target_us` records an accepted deadline, and
-`scheduling_boundary_us` is their maximum for accepted work. CPU holding occurs
-after enqueue, outside the renderer lock. Failed enqueue does not reserve a
-future anchor. Raw target/clock-bracket fields audit native deadline translation;
+`scheduling_boundary_us` is their maximum for accepted work. The normal CPU
+hold follows enqueue outside the renderer lock. Failed enqueue does not
+reserve a future anchor. Raw clock brackets audit native deadline translation and
 skipped/canceled counts distinguish acceptance from display. The raw
 `native_displayed_duration_100ns` field is Windows' `GetPresentDuration()` value:
 the driver-approved custom refresh duration, not measured image residency or
-proof that the image remained visible for that long. A native display event
-earlier than the requested target is diagnostic rather than capture corruption;
-Windows documents the target as an attempt to display as close as possible.
-Session-policy replay resolves
-the current composition capabilities, but cannot predict native service timing
+proof that the image remained visible for that long.
+
+An independent flip can precede its target. Before the next scheduling decision
+the worker can read the last content ID's matched display timestamp without
+consuming its feedback. Only normal feedback contributes to the score.
+Three matched flips more than 1 ms early qualify a bounded pre-enqueue wait
+near refresh. The worker sleeps outside the renderer lock, checks for lifecycle
+changes, then the presenter spends only the remainder of the fine wait after
+buffer setup. The wait expires with stale evidence, a clock reset or a full
+frame of decoder backlog. Continued early flips can tighten submission spacing.
+Session-policy replay resolves the current composition capabilities, but
+cannot predict native service timing
 under a changed queue model. D3D11 calibration identity includes
 `native-scheduled=1` so old scheduling history is not silently reused.
 Resize replaces

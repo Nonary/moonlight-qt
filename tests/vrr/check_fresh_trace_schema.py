@@ -63,7 +63,12 @@ def main():
         rejected = subprocess.run([replay, str(old)], capture_output=True, text=True)
         assert rejected.returncode and "capture a fresh schema 6 trace" in rejected.stderr
 
-        retired_column = header.index("param_playout_input_goal_window_us")
+        # Interval feedback does not use the older input goal window.
+        # Disable the active solver in the captured policy so this really
+        # represents a retired configuration on either kind of trace.
+        interval_feedback = int(recorded[header.index("param_playout_vrr18_interval_feedback")])
+        retired_column = header.index("param_playout_vrr18_interval_feedback" if interval_feedback
+                                      else "param_playout_input_goal_window_us")
         retired = directory / "retired-policy.csv"
         with retired.open("w", newline="") as output:
             writer = csv.writer(output, lineterminator="\n")

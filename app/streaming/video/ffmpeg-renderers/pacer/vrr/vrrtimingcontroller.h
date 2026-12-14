@@ -13,6 +13,7 @@
 #include "receivedeadline.h"
 #include "rollingquantile.h"
 #include "refreshslots.h"
+#include "scheduledhandoff.h"
 
 #include <cstddef>
 #include <algorithm>
@@ -168,6 +169,8 @@
     X(uint64_t, playout_offset_reseed_frames, playoutOffsetReseedFrames, 1) \
     /* Older captures kept the nominal deadline across a non-native reseed. */ \
     X(uint64_t, playout_reseed_nominal_target, playoutReseedNominalTarget, 0) \
+    /* Preserve the earlier target calculation for captures without this field. */ \
+    X(uint64_t, scheduled_near_refresh, scheduledNearRefresh, 0) \
     X(uint64_t, playout_delay_slew_across_bands, playoutDelaySlewAcrossBands, 0) \
     X(uint64_t, playout_prepare_on_arrival, playoutPrepareOnArrival, 0) \
     X(uint64_t, render_start_after_submission_us, renderStartAfterSubmissionUs, 0) \
@@ -339,6 +342,8 @@ struct VrrTimingDiagnostics {
 // types; the worker translates platform observations into neutral timing
 // feedback.
 struct VrrTimingDecision {
+    // Matched display time already available at the scheduling boundary.
+    uint64_t previousDisplayUs = 0;
     Vrr13::PhaseTrajectory::Stats trajectory;
     uint64_t replacementWaitUs = 0;
     uint64_t frameNumber = 0;
@@ -451,7 +456,8 @@ public:
     // and the last submission instant used by the display-spacing floor.
     void rebase();
 
-    VrrTimingDecision schedule(const PacedFrame& frame, uint64_t nowUs);
+    VrrTimingDecision schedule(const PacedFrame& frame, uint64_t nowUs,
+                               uint64_t previousDisplayUs = 0);
 
     // Samples affect subsequent frames only. The current presentation target
     // never moves after rendering has begun.
@@ -561,6 +567,8 @@ public:
     uint64_t targetWakeLeadUs() const;
     uint64_t earliestSubmissionUs() const;
     uint64_t lastSubmissionUs() const;
+    Vrr13::ScheduledHandoff::Wait compositionHandoff(const VrrTimingDecision& decision,
+        uint64_t nowUs, uint64_t queueUs) const;
     // Frames that may wait in the pacing queue (admission and delay budget).
     size_t queuedFrameCapacity() const;
     // Display-spacing reference for the next present (see latchedFlipAnchor).
@@ -785,6 +793,9 @@ private:
     uint64_t latchedPresentationExitHeadroomUs() const;
     uint64_t scaledDisplayPeriodUs(uint64_t numerator,
                                    uint64_t denominator) const;
+    uint64_t nearRefreshRecoveryUs(uint64_t nowUs, uint64_t previousDisplayUs, uint64_t nominalUs,
+                                   uint64_t intervalUs, uint64_t bufferUs) const;
+    uint64_t shortestRecentGapUs(size_t window, size_t minimum) const;
     static uint64_t periodForRate(int rateHz, uint64_t fallbackUs);
     static uint64_t periodForRateQ16(int rateHz, uint64_t fallbackQ16);
     static uint64_t saturatingAdd(uint64_t left, uint64_t right);
@@ -841,8 +852,11 @@ private:
     bool m_LastCadenceUsedRtp = false;
 
     bool m_HaveLastSubmission = false;
+    bool m_HaveScheduledDeadline = false;
     bool m_CatchupActive = false;
     uint64_t m_LastSubmissionUs = 0;
+    uint64_t m_LastEnqueueUs = 0;
+    Vrr13::ScheduledHandoff m_ScheduledHandoff;
     // Earliest time the last submission can reach scanout; equals
     // m_LastSubmissionUs unless latchedFlipAnchor projects a latched flip.
     uint64_t m_SpacingAnchorUs = 0;

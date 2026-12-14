@@ -240,6 +240,7 @@ private:
     const bool m_NativeScheduledPresentation;
     const VrrCompositorCadence m_CompositorCadence;
     uint64_t m_LastActualSubmissionUs = 0;
+    uint64_t m_LastCompositionId = 0;
     bool m_WorkerStarted = false;
     std::atomic_bool m_CalibrationInvalidated { false };
     QByteArray m_InitialPlayoutProfile;

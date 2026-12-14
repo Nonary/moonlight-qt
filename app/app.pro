@@ -355,6 +355,7 @@ ffmpeg {
         streaming/video/ffmpeg-renderers/pacer/vrr/receivedriftclock.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/inputcoveragehistory.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/extrabufferslew.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/scheduledhandoff.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/sourcegapsmoothing.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/vrrframedroppolicy.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/vrrcatchup.h \
