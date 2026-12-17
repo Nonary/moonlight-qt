@@ -376,6 +376,10 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     parser.addToggleOption("swap-gamepad-buttons", "swap A/B and X/Y gamepad buttons (Nintendo-style)");
     parser.addToggleOption("steam-controller", "the direct driver for a USB or puck-connected Steam Controller (2026)");
     parser.addToggleOption("steam-controller-motion", "Steam Controller (2026) gyro and accelerometer");
+    parser.addToggleOption("steam-deck-keep-imu-on", "switching the Steam Deck's gyro back on when Steam turns it off");
+    parser.addToggleOption("steam-deck-motion", "the Steam Deck's built-in gyro and accelerometer on Steam's virtual gamepad");
+    parser.addToggleOption("steam-deck-extras", "the Steam Deck's back grips, trackpads and stick touch on Steam's virtual gamepad");
+    parser.addToggleOption("steam-deck-haptics", "the host's Steam Controller haptics on the Steam Deck's trackpads (needs --steam-deck-extras)");
     parser.addToggleOption("steam-controller-split-pads", "Steam Controller (2026) trackpads as DualShock touchpad halves");
     parser.addChoiceOption("steam-controller-grips", "Steam Controller (2026) grip buttons", m_SteamControllerGripsMap.keys());
     parser.addValueOption("steam-controller-rumble-hold", "Steam Controller (2026) rumble hold in ms (0 = unlimited)");
@@ -500,6 +504,10 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     // Resolve the Steam Controller (2026) driver options
     preferences->steamControllerDriver = parser.getToggleOptionValue("steam-controller", preferences->steamControllerDriver);
     preferences->steamControllerMotion = parser.getToggleOptionValue("steam-controller-motion", preferences->steamControllerMotion);
+    preferences->steamDeckKeepImuOn = parser.getToggleOptionValue("steam-deck-keep-imu-on", preferences->steamDeckKeepImuOn);
+    preferences->steamDeckMotion = parser.getToggleOptionValue("steam-deck-motion", preferences->steamDeckMotion);
+    preferences->steamDeckExtras = parser.getToggleOptionValue("steam-deck-extras", preferences->steamDeckExtras);
+    preferences->steamDeckHaptics = parser.getToggleOptionValue("steam-deck-haptics", preferences->steamDeckHaptics);
     preferences->steamControllerSplitPads = parser.getToggleOptionValue("steam-controller-split-pads", preferences->steamControllerSplitPads);
     if (parser.isSet("steam-controller-grips")) {
         preferences->steamControllerGrips = mapValue(m_SteamControllerGripsMap, parser.getChoiceOptionValue("steam-controller-grips"));
