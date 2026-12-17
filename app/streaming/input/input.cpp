@@ -4,6 +4,7 @@
 #include "settings/mappingmanager.h"
 #include "streaming/input/dualsensehaptics.h"
 #include "streaming/input/steamcontroller/steamcontrollerhost.h"
+#include "streaming/input/steamcontroller/steamcontrollerprotocol.h"
 #include "path.h"
 #include "utils.h"
 
@@ -268,10 +269,66 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
         m_SteamController = new SteamControllerRunner(config, prefs.steamControllerRumbleHold, m_SteamHost);
     }
 #endif
+
+#if HAVE_STEAM_DECK_MOTION
+    static_assert(SteamDeckMotion::MOTION_ACCEL == LI_MOTION_TYPE_ACCEL &&
+                  SteamDeckMotion::MOTION_GYRO == LI_MOTION_TYPE_GYRO &&
+                  SteamDeckMotion::TOUCH_DOWN == LI_TOUCH_EVENT_DOWN &&
+                  SteamDeckMotion::TOUCH_UP == LI_TOUCH_EVENT_UP &&
+                  SteamDeckMotion::TOUCH_MOVE == LI_TOUCH_EVENT_MOVE,
+                  "the Steam Deck module uses Moonlight's motion and touch event values");
+    static_assert(SteamDeckMotion::PADDLE1 == PADDLE1_FLAG && SteamDeckMotion::PADDLE2 == PADDLE2_FLAG &&
+                  SteamDeckMotion::PADDLE3 == PADDLE3_FLAG && SteamDeckMotion::PADDLE4 == PADDLE4_FLAG &&
+                  SteamDeckMotion::TOUCHPAD_CLICK == TOUCHPAD_FLAG &&
+                  SteamDeckMotion::LEFT_STICK_TOUCH == LEFT_STICK_TOUCH_FLAG &&
+                  SteamDeckMotion::RIGHT_STICK_TOUCH == RIGHT_STICK_TOUCH_FLAG &&
+                  SteamDeckMotion::LEFT_PAD_CLICK == LEFT_PAD_CLICK_FLAG &&
+                  SteamDeckMotion::RIGHT_PAD_CLICK == RIGHT_PAD_CLICK_FLAG &&
+                  SteamDeckMotion::LEFT_TRIGGER_CLICK == LEFT_TRIGGER_CLICK_FLAG &&
+                  SteamDeckMotion::RIGHT_TRIGGER_CLICK == RIGHT_TRIGGER_CLICK_FLAG,
+                  "the Steam Deck module uses Moonlight's button flags and the Steam Controller extension's");
+    // Started before initializeControllers() so Steam's pad for the Deck can be matched as
+    // it is announced. The reader thread calls the sinks; LiSend* is safe from any thread.
+    m_SteamDeckMotion = nullptr;
+    if (prefs.steamDeckMotion || prefs.steamDeckExtras) {
+        SteamDeckMotionLink::Features features;
+        features.motion = prefs.steamDeckMotion;
+        features.extras = prefs.steamDeckExtras;
+        // The haptics belong to the Steam Controller the extras make the host emulate.
+        features.haptics = prefs.steamDeckExtras && prefs.steamDeckHaptics;
+        SteamDeckMotionLink::Sinks sinks;
+        sinks.motion = [](uint8_t controllerNumber, uint8_t motionType, float x, float y, float z) {
+            LiSendControllerMotionEvent(controllerNumber, motionType, x, y, z);
+        };
+        sinks.state = [](int16_t controllerNumber, int16_t activeGamepadMask, int buttonFlags, uint8_t leftTrigger,
+                         uint8_t rightTrigger, int16_t leftStickX, int16_t leftStickY, int16_t rightStickX,
+                         int16_t rightStickY) {
+            LiSendMultiControllerEvent(controllerNumber, activeGamepadMask, buttonFlags, leftTrigger, rightTrigger,
+                                       leftStickX, leftStickY, rightStickX, rightStickY);
+        };
+        sinks.touch = [](uint8_t controllerNumber, uint8_t eventType, uint8_t touchpadIndex, uint32_t pointerId,
+                         float x, float y, float pressure) {
+            LiSendControllerTouchEvent2(controllerNumber, eventType, touchpadIndex, pointerId, x, y, pressure);
+        };
+        m_SteamDeckMotion = new SteamDeckMotionRunner(features, sinks);
+        // Set before any pad is attached: the reader only switches the IMU on for an attached pad.
+        m_SteamDeckMotion->link().setKeepImuOn(prefs.steamDeckKeepImuOn);
+        if (prefs.steamDeckMotion && !prefs.steamDeckKeepImuOn) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Steam Deck motion: not switching the IMU on; the Steam Input layout must keep the gyro on");
+        }
+    }
+#endif
 }
 
 SdlInputHandler::~SdlInputHandler()
 {
+#if HAVE_STEAM_DECK_MOTION
+    // Stop the reader thread while the connection is still up (this precedes LiStopConnection()).
+    delete m_SteamDeckMotion;
+    m_SteamDeckMotion = nullptr;
+#endif
+
 #if HAVE_STEAM_CONTROLLER_DRIVER
     // Nothing more goes to the host from the driver threads, then the stop sequence (motors
     // off, lizard mode back on) runs before the devices close. This precedes LiStopConnection().
@@ -430,6 +487,14 @@ void SdlInputHandler::notifyFocusLost()
         SteamControllerHost::notifyWindowFocus(false, m_BackgroundGamepad);
     }
 #endif
+
+#if HAVE_STEAM_DECK_MOTION
+    // The Deck's motion follows its SDL pad: with background input off, SDL stops the pad's
+    // events while unfocused, so the gyro stops too (a moving gyro gets one zero sample).
+    if (m_SteamDeckMotion != nullptr) {
+        m_SteamDeckMotion->link().setSuppressed(!m_BackgroundGamepad);
+    }
+#endif
 }
 
 void SdlInputHandler::notifyFocusGained()
@@ -437,6 +502,11 @@ void SdlInputHandler::notifyFocusGained()
 #if HAVE_STEAM_CONTROLLER_DRIVER
     if (m_SteamHost != nullptr) {
         SteamControllerHost::notifyWindowFocus(true, m_BackgroundGamepad);
+    }
+#endif
+#if HAVE_STEAM_DECK_MOTION
+    if (m_SteamDeckMotion != nullptr) {
+        m_SteamDeckMotion->link().setSuppressed(false);
     }
 #endif
 }

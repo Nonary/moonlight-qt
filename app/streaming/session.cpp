@@ -1,5 +1,6 @@
 #include "streaming/input/dualsensehaptics.h"
 #include "streaming/input/steamcontroller/steamcontrollerhost.h"
+#include "streaming/input/steamdeck/steamdecksdl.h"
 #include <QNetworkInterface>
 #ifdef Q_OS_LINUX
 #include <QFile>
@@ -74,6 +75,16 @@
 #endif
 
 #define CONN_TEST_SERVER "qt.conntest.moonlight-stream.org"
+
+// The host's Steam haptic relay: the Steam Deck's own pad takes the reports addressed to it (when its
+// haptics option is on), and the Steam Controller (2026) driver the rest.
+static void clSteamHaptic(uint16_t controllerNumber, uint8_t length, const uint8_t* report)
+{
+#if HAVE_STEAM_DECK_MOTION
+    if (SteamDeckMotionRunner::clSteamHaptic(controllerNumber, length, report)) return;
+#endif
+    SteamControllerHost::clSteamHaptic(controllerNumber, length, report);
+}
 
 CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
     Session::clStageStarting,
@@ -2233,6 +2244,7 @@ bool Session::startConnectionAsync()
     // k_ConnCallbacks, which keeps its V1 layout. They are delivered straight to the driver's
     // registry (not through the SDL event queue: haptics are latency sensitive and the driver
     // has its own writer thread). The extended common-c is required (steamcontrollerprotocol.h).
+    // clSteamHaptic offers each haptic report to the Steam Deck's own pad first.
     int err = LiStartConnectionWithSteamController(&hostInfo, &m_StreamConfig,
                                                    &k_ConnCallbacks,
                                                    &m_VideoCallbacks,
@@ -2243,7 +2255,7 @@ bool Session::startConnectionAsync()
 #else
                                                    nullptr,
 #endif
-                                                   SteamControllerHost::clSteamHaptic,
+                                                   clSteamHaptic,
                                                    SteamControllerHost::clSteamSettings);
     if (err != 0) {
         // We already displayed an error dialog in the stage failure
