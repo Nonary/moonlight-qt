@@ -6,6 +6,12 @@
 #include <cstdio>
 #include <limits>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "../../app/streaming/video/ffmpeg-renderers/d3d11displayconfig.h"
+#endif
 #include "../../app/streaming/video/ffmpeg-renderers/dxgiwaitable.h"
 
 namespace {
@@ -37,6 +43,67 @@ int main()
             ++failures;
         }
     };
+#ifdef _WIN32
+    {
+        DISPLAYCONFIG_PATH_INFO path{};
+        path.flags = DISPLAYCONFIG_PATH_ACTIVE | DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+        path.targetInfo.adapterId = {12, 3};
+        path.targetInfo.id = 7;
+        path.targetInfo.targetAvailable = TRUE;
+        path.targetInfo.targetModeInfoIdx = DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID;
+
+        DISPLAYCONFIG_MODE_INFO physical{};
+        physical.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+        physical.adapterId = path.targetInfo.adapterId;
+        physical.id = path.targetInfo.id;
+        auto& signal = physical.targetMode.targetVideoSignalInfo;
+        signal.pixelRate = 1633500000;
+        signal.hSyncFreq = {371250, 1};
+        signal.vSyncFreq = {165, 1};
+        signal.activeSize = {3840, 2160};
+        signal.totalSize = {4400, 2250};
+
+        auto wrongType = physical;
+        wrongType.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes{physical, wrongType};
+        const auto selected = [&] { return D3D11DisplayConfig::findTargetMode(path, modes); };
+        const auto recovered = selected();
+        check(recovered.mode == &modes[0] && !recovered.indexed,
+              "index 65535 can recover physical timing without qualifying it for adaptive flips");
+        modes[1] = physical;
+        modes[1].adapterId.HighPart++;
+        check(selected().mode == &modes[0], "target identity includes both halves of the adapter LUID");
+        modes[1] = physical;
+        check(!selected().mode, "duplicate matching target modes cannot be recovered");
+        modes[1].id++;
+        check(selected().mode == &modes[0], "different target IDs cannot make a match ambiguous");
+        path.flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
+        check(!selected().mode, "inactive paths cannot use recovered timing");
+        path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        path.targetInfo.targetAvailable = FALSE;
+        check(!selected().mode, "unavailable targets cannot use recovered timing");
+        path.targetInfo.targetAvailable = TRUE;
+        modes[0].targetMode.targetVideoSignalInfo.vSyncFreq.Denominator = 0;
+        check(!selected().mode, "missing signal timing cannot be recovered");
+
+        path.targetInfo.targetModeInfoIdx = 0;
+        check(selected().mode == &modes[0] && selected().indexed,
+              "an explicitly indexed matching mode retains its existing handling");
+        path.targetInfo.targetModeInfoIdx = 1;
+        check(!selected().mode, "an explicit index pointing to a different target fails closed");
+        path.targetInfo.targetModeInfoIdx = 2;
+        check(!selected().mode, "an out-of-range explicit index fails closed");
+
+        modes[0] = physical;
+        path.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        path.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        check(selected().mode == &modes[0] && !selected().indexed,
+              "legacy missing index uses the full-width sentinel");
+        path.targetInfo.modeInfoIdx = 0;
+        check(selected().mode == &modes[0] && selected().indexed,
+              "a legacy index still resolves its physical timing");
+    }
+#endif
     {
         using namespace DxgiWaitable;
         for (int bits = 0; bits < 8; ++bits)
