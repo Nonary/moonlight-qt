@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <cmath>
 #include <vector>
 
 namespace D3D11DisplayConfig {
@@ -56,6 +57,22 @@ inline TargetMode findTargetMode(const DISPLAYCONFIG_PATH_INFO& path,
             !signal.vSyncFreq.Numerator || !signal.vSyncFreq.Denominator ||
             !signal.activeSize.cx || !signal.activeSize.cy ||
             signal.totalSize.cx < signal.activeSize.cx || signal.totalSize.cy < signal.activeSize.cy) {
+        return {};
+    }
+    // Match replay's three relative rate checks. Comparing VSync to the
+    // pixel clock as well catches errors that compound across both axes.
+    constexpr long double tolerancePpm = 100.0L;
+    const auto withinTolerance = [=](long double observed, long double expected) {
+        return std::fabs(observed - expected) / expected * 1000000.0L <= tolerancePpm;
+    };
+    const auto pixelRate = static_cast<long double>(signal.pixelRate);
+    const auto hsync = static_cast<long double>(signal.hSyncFreq.Numerator) / signal.hSyncFreq.Denominator;
+    const auto vsync = static_cast<long double>(signal.vSyncFreq.Numerator) / signal.vSyncFreq.Denominator;
+    const auto totalWidth = static_cast<long double>(signal.totalSize.cx);
+    const auto totalHeight = static_cast<long double>(signal.totalSize.cy);
+    if (!withinTolerance(hsync, pixelRate / totalWidth) ||
+            !withinTolerance(vsync, hsync / totalHeight) ||
+            !withinTolerance(vsync, pixelRate / (totalWidth * totalHeight))) {
         return {};
     }
     return {match, false};
