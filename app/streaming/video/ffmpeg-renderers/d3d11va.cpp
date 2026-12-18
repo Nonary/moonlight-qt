@@ -3901,6 +3901,11 @@ void D3D11VARenderer::refreshVrrDisplayTiming()
 
         const DISPLAYCONFIG_VIDEO_SIGNAL_INFO& signal =
             targetMode.mode->targetMode.targetVideoSignalInfo;
+        if (!D3D11PresentPolicy::canPublishDisplaySignal(
+                targetMode.indexed, signal.vSyncFreq.Numerator, signal.vSyncFreq.Denominator,
+                m_DecoderParams.vrrDisplayRefreshHz)) {
+            continue;
+        }
         matchedTiming.signalValid = true;
         matchedTiming.signalModeIndexed = targetMode.indexed;
         matchedTiming.signalPixelRateHz = signal.pixelRate;

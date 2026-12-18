@@ -3224,6 +3224,9 @@ private:
 
 class GuardOnlyDxgiPresenter : public FakeVrrFramePresenter {
 public:
+    GuardOnlyDxgiPresenter(int displayHz, bool indexed)
+        : m_DisplayHz(displayHz), m_Indexed(indexed) {}
+
     VrrPresentFeedback presentAdaptive(const VrrPresentRequest& request) override
     {
         // Hold the simulated native operation's clock still so scheduler
@@ -3255,7 +3258,7 @@ public:
         feedback.nativeVblankVirtualizationDisabled = true;
         feedback.nativeDisplayConfigQueryResultValid = true;
         feedback.nativeDisplayPathValid = true;
-        feedback.nativeDisplayPathFlags = 1;
+        feedback.nativeDisplayPathFlags = m_Indexed ? 1 : 0x19; // Active, virtual mode, boosted.
         feedback.nativeDisplayTargetAvailable = true;
         feedback.nativeDisplaySourceAdapterLuid = 0x1234;
         feedback.nativeDisplaySourceId = 1;
@@ -3263,19 +3266,21 @@ public:
         feedback.nativeDisplayTargetId = 1;
         feedback.nativeDisplayRotation = 1;
         feedback.nativeDisplayScaling = 1;
-        feedback.nativeDisplayPathRefreshNumerator = 120;
+        feedback.nativeDisplayPathRefreshNumerator = m_Indexed ? 120 : 60;
         feedback.nativeDisplayPathRefreshDenominator = 1;
-        feedback.nativeDisplaySignalValid = true;
-        feedback.nativeDisplaySignalPixelRateHz = 297000000;
-        feedback.nativeDisplaySignalHSyncNumerator = 135000;
-        feedback.nativeDisplaySignalHSyncDenominator = 1;
-        feedback.nativeDisplaySignalVSyncNumerator = 120;
-        feedback.nativeDisplaySignalVSyncDenominator = 1;
-        feedback.nativeDisplaySignalActiveWidth = 1920;
-        feedback.nativeDisplaySignalActiveHeight = 1080;
-        feedback.nativeDisplaySignalTotalWidth = 2200;
-        feedback.nativeDisplaySignalTotalHeight = 1125;
-        feedback.nativeDisplaySignalScanLineOrdering = 1;
+        if (D3D11PresentPolicy::canPublishDisplaySignal(m_Indexed, 120, 1, m_DisplayHz)) {
+            feedback.nativeDisplaySignalValid = true;
+            feedback.nativeDisplaySignalPixelRateHz = 297000000;
+            feedback.nativeDisplaySignalHSyncNumerator = 135000;
+            feedback.nativeDisplaySignalHSyncDenominator = 1;
+            feedback.nativeDisplaySignalVSyncNumerator = 120;
+            feedback.nativeDisplaySignalVSyncDenominator = 1;
+            feedback.nativeDisplaySignalActiveWidth = 1920;
+            feedback.nativeDisplaySignalActiveHeight = 1080;
+            feedback.nativeDisplaySignalTotalWidth = 2200;
+            feedback.nativeDisplaySignalTotalHeight = 1125;
+            feedback.nativeDisplaySignalScanLineOrdering = 1;
+        }
         feedback.nativeRasterOpenResultValid = true;
         feedback.nativeRasterSourceValid = true;
         feedback.nativeRasterVidPnSourceId = 1;
@@ -3287,7 +3292,7 @@ public:
                 feedback.flipProtectionQueryStartUs = LiGetMicroseconds();
                 observation.predecessorKnown = m_Id != 0;
                 observation.statisticsValid = observation.predecessorKnown;
-                if (observation.statisticsValid) {
+                if (observation.statisticsValid && m_Indexed) {
                     auto& raster = feedback.nativeRasterBeforePresent;
                     raster.queryResultValid = true;
                     raster.queryStartUs = LiGetMicroseconds();
@@ -3328,6 +3333,8 @@ public:
         return feedback;
     }
 private:
+    const int m_DisplayHz;
+    const bool m_Indexed;
     uint64_t m_Id = 0;
 };
 
@@ -3633,7 +3640,7 @@ void testDxgiConfirmedRefreshFeedback()
     }
 }
 
-void testDxgiGuardWithoutAlignmentTrace()
+void testDxgiGuardWithoutAlignmentTrace(int displayHz, bool indexed)
 {
     resetFakeClock();
     // This fixture tests native guard evidence at an eligible source cadence.
@@ -3650,20 +3657,25 @@ void testDxgiGuardWithoutAlignmentTrace()
     qputenv("MOONLIGHT_VRR_TRACE", QFile::encodeName(tracePath));
     qputenv("MOONLIGHT_VRR_DEEP_TRACE", "0");
     qputenv("MOONLIGHT_VRR_ALIGN", "0");
-    GuardOnlyDxgiPresenter backend;
+    GuardOnlyDxgiPresenter backend(displayHz, indexed);
     backend.setCanLatch(true);
     PacerTelemetry telemetry;
     TrackedFrameLifetime lifetime[4];
     {
-        VrrPacingWorker worker(&backend, enabledConfig(), &telemetry);
+        auto config = enabledConfig();
+        config.displayRefreshHz = displayHz;
+        config.streamRateHz = displayHz / 2;
+        const uint64_t sourcePeriodUs = (1000000 + config.streamRateHz / 2) / config.streamRateHz;
+        VrrPacingWorker worker(&backend, config, &telemetry);
         expect(worker.start(), "DXGI guard trace worker must start");
         const uint64_t sourceStartUs = g_SteppedTestClockUs.load();
         for (int i = 0; i < 4; ++i) {
-            const uint64_t sourceSlotUs = sourceStartUs + uint64_t(i) * 16667;
+            const uint64_t sourceSlotUs = sourceStartUs + uint64_t(i) * sourcePeriodUs;
             expect(i == 0 || g_SteppedTestClockUs.load() <= sourceSlotUs,
                    "native guard fixture must complete before its next source slot");
             if (i != 0) g_SteppedTestClockUs.store(sourceSlotUs);
-            worker.submit(frame(i + 1, lifetime[i]));
+            worker.submit(makeTrackedPacedFrame(i + 1, i * (90000 / config.streamRateHz),
+                                                LiGetMicroseconds(), lifetime[i]));
             expect(backend.waitForPresentCount(size_t(i + 1)),
                    "DXGI guard fixture must present every frame");
             expect(waitFor([&] { return telemetryStats(telemetry).vrrPresentedFrames == uint64_t(i + 1); }),
@@ -3689,12 +3701,23 @@ void testDxgiGuardWithoutAlignmentTrace()
                    value("native_raster_after_query_result_valid") == 0 &&
                    value("latch_valid") == 0 && value("latch_time_kind") == 0,
                "guard-only trace must retain schema 6 without alignment, after probes, or fabricated display events");
-        const bool adaptive = rows == 2;
+        const bool signalExpected = displayHz == 120;
+        expect(value("display_refresh_hz") == uint64_t(displayHz) &&
+                   value("native_display_path_refresh_numerator") == (indexed ? 120 : 60) &&
+                   value("native_display_signal_valid") == signalExpected &&
+                   value("native_display_signal_vsync_numerator") == (signalExpected ? 120 : 0),
+               "the boosted signal is recorded only when its physical rate matches the capture");
+        const bool adaptive = indexed && rows == 2;
+        const bool protectionLatched = !adaptive && (indexed || value("latched_present") == 0);
         expect(value("native_present_sync_interval") == (adaptive ? 0 : 1) &&
                    value("native_present_flags") == (adaptive ? 0x200 : 0) &&
-                   value("flip_protection_latched") == (adaptive ? 0 : 1),
+                   value("flip_protection_latched") == protectionLatched,
                "unknown, active, and failed guard evidence must synchronize while a fresh blank remains adaptive");
-        if (rows > 1) {
+        if (!indexed) {
+            expect(value("native_raster_before_query_result_valid") == 0,
+                   "recovered timing cannot qualify native raster protection");
+        }
+        else if (rows > 1) {
             expect(value("native_raster_before_query_result_valid") == 1 &&
                        value("native_present_timing_valid") == 1 &&
                        value("flip_protection_checked") == 1 &&
@@ -3713,7 +3736,9 @@ void testDxgiGuardWithoutAlignmentTrace()
         expect(frameLifetime.releases == 1, "DXGI guard fixture must release each source once");
     if (const char* exportPath = SDL_getenv("MOONLIGHT_VRR_TEST_EXPORT_GUARD_TRACE")) {
         if (*exportPath) {
-            QFile exported(QString::fromLocal8Bit(exportPath));
+            QString path = QString::fromLocal8Bit(exportPath);
+            if (!indexed) path += QStringLiteral(".boosted-%1").arg(displayHz);
+            QFile exported(path);
             expect(exported.open(QIODevice::WriteOnly) &&
                        exported.write(expanded) == expanded.size(),
                    "guard-only trace must export complete CSV replay input");
@@ -4885,7 +4910,11 @@ int main()
         testSynchronizedCompositionFeedback(true);
     });
     runNamed("testDxgiConfirmedRefreshFeedback()", [&] { testDxgiConfirmedRefreshFeedback(); });
-    runNamed("testDxgiGuardWithoutAlignmentTrace()", [&] { testDxgiGuardWithoutAlignmentTrace(); });
+    runNamed("testDxgiGuardWithoutAlignmentTrace()", [&] {
+        testDxgiGuardWithoutAlignmentTrace(120, true);
+        testDxgiGuardWithoutAlignmentTrace(60, false);
+        testDxgiGuardWithoutAlignmentTrace(120, false);
+    });
     runNamed("testMetalFailedPreparationFeedback()", [&] { testMetalFailedPreparationFeedback(); });
     runNamed("testReconnectPreservesCompletedTraces()", [&] { testReconnectPreservesCompletedTraces(); });
     runNamed("testDeepTraceRequestsNativeObservationsWithoutChangingMode (warm start)", [&] {
