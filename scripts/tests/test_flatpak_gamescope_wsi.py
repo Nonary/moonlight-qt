@@ -137,14 +137,30 @@ class FlatpakGamescopeWsiTests(unittest.TestCase):
         self.add_layer('lib64', needs_preload=True)
         self.shared_library('lib64', 'libstdc++.so.6',
                             'int test_dependency(void) { return 0; }')
-        self.assertEqual(self.launch(VK_IMPLICIT_LAYER_PATH='/custom'),
-                         ('/existing', None, None))
+        inherited = self.shared_library('lib64', 'existing.so', 'int sentinel;')
+        for path in ('/custom', ''):
+            with self.subTest(path=path):
+                self.assertEqual(self.launch(VK_IMPLICIT_LAYER_PATH=path, LD_PRELOAD=inherited),
+                                 ('/existing', inherited, None))
 
     def test_disabled_wsi_does_not_select_lib64(self):
-        self.add_layer('lib64')
-        self.assertEqual(self.launch(DISABLE_GAMESCOPE_WSI='1'), ('/existing', None, None))
+        self.add_layer('lib64', needs_preload=True)
+        self.shared_library('lib64', 'libstdc++.so.6',
+                            'int test_dependency(void) { return 0; }')
+        for value in ('1', '', '0'):
+            with self.subTest(value=value):
+                self.assertEqual(self.launch(DISABLE_GAMESCOPE_WSI=value),
+                                 ('/existing', None, None))
 
     def test_other_steamos_release_preserves_normal_lib_search(self):
         self.os_release.write_text('ID=steamos\nVERSION_ID=3.9.1\n')
         self.add_layer('lib')
         self.assertEqual(self.launch(), ('/existing', None, None))
+
+        (self.host / 'usr/lib64').symlink_to('lib', target_is_directory=True)
+        self.shared_library('lib', 'libstdc++.so.6',
+                            'int test_dependency(void) { return 0; }')
+        for needs_preload in (False, True):
+            with self.subTest(needs_preload=needs_preload):
+                self.add_layer('lib', needs_preload=needs_preload)
+                self.assertEqual(self.launch(), ('/existing', None, None))

@@ -65,8 +65,10 @@ if [ "${ENABLE_GAMESCOPE_WSI:-}" = 1 ] && [ "${DISABLE_GAMESCOPE_WSI:-}" != 1 ];
     if is_steamos_310; then
         try_host_wsi /var/run/host/usr/lib /app/share/vulkan/implicit_layer.d "$@"
     fi
-    # The lib64 manifest lives outside Vulkan's default search directories.
-    if [ -z "${VK_IMPLICIT_LAYER_PATH:-}" ]; then
+    # A lib64 alias would bypass the SteamOS version guard for the same directory.
+    # Vulkan honors the presence of either variable, even with an empty value.
+    if [ -z "${VK_IMPLICIT_LAYER_PATH+x}" ] && [ -z "${DISABLE_GAMESCOPE_WSI+x}" ] &&
+       ! [ /run/host/usr/lib64 -ef /var/run/host/usr/lib ]; then
         try_host_wsi /run/host/usr/lib64 /app/share/moonlight/gamescope-wsi/lib64 "$@"
     fi
 fi
