@@ -61,7 +61,9 @@ inline TargetMode findTargetMode(const DISPLAYCONFIG_PATH_INFO& path,
     }
     // Match replay's three relative rate checks. Comparing VSync to the
     // pixel clock as well catches errors that compound across both axes.
-    constexpr long double tolerancePpm = 100.0L;
+    // Leave a margin below replay's 100 ppm cutoff for rounding differences
+    // between platforms that use different long double precisions.
+    constexpr long double tolerancePpm = 100.0L - 0.000001L;
     const auto withinTolerance = [=](long double observed, long double expected) {
         return std::fabs(observed - expected) / expected * 1000000.0L <= tolerancePpm;
     };

@@ -110,6 +110,18 @@ int main()
         check(selected().mode == &modes[0] && !selected().indexed,
               "fractional refresh and its rounded pixel clock can be recovered");
 
+        candidateSignal.pixelRate = 296703296;
+        candidateSignal.hSyncFreq = {135000000, 1001};
+        candidateSignal.vSyncFreq = {119988, 1001};
+        check(!selected().mode, "a recovered signal at the 100 ppm replay boundary must be omitted");
+        path.targetInfo.targetModeInfoIdx = 0;
+        check(selected().mode == &modes[0] && selected().indexed,
+              "the same signal remains valid when the path explicitly indexes it");
+        path.targetInfo.targetModeInfoIdx = DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID;
+        candidateSignal.vSyncFreq.Numerator = 119989;
+        check(selected().mode == &modes[0] && !selected().indexed,
+              "a recovered signal just inside the replay tolerance is accepted");
+
         candidateSignal = signal;
         modes[0].targetMode.targetVideoSignalInfo.vSyncFreq.Denominator = 0;
         check(!selected().mode, "missing signal timing cannot be recovered");
