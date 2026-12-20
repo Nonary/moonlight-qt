@@ -63,9 +63,19 @@ static void testAdmission() {
     backend.receive(1, pcm.data(), 240);
     backend.receive(0, pcm.data(), 240);
     require(!backend.playing() && backend.queue.empty(), "idle silence stays inactive across sequence wrap");
-    MlHapticsWrite16(pcm.data(), 1);
+    MlHapticsWrite16(pcm.data(), 0x8000);
     backend.receive(0, pcm.data(), 240);
     require(backend.queue.empty(), "idle silence still advances sequence; late waveform cannot restart playback");
+    MlHapticsWrite16(pcm.data(), 1);
+    MlHapticsWrite16(pcm.data() + 2, uint16_t(-1));
+    backend.receive(2, pcm.data(), 240);
+    require(!backend.playing() && backend.queue.empty(), "dither must not suppress ordinary rumble");
+    MlHapticsWrite16(pcm.data(), 0x8000);
+    backend.receive(3, pcm.data(), 240);
+    const auto effectEnd = backend.lastNonzero;
+    MlHapticsWrite16(pcm.data(), 1);
+    backend.receive(4, pcm.data(), 240);
+    require(backend.lastNonzero == effectEnd, "dither after an effect lets rumble priority expire");
 }
 
 static void testSpeakerWireAndNegotiation() {
@@ -783,7 +793,7 @@ int main(int argc, char** argv) {
         { std::lock_guard<std::mutex> lock(playback->mutex); playback->stopped = true; }
         playback->wake.notify_all(); playback->worker.join();
         { std::lock_guard<std::mutex> lock(playback->mutex); playback->stopped = false; }
-        MlHapticsWrite16(wave.data(), 1);
+        MlHapticsWrite16(wave.data(), 16000);
         for (unsigned i = 0; i < 1000; ++i) DualSenseHaptics::receive(0, 164 + i, wave.data(), 240);
         require(playback->queue.size() <= 8 && playback->queue.back().sequence == 1163, "bounded backlog");
         DualSenseHaptics::detach(0);

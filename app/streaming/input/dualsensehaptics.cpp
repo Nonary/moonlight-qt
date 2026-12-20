@@ -55,6 +55,9 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto staleChunk = std::chrono::milliseconds(40);
 constexpr auto idleTimeout = std::chrono::milliseconds(60);
+// The host's audio engine can keep an open endpoint at +-1 LSB dither, which
+// is far below anything the actuators render.
+constexpr int ditherLevel = 8;
 constexpr auto period = std::chrono::nanoseconds(32000000000LL / SAXENSE_RATE);
 
 struct Chunk {
@@ -147,10 +150,11 @@ struct Backend {
         latestSequence = sequence;
         haveInputSequence = true;
         const auto now = Clock::now();
-        const bool nonzero = std::any_of(pcm, pcm + frames * 4u,
-                                        [](uint8_t sample) { return sample != 0; });
+        bool nonzero = false;
+        for (unsigned i = 0; i < frames * 2u && !nonzero; ++i)
+            nonzero = std::abs(int16_t(MlHapticsRead16(pcm + i * 2))) > ditherLevel;
         if (nonzero) lastNonzero = now;
-        // An open USB audio endpoint can send zeros indefinitely. Once the
+        // An open USB audio endpoint can send silence indefinitely. Once the
         // effect has drained, those packets must neither acquire rumble
         // priority nor keep writing silence over ordinary rumble commands.
         if (!nonzero && !waveformMode && queue.empty()) return;
