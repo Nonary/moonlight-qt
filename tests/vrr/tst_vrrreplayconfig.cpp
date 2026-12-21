@@ -1707,6 +1707,18 @@ void VrrReplayConfigTest::rationalDisplayTiming()
         60000, 1001, periodPs));
     QCOMPARE(periodPs, uint64_t(16683333333));
 
+    QVERIFY(vrrPeriodPicosecondsFromRefreshRational(
+        1186813187, 19800000, periodPs));
+    QCOMPARE(periodPs, uint64_t(16683333331));
+
+    constexpr uint64_t maximum = std::numeric_limits<uint64_t>::max();
+    QVERIFY(vrrPeriodPicosecondsFromRefreshRational(maximum, maximum - 1, periodPs));
+    QCOMPARE(periodPs, uint64_t(1000000000000ULL));
+    QVERIFY(vrrPeriodPicosecondsFromRefreshRational(1000000000000ULL, maximum, periodPs));
+    QCOMPARE(periodPs, maximum);
+    QVERIFY(!vrrPeriodPicosecondsFromRefreshRational(999999999999ULL, maximum, periodPs));
+    QCOMPARE(periodPs, uint64_t(0));
+
     QVERIFY(!vrrPeriodPicosecondsFromRefreshRational(
         0, 1, periodPs));
     QCOMPARE(periodPs, uint64_t(0));

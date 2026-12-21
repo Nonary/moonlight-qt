@@ -180,6 +180,7 @@ private:
         uint32_t pathRefreshNumerator = 0;
         uint32_t pathRefreshDenominator = 0;
         bool signalValid = false;
+        bool signalModeIndexed = false;
         uint64_t signalPixelRateHz = 0;
         uint32_t signalHSyncNumerator = 0;
         uint32_t signalHSyncDenominator = 0;

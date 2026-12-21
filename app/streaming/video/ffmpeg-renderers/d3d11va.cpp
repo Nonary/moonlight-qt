@@ -3,6 +3,7 @@
 
 #include "d3d11va.h"
 #include "d3d11bindpolicy.h"
+#include "d3d11displayconfig.h"
 #include "d3d11fencewait.h"
 #include "dxutil.h"
 #include "path.h"
@@ -924,9 +925,13 @@ bool D3D11VARenderer::initialize(PDECODER_PARAMETERS params)
         LUID adapter = {};
         adapter.LowPart = static_cast<DWORD>(m_VrrDisplayTiming.sourceAdapterLuid);
         adapter.HighPart = static_cast<LONG>(m_VrrDisplayTiming.sourceAdapterLuid >> 32);
+        const QByteArray forceInterruptOverride = qgetenv("MOONLIGHT_VRR_COMPOSITION_FORCE_VSYNC_INTERRUPT");
+        const bool forceVSyncInterrupt = CompositionVSyncInterrupt::forced(
+            params->enableVrr && params->vrrDisplay && params->enableVsync && !params->testOnly,
+            params->frameRate, params->vrrDisplayRefreshHz, forceInterruptOverride.constData());
         const HRESULT compositionResult = m_CompositionPresenter.initialize(
             m_RenderDevice.Get(), info.info.win.window, swapChainDesc.Width, swapChainDesc.Height,
-            swapChainDesc.Format, adapter, m_VrrDisplayTiming.sourceId);
+            swapChainDesc.Format, adapter, m_VrrDisplayTiming.sourceId, forceVSyncInterrupt);
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Windows presentation timing: %s (result: %x)",
                     SUCCEEDED(compositionResult) ? "composition manager active" : "DXGI estimate fallback",
@@ -3476,10 +3481,12 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
             // A handle opened by GDI name is insufficient on cloned or
             // ambiguous outputs. Qualify the current physical path before
             // allowing its raster to authorize adaptive presentation.
+            // Recovered signal timing is usable for diagnostics. Keep flip
+            // protection when the OS did not index the mode from this path.
             if (observation.statisticsValid && !observation.pending &&
                     feedback.nativeVblankVirtualizationDisabled &&
                     m_VrrSameGpuOutput && m_VrrDisplayTiming.pathValid &&
-                    m_VrrDisplayTiming.targetAvailable && m_VrrDisplayTiming.signalValid &&
+                    m_VrrDisplayTiming.targetAvailable && m_VrrDisplayTiming.signalModeIndexed &&
                     m_VrrRenderAdapterLuidValid &&
                     m_VrrDisplayTiming.sourceAdapterLuid == m_VrrRenderAdapterLuid &&
                     m_VrrDisplayTiming.sourceId == m_VrrRasterVidPnSourceId &&
@@ -3887,31 +3894,20 @@ void D3D11VARenderer::refreshVrrDisplayTiming()
         matchedTiming.pathRefreshDenominator =
             path.targetInfo.refreshRate.Denominator;
 
-        const bool virtualMode =
-            (path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE) != 0;
-        const UINT32 targetModeIndex = virtualMode ?
-            path.targetInfo.targetModeInfoIdx :
-            path.targetInfo.modeInfoIdx;
-        const UINT32 invalidTargetModeIndex = virtualMode ?
-            DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID :
-            DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        if (targetModeIndex == invalidTargetModeIndex ||
-                targetModeIndex >= modes.size()) {
-            continue;
-        }
-        const DISPLAYCONFIG_MODE_INFO& mode = modes[targetModeIndex];
-        if (mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET ||
-                mode.id != path.targetInfo.id ||
-                mode.adapterId.HighPart !=
-                    path.targetInfo.adapterId.HighPart ||
-                mode.adapterId.LowPart !=
-                    path.targetInfo.adapterId.LowPart) {
+        const auto targetMode = D3D11DisplayConfig::findTargetMode(path, modes);
+        if (!targetMode.mode) {
             continue;
         }
 
         const DISPLAYCONFIG_VIDEO_SIGNAL_INFO& signal =
-            mode.targetMode.targetVideoSignalInfo;
+            targetMode.mode->targetMode.targetVideoSignalInfo;
+        if (!D3D11PresentPolicy::canPublishDisplaySignal(
+                targetMode.indexed, signal.vSyncFreq.Numerator, signal.vSyncFreq.Denominator,
+                m_DecoderParams.vrrDisplayRefreshHz)) {
+            continue;
+        }
         matchedTiming.signalValid = true;
+        matchedTiming.signalModeIndexed = targetMode.indexed;
         matchedTiming.signalPixelRateHz = signal.pixelRate;
         matchedTiming.signalHSyncNumerator =
             signal.hSyncFreq.Numerator;
