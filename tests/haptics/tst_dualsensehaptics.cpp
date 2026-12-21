@@ -63,9 +63,19 @@ static void testAdmission() {
     backend.receive(1, pcm.data(), 240);
     backend.receive(0, pcm.data(), 240);
     require(!backend.playing() && backend.queue.empty(), "idle silence stays inactive across sequence wrap");
-    MlHapticsWrite16(pcm.data(), 1);
+    MlHapticsWrite16(pcm.data(), 0x8000);
     backend.receive(0, pcm.data(), 240);
     require(backend.queue.empty(), "idle silence still advances sequence; late waveform cannot restart playback");
+    MlHapticsWrite16(pcm.data(), 1);
+    MlHapticsWrite16(pcm.data() + 2, uint16_t(-1));
+    backend.receive(2, pcm.data(), 240);
+    require(!backend.playing() && backend.queue.empty(), "dither must not suppress ordinary rumble");
+    MlHapticsWrite16(pcm.data(), 0x8000);
+    backend.receive(3, pcm.data(), 240);
+    const auto effectEnd = backend.lastNonzero;
+    MlHapticsWrite16(pcm.data(), 1);
+    backend.receive(4, pcm.data(), 240);
+    require(backend.lastNonzero == effectEnd, "dither after an effect lets rumble priority expire");
 }
 
 static void testSpeakerWireAndNegotiation() {
@@ -446,7 +456,7 @@ static void testTriggers() {
     require(memcmp(captured.data(), &report, sizeof(report)) == 0, "SDL trigger dispatch");
 }
 
-#if defined(_WIN32) || defined(HAVE_DUALSENSE_ALSA)
+#if defined(_WIN32) || defined(HAVE_DUALSENSE_ALSA) || defined(__APPLE__)
 void testUsbWorkerRouting() {
     struct RecordingUsb final : UsbPlayback {
         std::mutex deviceMutex;
@@ -502,6 +512,28 @@ void testUsbWorkerRouting() {
                     playback.output[i + 2] == 0.5f && playback.output[i + 3] == -0.5f,
                     "USB worker routes speaker and actuators to the correct channels");
         }
+    }
+}
+#endif
+
+#ifdef __APPLE__
+void testCoreAudioRing() {
+    CoreAudioPlayback playback;
+    constexpr size_t capacity = CoreAudioPlayback::ringFrames;
+    std::vector<float> input(700 * 4), output(capacity * 4, 9.0f);
+    float next = 1;
+    float expected = 1;
+    // 700-frame writes cross the end of the 960-frame ring.
+    for (int round = 0; round < 5; ++round) {
+        for (float& sample : input) sample = next++;
+        require(playback.renderFrames(input.data(), 700) == 700, "CoreAudio ring accepts a block");
+        require(playback.availableFrames() == long(capacity - 700), "CoreAudio ring reports free space");
+        playback.drain(output.data(), capacity);
+        for (size_t i = 0; i < 700 * 4; ++i)
+            require(output[i] == expected++, "CoreAudio ring keeps sample order across wrap");
+        for (size_t i = 700 * 4; i < capacity * 4; ++i)
+            require(output[i] == 0.0f, "CoreAudio underrun renders silence");
+        require(playback.availableFrames() == long(capacity), "CoreAudio ring drains completely");
     }
 }
 #endif
@@ -642,8 +674,11 @@ int main(int argc, char** argv) {
 #if defined(__linux__) || defined(_WIN32)
         testBluetoothSpeakerAndHaptics();
 #endif
-#if defined(_WIN32) || defined(HAVE_DUALSENSE_ALSA)
+#if defined(_WIN32) || defined(HAVE_DUALSENSE_ALSA) || defined(__APPLE__)
         testUsbWorkerRouting();
+#endif
+#ifdef __APPLE__
+        testCoreAudioRing();
 #endif
         testSpeakerWireAndNegotiation();
         testSpeakerQueueLifecycle();
@@ -758,7 +793,7 @@ int main(int argc, char** argv) {
         { std::lock_guard<std::mutex> lock(playback->mutex); playback->stopped = true; }
         playback->wake.notify_all(); playback->worker.join();
         { std::lock_guard<std::mutex> lock(playback->mutex); playback->stopped = false; }
-        MlHapticsWrite16(wave.data(), 1);
+        MlHapticsWrite16(wave.data(), 16000);
         for (unsigned i = 0; i < 1000; ++i) DualSenseHaptics::receive(0, 164 + i, wave.data(), 240);
         require(playback->queue.size() <= 8 && playback->queue.back().sequence == 1163, "bounded backlog");
         DualSenseHaptics::detach(0);

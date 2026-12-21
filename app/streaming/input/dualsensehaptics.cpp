@@ -18,11 +18,18 @@
 #include <fstream>
 #include <cstdio>
 #endif
+#ifdef __APPLE__
+#include <CoreAudio/CoreAudio.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/hid/IOHIDKeys.h>
+#include <cinttypes>
+#include <cstdio>
+#endif
 #include "dualsensehaptics.h"
 #include <ControllerHaptics.h>
 #include <ControllerSpeakerPcm.h>
 
-#if (defined(__linux__) || defined(_WIN32) || defined(MOONLIGHT_HAPTICS_TEST)) && SDL_VERSION_ATLEAST(2, 24, 0)
+#if (defined(__linux__) || defined(_WIN32) || defined(__APPLE__) || defined(MOONLIGHT_HAPTICS_TEST)) && SDL_VERSION_ATLEAST(2, 24, 0)
 #include "dualsensehid.h"
 #if defined(__linux__) || defined(_WIN32)
 #include "dualsensebtaudio.h"
@@ -48,6 +55,9 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto staleChunk = std::chrono::milliseconds(40);
 constexpr auto idleTimeout = std::chrono::milliseconds(60);
+// The host's audio engine can keep an open endpoint at +-1 LSB dither, which
+// is far below anything the actuators render.
+constexpr int ditherLevel = 8;
 constexpr auto period = std::chrono::nanoseconds(32000000000LL / SAXENSE_RATE);
 
 struct Chunk {
@@ -140,10 +150,11 @@ struct Backend {
         latestSequence = sequence;
         haveInputSequence = true;
         const auto now = Clock::now();
-        const bool nonzero = std::any_of(pcm, pcm + frames * 4u,
-                                        [](uint8_t sample) { return sample != 0; });
+        bool nonzero = false;
+        for (unsigned i = 0; i < frames * 2u && !nonzero; ++i)
+            nonzero = std::abs(int16_t(MlHapticsRead16(pcm + i * 2))) > ditherLevel;
         if (nonzero) lastNonzero = now;
-        // An open USB audio endpoint can send zeros indefinitely. Once the
+        // An open USB audio endpoint can send silence indefinitely. Once the
         // effect has drained, those packets must neither acquire rumble
         // priority nor keep writing silence over ordinary rumble commands.
         if (!nonzero && !waveformMode && queue.empty()) return;
@@ -428,8 +439,8 @@ struct Playback final : Backend {
     }
 };
 
-#if defined(_WIN32) || defined(HAVE_DUALSENSE_ALSA)
-// Both native USB renderers submit the same four channels in USB order.
+#if defined(_WIN32) || defined(HAVE_DUALSENSE_ALSA) || defined(__APPLE__)
+// All native USB renderers submit the same four channels in USB order.
 struct UsbPlayback : Backend {
     SDL_GameController* controller = nullptr;
     std::thread worker;
@@ -917,6 +928,187 @@ std::shared_ptr<Backend> openAlsaUsb(SDL_GameController* controller, const char*
 }
 #endif
 
+#ifdef __APPLE__
+// USB: macOS exposes the controller as a four-channel float output device. The
+// worker fills a lock-free ring that the CoreAudio I/O thread drains.
+struct CoreAudioPlayback final : UsbPlayback {
+    static constexpr size_t ringFrames = 960; // 20 ms, like the other USB renderers.
+    static constexpr UInt32 ioFrames = 256;
+
+    AudioObjectID device = kAudioObjectUnknown;
+    AudioDeviceIOProcID ioProc = nullptr;
+    std::array<float, ringFrames * 4> ring {};
+    std::atomic<uint64_t> written {0};
+    std::atomic<uint64_t> played {0};
+    std::mutex eventMutex;
+    std::condition_variable event;
+    bool signaled = false;
+
+    ~CoreAudioPlayback() override {
+        stop();
+        if (ioProc) {
+            AudioDeviceStop(device, ioProc);
+            AudioDeviceDestroyIOProcID(device, ioProc);
+        }
+    }
+
+    void notify() override {
+        { std::lock_guard<std::mutex> lock(eventMutex); signaled = true; }
+        event.notify_one();
+    }
+
+    bool waitForDevice(bool active) override {
+        std::unique_lock<std::mutex> lock(eventMutex);
+        if (active)
+            event.wait_for(lock, std::chrono::milliseconds(5), [&] { return signaled; });
+        else
+            event.wait(lock, [&] { return signaled; });
+        signaled = false;
+        return true;
+    }
+
+    long availableFrames() override {
+        return long(ringFrames - (written.load(std::memory_order_relaxed) -
+                                  played.load(std::memory_order_acquire)));
+    }
+
+    long renderFrames(const float* samples, size_t frames) override {
+        const auto position = written.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < frames; ++i)
+            std::copy_n(samples + i * 4, 4, ring.begin() + (position + i) % ringFrames * 4);
+        written.store(position + frames, std::memory_order_release);
+        return long(frames);
+    }
+
+    // Called on the real-time I/O thread. Must not block or allocate.
+    void drain(float* output, size_t frames) {
+        const auto position = played.load(std::memory_order_relaxed);
+        const auto ready = std::min<size_t>(frames, written.load(std::memory_order_acquire) - position);
+        for (size_t i = 0; i < ready; ++i)
+            std::copy_n(ring.begin() + (position + i) % ringFrames * 4, 4, output + i * 4);
+        std::fill(output + ready * 4, output + frames * 4, 0.0f);
+        played.store(position + ready, std::memory_order_release);
+    }
+
+    static OSStatus render(AudioObjectID, const AudioTimeStamp*, const AudioBufferList*,
+                           const AudioTimeStamp*, AudioBufferList* output,
+                           const AudioTimeStamp*, void* context) {
+        AudioBuffer& buffer = output->mBuffers[0];
+        if (output->mNumberBuffers == 1 && buffer.mNumberChannels == 4)
+            static_cast<CoreAudioPlayback*>(context)->drain(static_cast<float*>(buffer.mData),
+                                                            buffer.mDataByteSize / (4 * sizeof(float)));
+        return noErr;
+    }
+
+    bool open(AudioObjectID output) {
+        device = output;
+        const AudioObjectPropertyAddress bufferSize {kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeOutput,
+                                                     kAudioObjectPropertyElementMain};
+        // Best effort: the default I/O buffer works, with a few ms more latency.
+        AudioObjectSetPropertyData(device, &bufferSize, 0, nullptr, sizeof(ioFrames), &ioFrames);
+        return AudioDeviceCreateIOProcID(device, render, this, &ioProc) == noErr &&
+            AudioDeviceStart(device, ioProc) == noErr;
+    }
+};
+
+// SDL's HIDAPI path names the controller's IORegistry entry.
+bool usbLocation(const char* sdlPath, uint32_t& location) {
+    uint64_t entry = 0;
+    if (std::sscanf(sdlPath, "DevSrvsID:%" SCNu64, &entry) != 1) return false;
+    const io_service_t service = IOServiceGetMatchingService(0, IORegistryEntryIDMatching(entry));
+    if (!service) return false;
+    const CFTypeRef value = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDLocationIDKey),
+                                                            kCFAllocatorDefault, 0);
+    IOObjectRelease(service);
+    if (!value) return false;
+    const bool valid = CFGetTypeID(value) == CFNumberGetTypeID() &&
+        CFNumberGetValue(CFNumberRef(value), kCFNumberSInt32Type, &location);
+    CFRelease(value);
+    return valid;
+}
+
+template<class T>
+bool audioProperty(AudioObjectID object, AudioObjectPropertySelector selector,
+                   AudioObjectPropertyScope scope, T& value) {
+    const AudioObjectPropertyAddress address {selector, scope, kAudioObjectPropertyElementMain};
+    UInt32 size = sizeof(value);
+    return AudioObjectGetPropertyData(object, &address, 0, nullptr, &size, &value) == noErr;
+}
+
+std::vector<AudioObjectID> audioDevices() {
+    const AudioObjectPropertyAddress address {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
+                                              kAudioObjectPropertyElementMain};
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &address, 0, nullptr, &size) != noErr) return {};
+    std::vector<AudioObjectID> devices(size / sizeof(AudioObjectID));
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, nullptr, &size, devices.data()) != noErr) return {};
+    devices.resize(size / sizeof(AudioObjectID)); // A device can disappear between the calls.
+    return devices;
+}
+
+// The device UID of a USB audio interface contains the USB location:
+// AppleUSBAudioEngine:<manufacturer>:<product>:<location>:<interface>
+bool audioDeviceAt(AudioObjectID device, uint32_t location) {
+    CFStringRef value = nullptr;
+    if (!audioProperty(device, kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, value) || !value)
+        return false;
+    char uid[512] {}, field[16];
+    const bool converted = CFStringGetCString(value, uid, sizeof(uid), kCFStringEncodingUTF8);
+    CFRelease(value);
+    std::snprintf(field, sizeof(field), ":%" PRIx32 ":", location);
+    return converted && std::string(uid).rfind("AppleUSBAudioEngine:", 0) == 0 && std::strstr(uid, field);
+}
+
+// The microphone shares the location but has no output format.
+bool fourChannelOutput(AudioObjectID device) {
+    AudioStreamBasicDescription format {};
+    return audioProperty(device, kAudioDevicePropertyStreamFormat, kAudioObjectPropertyScopeOutput, format) &&
+        format.mFormatID == kAudioFormatLinearPCM && (format.mFormatFlags & kAudioFormatFlagIsFloat) &&
+        format.mBitsPerChannel == 32 && format.mChannelsPerFrame == 4 && format.mSampleRate == 48000;
+}
+
+AudioObjectID findUsbOutput(uint32_t location) {
+    for (const AudioObjectID device : audioDevices())
+        if (audioDeviceAt(device, location) && fourChannelOutput(device)) return device;
+    return kAudioObjectUnknown;
+}
+
+// The controller keeps its speaker off for USB audio until this report selects
+// it. The values match DualSenseBtAudio::make().
+bool enableSpeaker(SDL_GameController* controller) {
+    std::array<uint8_t, 47> effect {};
+    effect[0] = 0xa0;  // Speaker volume and audio control are valid.
+    effect[1] = 0x80;  // Audio control 2 is valid.
+    effect[5] = 0x64;  // Speaker volume.
+    effect[7] = 0x30;  // Output path: internal speaker.
+    effect[37] = 0x02; // Speaker preamp gain.
+    return SDL_GameControllerSendEffect(controller, effect.data(), int(effect.size())) == 0;
+}
+
+std::shared_ptr<Backend> openCoreAudioUsb(SDL_GameController* controller, const char* path) {
+    uint32_t location = 0;
+    if (!usbLocation(path, location)) return nullptr;
+    // After a hotplug, the audio device appears about 1.6 seconds after the gamepad.
+    // Wait here, although this pauses input, because the host reads capabilities
+    // only from the first controller arrival.
+    const auto deadline = Clock::now() + std::chrono::seconds(3);
+    AudioObjectID device = findUsbOutput(location);
+    while (device == kAudioObjectUnknown && Clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        device = findUsbOutput(location);
+    }
+    if (device == kAudioObjectUnknown) return nullptr;
+
+    auto playback = std::make_shared<CoreAudioPlayback>();
+    if (!playback->open(device)) return nullptr;
+    if (!enableSpeaker(controller))
+        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Cannot enable the DualSense speaker: %s", SDL_GetError());
+    playback->controller = controller;
+    playback->worker = std::thread([p = playback.get()] { p->play(CoreAudioPlayback::ringFrames); SDL_TLSCleanup(); });
+    return playback;
+}
+#endif
+
 std::mutex registryMutex;
 std::array<std::shared_ptr<Backend>, 16> registry;
 std::array<uint32_t, 16> speakerGenerationFloor{};
@@ -937,7 +1129,7 @@ std::shared_ptr<Backend> openUsb(SDL_GameController* controller, const char* pat
 
 bool DualSenseHaptics::attach(unsigned slot, SDL_GameController* controller) {
     if (slot >= registry.size()) return false;
-#if defined(_WIN32) || defined(HAVE_DUALSENSE_ALSA)
+#if defined(_WIN32) || defined(HAVE_DUALSENSE_ALSA) || defined(__APPLE__)
     if (controller && SDL_GameControllerGetVendor(controller) == 0x054c &&
         (SDL_GameControllerGetProduct(controller) == 0x0ce6 ||
          SDL_GameControllerGetProduct(controller) == 0x0df2)) {
@@ -951,6 +1143,9 @@ bool DualSenseHaptics::attach(unsigned slot, SDL_GameController* controller) {
 #ifdef _WIN32
             auto usb = openUsb(controller, path);
             const char* api = "WASAPI";
+#elif defined(__APPLE__)
+            auto usb = openCoreAudioUsb(controller, path);
+            const char* api = "CoreAudio";
 #else
             auto usb = openAlsaUsb(controller, path);
             const char* api = "ALSA";

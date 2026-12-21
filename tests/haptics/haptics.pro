@@ -14,7 +14,7 @@ win32 {
     LIBS += -L$$PWD/../../libs/windows/lib/$$SDL_ARCH -lSDL2 -lopus -lhid -lole32 -lcfgmgr32
 } else:macx {
     INCLUDEPATH += ../../libs/mac/include/SDL2
-    LIBS += -L$$PWD/../../libs/mac/lib -lSDL2
+    LIBS += -L$$PWD/../../libs/mac/lib -lSDL2 -framework CoreAudio -framework CoreFoundation -framework IOKit
     QMAKE_RPATHDIR += $$PWD/../../libs/mac/lib
 } else {
     CONFIG += link_pkgconfig

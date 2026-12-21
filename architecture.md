@@ -2267,9 +2267,11 @@ The client also advertises `ML_FF_HAPTICS_PCM` (`0x04`) in SDP. Vibeshine captur
 channel `0x08`. Both flags and the versioned payload are a coordinated extension
 in these forks; they are not an upstream Moonlight protocol guarantee.
 
-The session registers the waveform receive callback on both Windows and Linux
-with SDL 2.24 or newer. The common library advertises the SDP flag only when
-that callback is present; enabling the controller backend alone cannot enable
+The session registers the waveform receive callback on Windows, Linux and macOS
+with SDL 2.24 or newer. On macOS, only USB controllers have a renderer; a
+Bluetooth controller keeps conventional rumble. The common library advertises
+the SDP flag only when that callback is present; enabling the controller
+backend alone cannot enable
 waveform delivery. A Linux-only session callback guard previously left Windows
 controllers advertising `LI_CCAP_HAPTICS_PCM` while the connection omitted
 `ML_FF_HAPTICS_PCM`, so the host discarded their PCM feedback.
@@ -2287,7 +2289,7 @@ Output is padded to the descriptor's maximum report length while preserving the
 wait; timeout cancels and drains the operation before its buffer can be reused
 or freed. This is not a hard bound on a faulty driver's cancellation completion.
 Input stays with SDL. The separate speaker extension uses encrypted control type
-`0x5602` and negotiates on Windows and Linux. A controller advertises
+`0x5602` and negotiates on Windows, Linux and macOS. A controller advertises
 `LI_CCAP_PS_SPEAKER_PCM` after its renderer accepts output. The owner token and
 producer generation prevent queued samples from a previous controller binding
 from reaching its replacement. Bluetooth speaker audio uses 10.67 ms reports
@@ -2298,7 +2300,13 @@ available.
 For USB, Windows matches the SDL controller's HID container to its WASAPI render
 endpoint. It uses a four-channel shared mix when available and can open native
 four-channel PCM in exclusive mode when the shared mix is stereo. Linux matches
-the SDL HID or input path to a raw ALSA PCM on the same USB parent. USB playback
+the SDL HID or input path to a raw ALSA PCM on the same USB parent. macOS matches
+the HID location ID to the location in the CoreAudio device UID and requires that
+device's native four-channel 48 kHz float format. The worker fills a 20 ms
+lock-free ring, and the CoreAudio I/O thread drains it. After a hotplug, attach
+waits up to 3 seconds for the audio device, and input pauses during this wait.
+Attach also selects the internal speaker, which the controller leaves off for USB
+audio on macOS. USB playback
 writes 48 kHz audio with speaker samples in channels 1/2 and actuator samples in
 channels 3/4. The worker buffers up to 10 ms at startup, caps its software FIFO
 at 40 ms, and joins before SDL closes the controller. If the endpoint is busy
