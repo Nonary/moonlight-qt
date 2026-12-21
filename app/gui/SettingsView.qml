@@ -2420,6 +2420,85 @@ FocusScope {
                 }
 
                 ConsoleCheckBox {
+                    id: steamDeckMotionCheck
+                    hoverEnabled: true
+                    width: parent.width
+                    visible: Qt.platform.os === "linux"
+                    text: qsTr("Steam Deck: send the built-in gyro and accelerometer")
+                    font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
+                    checked: StreamingPreferences.steamDeckMotion
+                    onCheckedChanged: {
+                        StreamingPreferences.steamDeckMotion = checked
+                    }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 15000
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
+                    ToolTip.text: qsTr("Adds the Deck's own gyro and accelerometer to the controller Steam Input gives Moonlight. Buttons, sticks and your Steam Input layout are unchanged.") + "\n\n" +
+                                  qsTr("Steam turns the Deck's gyro off when the layout does not use it. Give Moonlight's Steam Input layout Gyro to Mouse with sensitivity 0.01 and dots per 360 at 1 px: the gyro stays on and the mouse does not move. If the gyro still stops, turn on the option below.") + "\n\n" +
+                                  qsTr("A host that emulates controllers by type (Sunshine, Apollo, Vibepollo) then creates a DualShock 4 or DualSense instead of an Xbox controller, so games show PlayStation button prompts.")
+                }
+
+                ConsoleCheckBox {
+                    id: steamDeckKeepImuOnCheck
+                    hoverEnabled: true
+                    width: parent.width
+                    visible: Qt.platform.os === "linux"
+                    enabled: steamDeckMotionCheck.checked
+                    text: qsTr("Steam Deck: switch the gyro back on when Steam turns it off")
+                    font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
+                    checked: StreamingPreferences.steamDeckKeepImuOn
+                    onCheckedChanged: {
+                        StreamingPreferences.steamDeckKeepImuOn = checked
+                    }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 10000
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
+                    ToolTip.text: qsTr("A fallback in case the always-on gyro binding in your Steam Input layout does not keep the gyro on: Moonlight sends the Deck's controller the \"gyro on\" command once a second, and at once when Steam turns it off (such as when its menu opens or closes).")
+                }
+
+                ConsoleCheckBox {
+                    id: steamDeckExtrasCheck
+                    hoverEnabled: true
+                    width: parent.width
+                    visible: Qt.platform.os === "linux"
+                    text: qsTr("Steam Deck: send the back grips, trackpads and stick touch")
+                    font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
+                    checked: StreamingPreferences.steamDeckExtras
+                    onCheckedChanged: {
+                        StreamingPreferences.steamDeckExtras = checked
+                    }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 10000
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
+                    ToolTip.text: qsTr("Adds the Deck's four back grips, both trackpads (touch, pressure and click) and stick touch to the controller Steam Input gives Moonlight. Buttons, sticks and your Steam Input layout are unchanged.") + " " +
+                                  qsTr("Leave the back grips and trackpads unbound in the Deck's Steam Input layout for Moonlight, or the host gets them twice.") + "\n\n" +
+                                  qsTr("Vibepollo with its virtual gamepad driver then creates a Steam Controller on the host; other hosts create a DualShock 4 with the trackpads on its touchpad and no back grips.")
+                }
+
+                ConsoleCheckBox {
+                    id: steamDeckHapticsCheck
+                    hoverEnabled: true
+                    width: parent.width
+                    visible: Qt.platform.os === "linux"
+                    enabled: steamDeckExtrasCheck.checked
+                    text: qsTr("Steam Deck: trackpad haptics from the host")
+                    font.pixelSize: Style.typeSize("body", settingsShell.Window.window)
+                    checked: StreamingPreferences.steamDeckHaptics
+                    onCheckedChanged: {
+                        StreamingPreferences.steamDeckHaptics = checked
+                    }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 10000
+                    ToolTip.visible: !settingsShell.desktopPreferences && hovered
+                    ToolTip.text: qsTr("Plays the haptics Steam on the host sends to the Steam Controller (trackpad ticks and clicks, and game rumble) on the Deck's own trackpad actuators, instead of as plain rumble.") + "\n\n" +
+                                  qsTr("Needs Vibepollo with its virtual gamepad driver. Moonlight writes these effects to the Deck's controller.")
+                }
+
+                ConsoleCheckBox {
                     id: steamControllerSplitPadsCheck
                     hoverEnabled: true
                     width: parent.width
