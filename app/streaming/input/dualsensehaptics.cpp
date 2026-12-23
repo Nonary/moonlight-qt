@@ -824,6 +824,7 @@ fs::path usbDevice(const fs::path& sysfsEntry) {
 
 struct AlsaPlayback final : UsbPlayback {
     snd_pcm_t* pcm = nullptr;
+    snd_pcm_uframes_t bufferFrames = 1920;
     std::vector<int16_t> output;
     std::mutex eventMutex;
     std::condition_variable event;
@@ -857,9 +858,18 @@ struct AlsaPlayback final : UsbPlayback {
     }
 
     long availableFrames() override {
-        const long avail = snd_pcm_avail_update(pcm);
+        long avail = snd_pcm_avail_update(pcm);
         if (avail == -EPIPE && snd_pcm_prepare(pcm) == 0)
-            return recover(snd_pcm_avail_update(pcm));
+            avail = snd_pcm_avail_update(pcm);
+        if (avail > long(bufferFrames)) {
+            const snd_pcm_sframes_t fwd =
+                snd_pcm_forward(pcm, snd_pcm_uframes_t(avail) - bufferFrames);
+            if (fwd >= 0) {
+                avail = snd_pcm_avail_update(pcm);
+            } else if (snd_pcm_prepare(pcm) == 0) {
+                avail = snd_pcm_avail_update(pcm);
+            }
+        }
         return recover(avail);
     }
 
@@ -884,6 +894,31 @@ bool enableUsbSpeaker(SDL_GameController* controller) {
     effect[7] = 0x30;  // Output path: internal speaker.
     effect[37] = 0x02; // Speaker preamp gain.
     return SDL_GameControllerSendEffect(controller, effect.data(), int(effect.size())) == 0;
+}
+
+// WirePlumber/ALSA can leave the DualSense PCM mixer muted or attenuated after
+// plug or hotplug (e.g. 77% / -23 dB or 0% / -100 dB).
+void setAlsaPcmVolumeMax(unsigned card) {
+    snd_mixer_t* mixer = nullptr;
+    const auto cardName = "hw:" + std::to_string(card);
+    if (snd_mixer_open(&mixer, 0) < 0) return;
+    if (snd_mixer_attach(mixer, cardName.c_str()) == 0 &&
+        snd_mixer_selem_register(mixer, nullptr, nullptr) == 0 &&
+        snd_mixer_load(mixer) == 0) {
+        snd_mixer_selem_id_t* sid = nullptr;
+        snd_mixer_selem_id_alloca(&sid);
+        snd_mixer_selem_id_set_index(sid, 0);
+        snd_mixer_selem_id_set_name(sid, "PCM");
+        if (snd_mixer_elem_t* elem = snd_mixer_find_selem(mixer, sid)) {
+            long minVol = 0, maxVol = 0;
+            if (snd_mixer_selem_has_playback_switch(elem))
+                snd_mixer_selem_set_playback_switch_all(elem, 1);
+            if (snd_mixer_selem_has_playback_volume(elem) &&
+                snd_mixer_selem_get_playback_volume_range(elem, &minVol, &maxVol) == 0)
+                snd_mixer_selem_set_playback_volume_all(elem, maxVol);
+        }
+    }
+    snd_mixer_close(mixer);
 }
 
 std::shared_ptr<Backend> openAlsaUsb(SDL_GameController* controller, const char* sdlPath,
@@ -924,19 +959,26 @@ std::shared_ptr<Backend> openAlsaUsb(SDL_GameController* controller, const char*
             if (snd_pcm_open(&playback->pcm, alsaName.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0)
                 continue;
             if (snd_pcm_set_params(playback->pcm, SND_PCM_FORMAT_S16, SND_PCM_ACCESS_RW_INTERLEAVED,
-                                   4, 48000, 0, 20000) == 0) {
-                // Tell ALSA to start with the first block. Short effects may never
-                // fill the entire device buffer.
+                                   4, 48000, 0, 40000) == 0) {
+                // Start on the first block and keep the USB stream running with
+                // automatic silence fill so brief underruns do not crackle.
                 snd_pcm_sw_params_t* sw;
                 snd_pcm_sw_params_alloca(&sw);
+                snd_pcm_uframes_t boundary = 0;
                 if (snd_pcm_sw_params_current(playback->pcm, sw) == 0 &&
+                    snd_pcm_sw_params_get_boundary(sw, &boundary) == 0 &&
                     snd_pcm_sw_params_set_start_threshold(playback->pcm, sw, 1) == 0 &&
+                    snd_pcm_sw_params_set_stop_threshold(playback->pcm, sw, boundary) == 0 &&
+                    snd_pcm_sw_params_set_silence_threshold(playback->pcm, sw, 0) == 0 &&
+                    snd_pcm_sw_params_set_silence_size(playback->pcm, sw, boundary) == 0 &&
                     snd_pcm_sw_params(playback->pcm, sw) == 0) {
-                    snd_pcm_uframes_t bufferSize = 960, periodSize = 240;
+                    snd_pcm_uframes_t bufferSize = 1920, periodSize = 240;
                     snd_pcm_get_params(playback->pcm, &bufferSize, &periodSize);
+                    playback->bufferFrames = bufferSize;
                     const size_t playFrames = std::clamp(size_t(bufferSize),
                                                          size_t(ML_SPEAKER_PCM_MAX_FRAMES),
                                                          size_t(1920));
+                    setAlsaPcmVolumeMax(card);
                     if (!enableUsbSpeaker(controller))
                         SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Cannot enable the DualSense speaker: %s", SDL_GetError());
                     playback->controller = controller;
