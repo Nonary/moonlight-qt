@@ -870,6 +870,21 @@ struct AlsaPlayback final : UsbPlayback {
                 avail = snd_pcm_avail_update(pcm);
             }
         }
+        // Prime a 15 ms silence cushion when starting empty or after an underrun
+        // so the next hardware period does not immediately overtake appl_ptr.
+        if (avail >= long(bufferFrames)) {
+            const snd_pcm_uframes_t leadIn = std::min<snd_pcm_uframes_t>(720, bufferFrames / 2);
+            if (leadIn > 0) {
+                const size_t count = size_t(leadIn) * 4;
+                if (output.size() < count) output.resize(count);
+                std::fill_n(output.begin(), count, int16_t{0});
+                const long written = snd_pcm_writei(pcm, output.data(), leadIn);
+                if (written >= 0 || written == -EAGAIN || written == -EINTR)
+                    avail = snd_pcm_avail_update(pcm);
+                else
+                    return recover(written);
+            }
+        }
         return recover(avail);
     }
 
@@ -958,8 +973,20 @@ std::shared_ptr<Backend> openAlsaUsb(SDL_GameController* controller, const char*
             const auto alsaName = "hw:" + std::to_string(card) + "," + std::to_string(pcmDevice);
             if (snd_pcm_open(&playback->pcm, alsaName.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0)
                 continue;
-            if (snd_pcm_set_params(playback->pcm, SND_PCM_FORMAT_S16, SND_PCM_ACCESS_RW_INTERLEAVED,
-                                   4, 48000, 0, 40000) == 0) {
+            snd_pcm_hw_params_t* hw;
+            snd_pcm_hw_params_alloca(&hw);
+            unsigned rate = 48000;
+            snd_pcm_uframes_t periodSize = 240;
+            snd_pcm_uframes_t bufferSize = 1920;
+            if (snd_pcm_hw_params_any(playback->pcm, hw) >= 0 &&
+                snd_pcm_hw_params_set_access(playback->pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED) == 0 &&
+                snd_pcm_hw_params_set_format(playback->pcm, hw, SND_PCM_FORMAT_S16_LE) == 0 &&
+                snd_pcm_hw_params_set_channels(playback->pcm, hw, 4) == 0 &&
+                snd_pcm_hw_params_set_rate_near(playback->pcm, hw, &rate, nullptr) == 0 &&
+                rate == 48000 &&
+                snd_pcm_hw_params_set_period_size_near(playback->pcm, hw, &periodSize, nullptr) == 0 &&
+                snd_pcm_hw_params_set_buffer_size_near(playback->pcm, hw, &bufferSize) == 0 &&
+                snd_pcm_hw_params(playback->pcm, hw) == 0) {
                 // Start on the first block and keep the USB stream running with
                 // automatic silence fill so brief underruns do not crackle.
                 snd_pcm_sw_params_t* sw;
@@ -972,7 +999,6 @@ std::shared_ptr<Backend> openAlsaUsb(SDL_GameController* controller, const char*
                     snd_pcm_sw_params_set_silence_threshold(playback->pcm, sw, 0) == 0 &&
                     snd_pcm_sw_params_set_silence_size(playback->pcm, sw, boundary) == 0 &&
                     snd_pcm_sw_params(playback->pcm, sw) == 0) {
-                    snd_pcm_uframes_t bufferSize = 1920, periodSize = 240;
                     snd_pcm_get_params(playback->pcm, &bufferSize, &periodSize);
                     playback->bufferFrames = bufferSize;
                     const size_t playFrames = std::clamp(size_t(bufferSize),
