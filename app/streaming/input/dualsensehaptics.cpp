@@ -48,6 +48,9 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto staleChunk = std::chrono::milliseconds(40);
 constexpr auto idleTimeout = std::chrono::milliseconds(60);
+// The host's audio engine can keep an open endpoint at +-1 LSB dither, which
+// is far below anything the actuators render.
+constexpr int ditherLevel = 8;
 constexpr auto period = std::chrono::nanoseconds(32000000000LL / SAXENSE_RATE);
 
 struct Chunk {
@@ -140,8 +143,9 @@ struct Backend {
         latestSequence = sequence;
         haveInputSequence = true;
         const auto now = Clock::now();
-        const bool nonzero = std::any_of(pcm, pcm + frames * 4u,
-                                        [](uint8_t sample) { return sample != 0; });
+        bool nonzero = false;
+        for (unsigned i = 0; i < frames * 2u && !nonzero; ++i)
+            nonzero = std::abs(int16_t(MlHapticsRead16(pcm + i * 2))) > ditherLevel;
         if (nonzero) lastNonzero = now;
         // An open USB audio endpoint can send zeros indefinitely. Once the
         // effect has drained, those packets must neither acquire rumble
@@ -820,6 +824,7 @@ fs::path usbDevice(const fs::path& sysfsEntry) {
 
 struct AlsaPlayback final : UsbPlayback {
     snd_pcm_t* pcm = nullptr;
+    std::vector<int16_t> output;
     std::mutex eventMutex;
     std::condition_variable event;
     bool signaled = false;
@@ -837,7 +842,7 @@ struct AlsaPlayback final : UsbPlayback {
     bool waitForDevice(bool active) override {
         std::unique_lock<std::mutex> lock(eventMutex);
         if (active)
-            event.wait_for(lock, std::chrono::milliseconds(5), [&] { return signaled; });
+            event.wait_for(lock, std::chrono::milliseconds(2), [&] { return signaled; });
         else
             event.wait(lock, [&] { return signaled; });
         signaled = false;
@@ -852,13 +857,19 @@ struct AlsaPlayback final : UsbPlayback {
     }
 
     long availableFrames() override {
-        return recover(snd_pcm_avail_update(pcm));
+        const long avail = snd_pcm_avail_update(pcm);
+        if (avail == -EPIPE && snd_pcm_prepare(pcm) == 0)
+            return recover(snd_pcm_avail_update(pcm));
+        return recover(avail);
     }
 
     long renderFrames(const float* samples, size_t frames) override {
-        std::array<int16_t, ML_SPEAKER_PCM_MAX_FRAMES * 4> output;
-        for (size_t i = 0; i < frames * 4; ++i)
-            output[i] = int16_t(samples[i] * 32768.0f);
+        const size_t count = frames * 4;
+        if (output.size() < count) output.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            const float scaled = std::clamp(samples[i] * 32768.0f, -32768.0f, 32767.0f);
+            output[i] = int16_t(scaled);
+        }
         return recover(snd_pcm_writei(pcm, output.data(), frames));
     }
 };
@@ -876,7 +887,8 @@ bool enableUsbSpeaker(SDL_GameController* controller) {
 }
 
 std::shared_ptr<Backend> openAlsaUsb(SDL_GameController* controller, const char* sdlPath,
-                                    const fs::path& sysClass = "/sys/class") {
+                                    const fs::path& sysClass = "/sys/class",
+                                    std::chrono::milliseconds waitBudget = std::chrono::seconds(3)) {
     const fs::path device(sdlPath);
     const auto node = device.filename();
     fs::path hid;
@@ -896,35 +908,47 @@ std::shared_ptr<Backend> openAlsaUsb(SDL_GameController* controller, const char*
     if (vendor != 0x054c || product != SDL_GameControllerGetProduct(controller)) return nullptr;
 
     auto playback = std::make_shared<AlsaPlayback>();
-    std::error_code error;
-    for (fs::directory_iterator entries(sysClass / "sound", error), end; !error && entries != end; entries.increment(error)) {
-        const auto name = entries->path().filename().string();
-        unsigned card, pcmDevice;
-        int consumed = 0;
-        if (std::sscanf(name.c_str(), "pcmC%uD%up%n", &card, &pcmDevice, &consumed) != 2 ||
-            size_t(consumed) != name.size() || usbDevice(entries->path()) != parent)
-            continue;
-        const auto alsaName = "hw:" + std::to_string(card) + "," + std::to_string(pcmDevice);
-        if (snd_pcm_open(&playback->pcm, alsaName.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0)
-            continue;
-        if (snd_pcm_set_params(playback->pcm, SND_PCM_FORMAT_S16, SND_PCM_ACCESS_RW_INTERLEAVED,
-                               4, 48000, 0, 20000) == 0) {
-            // Tell ALSA to start with the first block. Short effects may never
-            // fill the entire device buffer.
-            snd_pcm_sw_params_t* sw;
-            snd_pcm_sw_params_alloca(&sw);
-            if (snd_pcm_sw_params_current(playback->pcm, sw) == 0 &&
-                snd_pcm_sw_params_set_start_threshold(playback->pcm, sw, 1) == 0 &&
-                snd_pcm_sw_params(playback->pcm, sw) == 0) {
-                if (!enableUsbSpeaker(controller))
-                    SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Cannot enable the DualSense speaker: %s", SDL_GetError());
-                playback->controller = controller;
-                playback->worker = std::thread([p = playback.get()] { p->play(ML_SPEAKER_PCM_MAX_FRAMES); SDL_TLSCleanup(); });
-                return playback;
+    // After a hotplug, the PCM node can appear after hidraw or be briefly held
+    // by PipeWire/WirePlumber during device probing.
+    const auto deadline = Clock::now() + waitBudget;
+    for (;;) {
+        std::error_code error;
+        for (fs::directory_iterator entries(sysClass / "sound", error), end; !error && entries != end; entries.increment(error)) {
+            const auto name = entries->path().filename().string();
+            unsigned card, pcmDevice;
+            int consumed = 0;
+            if (std::sscanf(name.c_str(), "pcmC%uD%up%n", &card, &pcmDevice, &consumed) != 2 ||
+                size_t(consumed) != name.size() || usbDevice(entries->path()) != parent)
+                continue;
+            const auto alsaName = "hw:" + std::to_string(card) + "," + std::to_string(pcmDevice);
+            if (snd_pcm_open(&playback->pcm, alsaName.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0)
+                continue;
+            if (snd_pcm_set_params(playback->pcm, SND_PCM_FORMAT_S16, SND_PCM_ACCESS_RW_INTERLEAVED,
+                                   4, 48000, 0, 20000) == 0) {
+                // Tell ALSA to start with the first block. Short effects may never
+                // fill the entire device buffer.
+                snd_pcm_sw_params_t* sw;
+                snd_pcm_sw_params_alloca(&sw);
+                if (snd_pcm_sw_params_current(playback->pcm, sw) == 0 &&
+                    snd_pcm_sw_params_set_start_threshold(playback->pcm, sw, 1) == 0 &&
+                    snd_pcm_sw_params(playback->pcm, sw) == 0) {
+                    snd_pcm_uframes_t bufferSize = 960, periodSize = 240;
+                    snd_pcm_get_params(playback->pcm, &bufferSize, &periodSize);
+                    const size_t playFrames = std::clamp(size_t(bufferSize),
+                                                         size_t(ML_SPEAKER_PCM_MAX_FRAMES),
+                                                         size_t(1920));
+                    if (!enableUsbSpeaker(controller))
+                        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Cannot enable the DualSense speaker: %s", SDL_GetError());
+                    playback->controller = controller;
+                    playback->worker = std::thread([p = playback.get(), playFrames] { p->play(playFrames); SDL_TLSCleanup(); });
+                    return playback;
+                }
             }
+            snd_pcm_close(playback->pcm);
+            playback->pcm = nullptr;
         }
-        snd_pcm_close(playback->pcm);
-        playback->pcm = nullptr;
+        if (Clock::now() >= deadline) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Cannot open the DualSense's four-channel USB audio endpoint (ALSA)");
     return nullptr;
