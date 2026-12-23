@@ -863,6 +863,18 @@ struct AlsaPlayback final : UsbPlayback {
     }
 };
 
+// The controller keeps its speaker off for USB audio until this report selects
+// it. The values match DualSenseBtAudio::make().
+bool enableUsbSpeaker(SDL_GameController* controller) {
+    std::array<uint8_t, 47> effect {};
+    effect[0] = 0xa0;  // Speaker volume and audio control are valid.
+    effect[1] = 0x80;  // Audio control 2 is valid.
+    effect[5] = 0x64;  // Speaker volume.
+    effect[7] = 0x30;  // Output path: internal speaker.
+    effect[37] = 0x02; // Speaker preamp gain.
+    return SDL_GameControllerSendEffect(controller, effect.data(), int(effect.size())) == 0;
+}
+
 std::shared_ptr<Backend> openAlsaUsb(SDL_GameController* controller, const char* sdlPath,
                                     const fs::path& sysClass = "/sys/class") {
     const fs::path device(sdlPath);
@@ -904,6 +916,8 @@ std::shared_ptr<Backend> openAlsaUsb(SDL_GameController* controller, const char*
             if (snd_pcm_sw_params_current(playback->pcm, sw) == 0 &&
                 snd_pcm_sw_params_set_start_threshold(playback->pcm, sw, 1) == 0 &&
                 snd_pcm_sw_params(playback->pcm, sw) == 0) {
+                if (!enableUsbSpeaker(controller))
+                    SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Cannot enable the DualSense speaker: %s", SDL_GetError());
                 playback->controller = controller;
                 playback->worker = std::thread([p = playback.get()] { p->play(ML_SPEAKER_PCM_MAX_FRAMES); SDL_TLSCleanup(); });
                 return playback;

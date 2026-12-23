@@ -506,6 +506,49 @@ void testUsbWorkerRouting() {
 }
 #endif
 
+#ifdef HAVE_DUALSENSE_ALSA
+void testLinuxUsbSpeakerEnable() {
+    struct Capture {
+        int size = -1;
+        std::array<uint8_t, 47> bytes{};
+    } captured;
+    SDL_VirtualJoystickDesc desc{};
+    desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
+    desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
+    desc.naxes = SDL_CONTROLLER_AXIS_MAX;
+    desc.nbuttons = SDL_CONTROLLER_BUTTON_MAX;
+    desc.vendor_id = 0x054c;
+    desc.product_id = 0x0ce6;
+    desc.name = "DualSense USB speaker test";
+    desc.userdata = &captured;
+    desc.SendEffect = [](void* data, const void* effect, int size) -> int {
+        auto* out = static_cast<Capture*>(data);
+        out->size = size;
+        if (size != 47)
+            return -1;
+        memcpy(out->bytes.data(), effect, size);
+        return 0;
+    };
+    const int index = SDL_JoystickAttachVirtualEx(&desc);
+    require(index >= 0, "virtual controller attachment for USB speaker test");
+    SDL_GameController* controller = SDL_GameControllerOpen(index);
+    require(controller != nullptr, "virtual controller open for USB speaker test");
+    enableUsbSpeaker(controller);
+    SDL_GameControllerClose(controller);
+    SDL_JoystickDetachVirtual(index);
+    require(captured.size == 47, "USB speaker enable report is 47 bytes");
+    require(captured.bytes[0] == 0xa0 && captured.bytes[1] == 0x80 &&
+            captured.bytes[5] == 0x64 && captured.bytes[7] == 0x30 &&
+            captured.bytes[37] == 0x02,
+            "USB speaker enable report sets speaker audio fields");
+    for (size_t i = 0; i < captured.bytes.size(); ++i) {
+        if (i == 0 || i == 1 || i == 5 || i == 7 || i == 37)
+            continue;
+        require(captured.bytes[i] == 0x00, "USB speaker enable report leaves unrelated bytes zero");
+    }
+}
+#endif
+
 #if defined(__linux__) || defined(_WIN32)
 static void testBluetoothSpeakerAndHaptics() {
     {
@@ -644,6 +687,9 @@ int main(int argc, char** argv) {
 #endif
 #if defined(_WIN32) || defined(HAVE_DUALSENSE_ALSA)
         testUsbWorkerRouting();
+#endif
+#ifdef HAVE_DUALSENSE_ALSA
+        testLinuxUsbSpeakerEnable();
 #endif
         testSpeakerWireAndNegotiation();
         testSpeakerQueueLifecycle();
