@@ -824,7 +824,9 @@ fs::path usbDevice(const fs::path& sysfsEntry) {
 
 struct AlsaPlayback final : UsbPlayback {
     snd_pcm_t* pcm = nullptr;
-    snd_pcm_uframes_t bufferFrames = 1920;
+    snd_pcm_uframes_t bufferFrames = 2880;
+    uint64_t underruns = 0;
+    Clock::time_point lastUnderrunLog {};
     std::vector<int16_t> output;
     std::mutex eventMutex;
     std::condition_variable event;
@@ -862,18 +864,28 @@ struct AlsaPlayback final : UsbPlayback {
         if (avail == -EPIPE && snd_pcm_prepare(pcm) == 0)
             avail = snd_pcm_avail_update(pcm);
         if (avail > long(bufferFrames)) {
+            const long deficit = avail - long(bufferFrames);
+            ++underruns;
+            const auto now = Clock::now();
+            if (lastUnderrunLog == Clock::time_point{} ||
+                now - lastUnderrunLog >= std::chrono::seconds(5)) {
+                lastUnderrunLog = now;
+                SDL_LogWarn(SDL_LOG_CATEGORY_INPUT,
+                            "DualSense ALSA underrun #%llu (deficit %ld frames)",
+                            static_cast<unsigned long long>(underruns), deficit);
+            }
             const snd_pcm_sframes_t fwd =
-                snd_pcm_forward(pcm, snd_pcm_uframes_t(avail) - bufferFrames);
+                snd_pcm_forward(pcm, snd_pcm_uframes_t(deficit));
             if (fwd >= 0) {
                 avail = snd_pcm_avail_update(pcm);
             } else if (snd_pcm_prepare(pcm) == 0) {
                 avail = snd_pcm_avail_update(pcm);
             }
         }
-        // Prime a 15 ms silence cushion when starting empty or after an underrun
+        // Prime a 25 ms silence cushion when starting empty or after an underrun
         // so the next hardware period does not immediately overtake appl_ptr.
         if (avail >= long(bufferFrames)) {
-            const snd_pcm_uframes_t leadIn = std::min<snd_pcm_uframes_t>(720, bufferFrames / 2);
+            const snd_pcm_uframes_t leadIn = std::min<snd_pcm_uframes_t>(1200, bufferFrames / 2);
             if (leadIn > 0) {
                 const size_t count = size_t(leadIn) * 4;
                 if (output.size() < count) output.resize(count);
@@ -977,7 +989,7 @@ std::shared_ptr<Backend> openAlsaUsb(SDL_GameController* controller, const char*
             snd_pcm_hw_params_alloca(&hw);
             unsigned rate = 48000;
             snd_pcm_uframes_t periodSize = 240;
-            snd_pcm_uframes_t bufferSize = 1920;
+            snd_pcm_uframes_t bufferSize = 2880;
             if (snd_pcm_hw_params_any(playback->pcm, hw) >= 0 &&
                 snd_pcm_hw_params_set_access(playback->pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED) == 0 &&
                 snd_pcm_hw_params_set_format(playback->pcm, hw, SND_PCM_FORMAT_S16_LE) == 0 &&
@@ -1003,12 +1015,16 @@ std::shared_ptr<Backend> openAlsaUsb(SDL_GameController* controller, const char*
                     playback->bufferFrames = bufferSize;
                     const size_t playFrames = std::clamp(size_t(bufferSize),
                                                          size_t(ML_SPEAKER_PCM_MAX_FRAMES),
-                                                         size_t(1920));
+                                                         size_t(2880));
                     setAlsaPcmVolumeMax(card);
                     if (!enableUsbSpeaker(controller))
                         SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Cannot enable the DualSense speaker: %s", SDL_GetError());
                     playback->controller = controller;
-                    playback->worker = std::thread([p = playback.get(), playFrames] { p->play(playFrames); SDL_TLSCleanup(); });
+                    playback->worker = std::thread([p = playback.get(), playFrames] {
+                        SDL_SetThreadPriority(SDL_THREAD_PRIORITY_TIME_CRITICAL);
+                        p->play(playFrames);
+                        SDL_TLSCleanup();
+                    });
                     return playback;
                 }
             }
