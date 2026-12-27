@@ -6,6 +6,7 @@
 #include "SDL_compat.h"
 #include "settings/mappingmanager.h"
 #include "streaming/input/dualsensehaptics.h"
+#include "streaming/input/dualsenseuserlevels.h"
 #include "streaming/input/gamepadstickmerge.h"
 #include "streaming/input/rumbleroute.h"
 #include "streaming/input/steamcontroller/steamcontrollerhost.h"
@@ -1069,6 +1070,9 @@ void SdlInputHandler::setAdaptiveTriggers(uint16_t controllerNumber, DualSenseOu
 {
 #if SDL_VERSION_ATLEAST(2, 0, 16)
     if (controllerNumber < MAX_GAMEPADS && report != nullptr) {
+        const int triggerPercent = DualSenseUserLevels::triggerPercent.load(std::memory_order_relaxed);
+        DualSenseUserLevels::scaleTriggerEffect(report->leftTriggerEffectType, report->leftTriggerEffect, triggerPercent);
+        DualSenseUserLevels::scaleTriggerEffect(report->rightTriggerEffectType, report->rightTriggerEffect, triggerPercent);
         bool sent = false;
         for (int i = 0; i < MAX_GAMEPADS; i++) {
             GamepadState* state = &m_GamepadState[i];
@@ -1081,12 +1085,13 @@ void SdlInputHandler::setAdaptiveTriggers(uint16_t controllerNumber, DualSenseOu
             const int rc = SDL_GameControllerSendEffect(state->controller, report, sizeof(*report));
             sent = true;
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                        "Adaptive triggers player %d slot %d flags 0x%x types %u/%u rc %d%s",
+                        "Adaptive triggers player %d slot %d flags 0x%x types %u/%u trigger %d%% rc %d%s",
                         controllerNumber,
                         i,
                         report->validFlag0,
                         report->leftTriggerEffectType,
                         report->rightTriggerEffectType,
+                        triggerPercent,
                         rc,
                         rc != 0 ? SDL_GetError() : "");
         }

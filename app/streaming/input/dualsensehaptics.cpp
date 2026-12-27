@@ -19,6 +19,9 @@
 #include <cstdio>
 #endif
 #include "dualsensehaptics.h"
+#include "dualsenseuserlevels.h"
+#include <array>
+#include <cstring>
 #include <ControllerHaptics.h>
 #include <ControllerSpeakerPcm.h>
 
@@ -1048,6 +1051,14 @@ void DualSenseHaptics::resetSpeakerGenerationFloor() {
 
 void DualSenseHaptics::receive(uint16_t slot, uint32_t sequence, const uint8_t* pcm, uint16_t frames) {
     if (!pcm || frames == 0 || frames > ML_HAPTICS_MAX_FRAMES) return;
+    const int gain = DualSenseUserLevels::hapticsPercent.load(std::memory_order_relaxed);
+    if (gain == 0) return;
+    std::array<uint8_t, ML_HAPTICS_MAX_FRAMES * ML_HAPTICS_FRAME_BYTES> scaled;
+    if (gain != 100) {
+        std::memcpy(scaled.data(), pcm, static_cast<size_t>(frames) * ML_HAPTICS_FRAME_BYTES);
+        DualSenseUserLevels::scaleHapticsPcm(scaled.data(), frames, gain);
+        pcm = scaled.data();
+    }
     std::lock_guard<std::mutex> lock(registryMutex);
     if (slot >= registry.size() || !registry[slot]) return;
     registry[slot]->receive(sequence, pcm, frames);
@@ -1059,6 +1070,14 @@ void DualSenseHaptics::receiveSpeaker(uint16_t slot, uint64_t owner, uint32_t ge
                                       const uint8_t *pcm, uint16_t frames) {
   if (!pcm || frames == 0 || frames > ML_SPEAKER_PCM_MAX_FRAMES)
     return;
+  const int gain = DualSenseUserLevels::speakerPercent.load(std::memory_order_relaxed);
+  if (gain == 0) return;
+  std::array<uint8_t, ML_SPEAKER_PCM_MAX_FRAMES * ML_SPEAKER_PCM_FRAME_BYTES> scaled;
+  if (gain != 100) {
+    std::memcpy(scaled.data(), pcm, static_cast<size_t>(frames) * ML_SPEAKER_PCM_FRAME_BYTES);
+    DualSenseUserLevels::scaleSpeakerPcm(scaled.data(), frames, gain);
+    pcm = scaled.data();
+  }
   std::unique_lock<std::mutex> lock(registryMutex, std::try_to_lock);
   if (!lock.owns_lock()) return;
   if (slot >= registry.size() || !registry[slot])
