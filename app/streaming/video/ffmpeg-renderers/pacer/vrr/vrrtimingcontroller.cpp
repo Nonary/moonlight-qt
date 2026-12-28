@@ -495,9 +495,11 @@ void VrrTimingController::configureRefreshSlots()
 {
     Vrr13::RefreshSlots::Config refreshConfig;
     refreshConfig.periodUs = m_Parameters.fixedRefreshSlots != VrrFixedRefreshOff ? m_DisplayPeriodUs : 0;
+    refreshConfig.nominalRefreshHz = m_Config.displayRefreshHz;
     refreshConfig.targetPerMillion = m_Parameters.playoutOnTimeTargetPerMillion;
     refreshConfig.windowUs = std::max<uint64_t>(m_Parameters.playoutReadinessWindowUs, 1000000);
     refreshConfig.framePacing = m_Parameters.fixedRefreshSlots == VrrFixedRefreshPaced ||
+        m_Parameters.fixedRefreshSlots == VrrFixedRefreshFractionalPaced ||
         m_Parameters.fixedRefreshSlots == VrrFixedRefreshSkippedPaced ||
         m_Parameters.fixedRefreshSlots == VrrFixedRefreshBoundAllPaced ||
         m_Parameters.fixedRefreshSlots == VrrFixedRefreshLegacyPaced;
@@ -508,6 +510,8 @@ void VrrTimingController::configureRefreshSlots()
         refreshConfig.cadencePolicy = CadencePolicy::BoundAllIntervals;
     else if (m_Parameters.fixedRefreshSlots == VrrFixedRefreshSkippedPaced)
         refreshConfig.cadencePolicy = CadencePolicy::SkippedFrames;
+    else if (m_Parameters.fixedRefreshSlots != VrrFixedRefreshPaced)
+        refreshConfig.cadencePolicy = CadencePolicy::TrackSourcePhase;
     m_RefreshSlots.configure(refreshConfig);
 }
 

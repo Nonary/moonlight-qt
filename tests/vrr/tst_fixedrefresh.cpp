@@ -481,6 +481,117 @@ void testFractionalCadence(int sourceHz, int displayHz, uint64_t phaseUs)
           paced.name, "keep the average incoming rate across 300 frames", "%" PRIu64 " us", elapsed);
 }
 
+void testReadinessOnFractionalCadence(uint64_t phaseUs)
+{
+    const Policy paced{"50-on-60", true, true};
+    std::vector<FrameResult> results;
+    const auto outcome = run(paced, 1, Queue::Fifo, phaseUs, [](size_t, Rng&) { return Input{}; },
+                             720, 0, 50, 60, &results);
+    uint64_t maxSpacingUs = 0;
+    uint64_t maxResidenceUs = 0;
+    size_t replacements = 0;
+    uint64_t previousShownUs = 0;
+    for (const auto& frame : results) {
+        replacements += frame.replacementRequested;
+        if (frame.submissionUs)
+            maxResidenceUs = std::max(maxResidenceUs, frame.submissionUs - frame.decodedUs);
+        if (frame.shownUs) {
+            if (previousShownUs)
+                maxSpacingUs = std::max(maxSpacingUs, frame.shownUs - previousShownUs);
+            previousShownUs = frame.shownUs;
+        }
+    }
+    check(outcome.dropped == 0 && maxSpacingUs <= 33334 && maxResidenceUs < 20000 && replacements == 0,
+          paced.name, "keep clean fractional delivery within two refreshes without release",
+          "%.0f drops, spacing %" PRIu64 ", residence %" PRIu64 ", %zu replacement requests",
+          outcome.dropped, maxSpacingUs, maxResidenceUs, replacements);
+}
+
+void testReadinessAtCutoff(uint64_t decodeDelayUs)
+{
+    const Policy paced{"60-on-120/readiness", true, true};
+    std::vector<FrameResult> results;
+    const auto outcome = run(paced, 1, Queue::Fifo, 5800, [decodeDelayUs](size_t i, Rng&) {
+        return Input{i == 45 ? decodeDelayUs : 0};
+    }, 192, 40, 60, 120, &results);
+    check(outcome.events == 0 && outcome.dropped == 0 &&
+          results[45].shownUs - results[44].shownUs == 16667 &&
+          results[46].shownUs - results[45].shownUs == 16667,
+          paced.name, "keep two-refresh spacing when delayed preparation still makes the cutoff",
+          "%.0f uneven intervals, %.0f drops, display times %" PRIu64 "/%" PRIu64 "/%" PRIu64,
+          outcome.events, outcome.dropped, results[44].shownUs, results[45].shownUs, results[46].shownUs);
+}
+
+void testRecurringHandoff(int sourceHz, int displayHz, uint64_t phaseUs, size_t first,
+                          uint64_t handoffUs, bool missesCutoff)
+{
+    const Policy paced{"recurring FIFO handoff", true, true};
+    std::vector<FrameResult> results;
+    const auto outcome = run(paced, 1, Queue::Fifo, phaseUs, [first, handoffUs](size_t i, Rng&) {
+        Input input;
+        if (i >= first && (i - first) % 150 == 0) input.handoffUs = handoffUs;
+        return input;
+    }, 600, first - 1, sourceHz, displayHz, &results);
+    const uint64_t nextIntervalUs = results[first + 1].shownUs - results[first].shownUs;
+    const uint64_t regularIntervalUs = (1000000 + sourceHz / 2) / sourceHz;
+    const uint64_t missedRefreshUs = results[first - 1].shownUs + regularIntervalUs;
+    const int64_t actualLeadUs = int64_t(missedRefreshUs) - int64_t(results[first].submissionUs);
+    check((actualLeadUs < int64_t(kCutoffLeadUs)) == missesCutoff &&
+          outcome.events == (missesCutoff ? 1 : 0) && outcome.dropped == 0 &&
+          std::llabs(int64_t(nextIntervalUs) - int64_t(regularIntervalUs)) <= 1,
+          paced.name, "retain two-refresh spacing after the first genuine miss",
+          "lead %" PRId64 ", next interval %" PRIu64 ", %.0f uneven intervals, %.0f drops",
+          actualLeadUs, nextIntervalUs, outcome.events, outcome.dropped);
+}
+
+void testMatchedCutoffFeedback(bool missed)
+{
+    Vrr13::RefreshSlots slots;
+    Vrr13::RefreshSlots::Config config;
+    config.periodUs = 10000;
+    config.nominalRefreshHz = 100;
+    slots.configure(config);
+    const uint64_t period = config.periodUs;
+    const uint64_t first = 1100000;
+    for (size_t i = 0; i < Vrr13::RefreshSlots::GridSamplesRequired; ++i)
+        slots.observeRefresh(1000000 + i * period);
+
+    const uint64_t firstReady = first - 4000;
+    slots.plan(firstReady, first, firstReady, 0);
+    slots.observeSubmission(true, firstReady, firstReady, firstReady);
+    const uint64_t intended = first + 2 * period;
+    const uint64_t ready = intended - 4000;
+    const uint64_t submitted = intended - 1900;
+    slots.plan(ready, intended, ready, 1);
+    slots.observeSubmission(true, submitted, ready, submitted);
+
+    // The same handoff is ambiguous until the matched report identifies
+    // whether the first possible refresh was empty.
+    const uint64_t displayed = intended + (missed ? period : 0);
+    slots.observeRefresh(displayed);
+    slots.observePresented(submitted, displayed, first);
+    const auto next = slots.plan(intended + 2 * period - 4000, intended + 2 * period, displayed, 2);
+    check(next.refreshUs == displayed + 2 * period &&
+          next.holdUntilUs == displayed + period + config.guardUs,
+          "matched cutoff report", "use the reported display slot as the next cadence anchor",
+          "missed %d, hold %" PRIu64 ", planned %" PRIu64, int(missed), next.holdUntilUs, next.refreshUs);
+}
+
+void testLongIntegralCadence(int sourceHz, int displayHz, uint64_t phaseUs, size_t frames)
+{
+    const Policy paced{"long exact-ratio FIFO", true, true};
+    std::vector<FrameResult> results;
+    const auto outcome = run(paced, 1, Queue::Fifo, phaseUs, [](size_t, Rng&) { return Input{}; },
+                             frames, 0, sourceHz, displayHz, &results);
+    const auto replacements = std::count_if(results.begin(), results.end(), [](const FrameResult& frame) {
+        return frame.replacementRequested;
+    });
+    check(outcome.events == 0 && outcome.dropped == 0 && replacements == 0,
+          paced.name, "keep the exact refresh ratio without drift or release after 105 seconds",
+          "%d on %d Hz, %.0f uneven intervals, %.0f drops, %td replacement requests",
+          sourceHz, displayHz, outcome.events, outcome.dropped, replacements);
+}
+
 void testTimestampDeparture(uint32_t extraRtpTicks)
 {
     const Policy paced{"60-on-60/RTP departure", true, true};
@@ -597,6 +708,7 @@ int main(int argc, char** argv)
         {"refresh-grid", testRefreshGrid},
         {"eviction-boundary", [] {
             using Policy = Vrr13::RefreshSlots::CadencePolicy;
+            testQueueEvictionGap(Policy::ConfirmedOccupancy);
             testQueueEvictionGap(Policy::TrackSourcePhase);
             testQueueEvictionGap(Policy::SkippedFrames);
             testQueueEvictionGap(Policy::PreserveSourceGaps);
@@ -610,6 +722,22 @@ int main(int argc, char** argv)
         {"fractional", [] { testFractionalCadence(60, 100, 8000); }},
         {"fractional-phase", [] { testFractionalCadence(60, 100, 3000); }},
         {"integer-control", [] { testFractionalCadence(50, 100, 8000); }},
+        {"fractional-readiness", [] { testReadinessOnFractionalCadence(10000); }},
+        {"fractional-readiness-control", [] { testReadinessOnFractionalCadence(8000); }},
+        {"readiness-at-cutoff", [] { testReadinessAtCutoff(2200); }},
+        {"readiness-before-cutoff", [] { testReadinessAtCutoff(2000); }},
+        {"recurring-miss", [] { testRecurringHandoff(50, 100, 5208, 45, 2000, true); }},
+        {"recurring-miss-high-refresh", [] { testRecurringHandoff(60, 120, 5800, 180, 2600, true); }},
+        {"recurring-miss-control", [] { testRecurringHandoff(50, 100, 5208, 45, 1800, false); }},
+        {"recurring-miss-boundary", [] {
+            testRecurringHandoff(60, 120, 5800, 180, 2400, false);
+            testMatchedCutoffFeedback(false);
+            testMatchedCutoffFeedback(true);
+        }},
+        {"long-matched-rate", [] { testLongIntegralCadence(120, 120, 5800, 12600); }},
+        {"long-matched-rate-alternate-phase", [] { testLongIntegralCadence(120, 120, 5208, 13200); }},
+        {"long-double-refresh", [] { testLongIntegralCadence(60, 120, 8000, 10800); }},
+        {"long-integer-period", [] { testLongIntegralCadence(50, 100, 5208, 6000); }},
         {"rtp-departure", [] { testTimestampDeparture(36000); }},
         {"rtp-control", [] { testTimestampDeparture(0); }},
         {"rtp-rebase", [] { testTimestampDeparture(99000); }},

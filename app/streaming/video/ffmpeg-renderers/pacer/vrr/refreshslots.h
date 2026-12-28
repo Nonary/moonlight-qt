@@ -37,7 +37,7 @@ public:
     // cutoff; releasing then would trade one refresh for repeated misses.
     static constexpr uint64_t ReleaseQuietUs = 2000000;
 
-    enum class CadencePolicy { TrackSourcePhase, PreserveSourceGaps, BoundAllIntervals, SkippedFrames };
+    enum class CadencePolicy { ConfirmedOccupancy, TrackSourcePhase, PreserveSourceGaps, BoundAllIntervals, SkippedFrames };
 
     struct Config {
         uint64_t periodUs = 0;
@@ -45,7 +45,8 @@ public:
         uint64_t windowUs = 60000000;
         uint64_t guardUs = 250;
         bool framePacing = true;
-        CadencePolicy cadencePolicy = CadencePolicy::TrackSourcePhase;
+        CadencePolicy cadencePolicy = CadencePolicy::ConfirmedOccupancy;
+        int nominalRefreshHz = 0;
     };
 
     enum class Release : uint8_t {
@@ -64,7 +65,7 @@ public:
         uint64_t leadZeroRefreshUs = 0; // the refresh it would occupy without standing lead
         uint64_t standingUs = 0;        // whole refreshes of lead beyond that refresh
         uint64_t skippedCadenceUs = 0; // unshortened cadence for deciding whether a frame is late
-        int64_t cadenceRemainderUs = 0;
+        int64_t cadenceRemainder = 0;
         int frameNumber = -1;
         Release release = Release::None;
         uint64_t replacementWaitUs = 0; // how long to wait for the successor
@@ -103,7 +104,8 @@ public:
         m_LastStandingUs = 0;
         m_LastSkippedCadenceUs = 0;
         m_LastCadenceUs = 0;
-        m_CadenceRemainderUs = 0;
+        m_CadenceRemainder = 0;
+        m_LastCadenceSubmissionUs = 0;
         m_LastShownFrameNumber = -1;
         m_ReleasePending = false;
         m_PendingValid = false;
@@ -175,13 +177,24 @@ public:
         const uint64_t lead = first - submittedUs;
         if (lead > period) return;
         const uint64_t refreshes = (displayUs - first + period / 2) / period;
+        // The next refresh was empty if the predecessor had already shown.
+        const bool missedCutoff = refreshes == 1 && predecessorDisplayUs &&
+            predecessorDisplayUs + period / 2 < first;
         if (refreshes == 0) {
             m_MadeLeads[m_MadeCount++ % m_MadeLeads.size()] = lead;
         }
-        else if (refreshes == 1 && predecessorDisplayUs && predecessorDisplayUs + period / 2 < first) {
+        else if (missedCutoff) {
             // The first refresh after this submission showed nothing new: the
             // submission missed its cutoff rather than waiting behind a queue.
             m_MissedLeads[m_MissedCount++ % m_MissedLeads.size()] = lead;
+        }
+        if (m_Config.cadencePolicy == CadencePolicy::ConfirmedOccupancy &&
+                submittedUs == m_LastCadenceSubmissionUs &&
+                (refreshes == 0 || missedCutoff)) {
+            // Only the latest submission can still anchor the next plan.
+            const uint64_t shown = refreshAtOrAfter(displayUs - std::min(displayUs, period / 2));
+            m_LastShownUs = shown;
+            m_LastCadenceUs = keepSlotTime(m_LastCadenceUs, shown, period);
         }
     }
 
@@ -191,10 +204,7 @@ public:
     {
         const uint64_t period = periodUs();
         uint64_t made = 0, missed = 0;
-        for (size_t i = 0; i < std::min(m_MadeCount, m_MadeLeads.size()); ++i)
-            made = made ? std::min(made, m_MadeLeads[i]) : m_MadeLeads[i];
-        for (size_t i = 0; i < std::min(m_MissedCount, m_MissedLeads.size()); ++i)
-            missed = std::max(missed, m_MissedLeads[i]);
+        cutoffBounds(made, missed);
         uint64_t lead = DefaultCutoffLeadUs;
         if (made && missed && missed < made) lead = missed + (made - missed) / 2;
         else if (made) lead = std::min(made, DefaultCutoffLeadUs);
@@ -235,17 +245,23 @@ public:
         p.refreshUs = p.earliestRefreshUs;
         p.leadZeroRefreshUs = p.earliestRefreshUs;
         if (m_Config.framePacing && m_HaveShown) {
-            const bool trackPhase = m_Config.cadencePolicy == CadencePolicy::TrackSourcePhase;
+            const bool reconcileOccupancy = m_Config.cadencePolicy == CadencePolicy::ConfirmedOccupancy;
+            const bool trackPhase = reconcileOccupancy || m_Config.cadencePolicy == CadencePolicy::TrackSourcePhase;
             const bool unsettledSource = trackPhase && sourceDiscontinuity;
             const uint64_t sourceDeltaUs = sourceUs > m_LastShownSourceUs ? sourceUs - m_LastShownSourceUs : 0;
             uint64_t steps = 1;
             if (trackPhase && !unsettledSource) {
                 // Carry the fractional part so clean below-refresh delivery
                 // follows the source rate across several intervals.
-                const int64_t movementUs = int64_t(sourceDeltaUs) + m_CadenceRemainderUs;
-                steps = std::max<int64_t>(1, (movementUs + int64_t(period / 2)) / int64_t(period));
-                p.cadenceRemainderUs = std::max(-int64_t(period / 2),
-                                               movementUs - int64_t(steps * period));
+                const int64_t rate = reconcileOccupancy ? m_Config.nominalRefreshHz : 0;
+                const int64_t scale = std::max<int64_t>(1, rate);
+                // Keep the nominal fraction when applying the grid's learned
+                // adjustment. A rounded deadline need not round the cadence.
+                const int64_t cadencePeriod = rate > 0 ?
+                    1000000 + (int64_t(period) - int64_t(m_Config.periodUs)) * rate : int64_t(period);
+                const int64_t movement = int64_t(sourceDeltaUs) * scale + m_CadenceRemainder;
+                steps = std::max<int64_t>(1, (movement + cadencePeriod / 2) / cadencePeriod);
+                p.cadenceRemainder = std::max(-cadencePeriod / 2, movement - int64_t(steps) * cadencePeriod);
             }
             else if (!trackPhase) {
                 steps = std::max<uint64_t>(1, (sourceDeltaUs + period / 2) / period);
@@ -336,6 +352,8 @@ public:
             return 0;
         }
         const uint64_t period = periodUs();
+        const bool reconcileOccupancy = m_Config.cadencePolicy == CadencePolicy::ConfirmedOccupancy &&
+            m_Config.framePacing;
         uint64_t shown = std::max(p.refreshUs, refreshForSubmission(submissionUs));
         if (m_HaveShown) shown = std::max(shown, m_LastShownUs + period);
         const bool missed = shown > p.refreshUs + period / 2;
@@ -351,11 +369,19 @@ public:
         m_LastShownSourceUs = p.sourceUs;
         m_LastStandingUs = p.standingUs;
         m_LastSkippedCadenceUs = p.skippedCadenceUs;
-        if (m_Config.cadencePolicy == CadencePolicy::TrackSourcePhase) {
-            // Keep the estimated occupied slot for the one-slot hold. A
-            // guessed cutoff miss alone must not move the source cadence.
-            m_LastCadenceUs = std::max(p.refreshUs, refreshAfter(submissionUs));
-            m_CadenceRemainderUs = p.cadenceRemainderUs;
+        if (reconcileOccupancy || m_Config.cadencePolicy == CadencePolicy::TrackSourcePhase) {
+            // Keep the conservative occupancy for the one-slot hold. Commit
+            // the fractional steps from the submission's refresh, including
+            // a slip only when it crosses the tighter occupancy cutoff.
+            if (reconcileOccupancy) {
+                const uint64_t occupied = refreshAtOrAfter(submissionUs + occupancyCutoffLeadUs());
+                m_LastCadenceUs = keepSlotTime(p.refreshUs, occupied, period);
+            }
+            else {
+                m_LastCadenceUs = std::max(p.refreshUs, refreshAfter(submissionUs));
+            }
+            m_LastCadenceSubmissionUs = reconcileOccupancy ? submissionUs : 0;
+            m_CadenceRemainder = p.cadenceRemainder;
             if (m_LastCadenceUs + period / 4 >= m_LastSkippedCadenceUs)
                 m_LastSkippedCadenceUs = 0;
         }
@@ -393,6 +419,30 @@ public:
 private:
     struct Counts { uint64_t frames = 0, missed = 0, needed = 0; };
     struct Bucket { uint64_t tick = 0; Counts counts; };
+
+    static uint64_t keepSlotTime(uint64_t planned, uint64_t occupied, uint64_t period)
+    {
+        return std::max(planned, occupied) - std::min(planned, occupied) <= period / 4 ? planned : occupied;
+    }
+
+    void cutoffBounds(uint64_t& made, uint64_t& missed) const
+    {
+        for (size_t i = 0; i < std::min(m_MadeCount, m_MadeLeads.size()); ++i)
+            made = made ? std::min(made, m_MadeLeads[i]) : m_MadeLeads[i];
+        for (size_t i = 0; i < std::min(m_MissedCount, m_MissedLeads.size()); ++i)
+            missed = std::max(missed, m_MissedLeads[i]);
+    }
+
+    uint64_t occupancyCutoffLeadUs() const
+    {
+        uint64_t made = 0, missed = 0;
+        cutoffBounds(made, missed);
+        const uint64_t prior = made ? std::min(made, DefaultCutoffLeadUs) : DefaultCutoffLeadUs;
+        // Keep the uncertainty margin out of the committed cadence. Prefer
+        // the earlier slot near the prior cutoff until reports bound a miss.
+        const uint64_t lower = prior - std::min(prior, m_Config.guardUs);
+        return std::max(lower, missed && (!made || missed < made) ? missed + 1 : 0);
+    }
 
     uint64_t allowedMisses(uint64_t frames) const
     {
@@ -457,7 +507,8 @@ private:
     uint64_t m_LastShownUs = 0, m_LastShownSourceUs = 0, m_LastStandingUs = 0;
     uint64_t m_LastSkippedCadenceUs = 0;
     uint64_t m_LastCadenceUs = 0;
-    int64_t m_CadenceRemainderUs = 0;
+    int64_t m_CadenceRemainder = 0;
+    uint64_t m_LastCadenceSubmissionUs = 0;
     int m_LastShownFrameNumber = -1;
     bool m_HaveShown = false, m_ReleasePending = false;
     std::array<Bucket, Buckets> m_Buckets {};
