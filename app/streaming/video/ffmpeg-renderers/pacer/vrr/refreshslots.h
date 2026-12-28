@@ -43,6 +43,7 @@ public:
         uint64_t windowUs = 60000000;
         uint64_t guardUs = 250;
         bool framePacing = true;
+        bool preserveSourceGaps = false; // Replay of the original Frame Pacing policy.
     };
 
     enum class Release : uint8_t {
@@ -230,7 +231,14 @@ public:
             if (sourceUs > m_LastShownSourceUs)
                 steps = std::max<uint64_t>(1, (sourceUs - m_LastShownSourceUs + period / 2) / period);
             if (m_ReleasePending && steps > 1) --steps;
-            const uint64_t cadence = m_LastShownUs + steps * period;
+            // The worker holds only until the predecessor's refresh. A gap
+            // in source time (for example after queue eviction) cannot
+            // occupy extra refreshes if this frame is already ready.
+            uint64_t cadence = m_LastShownUs + steps * period;
+            if (!m_Config.preserveSourceGaps) {
+                const uint64_t nextRefreshUs = m_LastShownUs + period;
+                cadence = std::min(cadence, std::max(nextRefreshUs, p.earliestRefreshUs));
+            }
             p.holdUntilUs = m_LastShownUs + m_Config.guardUs;
             // The lead belongs to the sequence: a late frame that uses it up
             // still needed it. Its predecessor shows how much the cadence carries.

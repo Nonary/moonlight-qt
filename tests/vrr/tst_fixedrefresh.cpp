@@ -398,11 +398,61 @@ void testRefreshGrid()
           "without matched reports the cutoff lead is the prior", "%" PRIu64, slots.cutoffLeadUs());
 }
 
+void testQueueEvictionGap(bool preserveSourceGaps)
+{
+    // A 60 Hz stream has a ready successor after the worker evicts two
+    // queued frames. Its source time advances three frames, but the display
+    // can take it on the next refresh.
+    Vrr13::RefreshSlots slots;
+    Vrr13::RefreshSlots::Config config;
+    config.periodUs = 16667;
+    config.targetPerMillion = 995000;
+    config.windowUs = 120000000;
+    config.guardUs = 500;
+    config.preserveSourceGaps = preserveSourceGaps;
+    slots.configure(config);
+    const uint64_t period = config.periodUs;
+    uint64_t refresh = 1000000;
+    for (size_t i = 0; i < Vrr13::RefreshSlots::GridSamplesRequired; ++i, refresh += period)
+        slots.observeRefresh(refresh);
+
+    uint64_t source = refresh - 4 * period;
+    // Collect enough clean evidence that the planner could release lead.
+    for (int i = 0; i < 132; ++i, refresh += period, source += period) {
+        const uint64_t ready = refresh - 4000;
+        slots.plan(ready, source, ready);
+        slots.observeSubmission(true, ready, ready, ready);
+    }
+
+    source += 2 * period;
+    const uint64_t ready = refresh - 4000;
+    const char* scenario = preserveSourceGaps ? "queue-eviction/legacy-replay" : "queue-eviction";
+    const uint64_t expectedRefresh = preserveSourceGaps ? refresh + 2 * period : refresh;
+    const auto expectedRelease = preserveSourceGaps ?
+        Vrr13::RefreshSlots::Release::Lead : Vrr13::RefreshSlots::Release::None;
+    const auto plan = slots.plan(ready, source, ready);
+    check(plan.valid && plan.refreshUs == expectedRefresh, scenario, "plan the expected refresh",
+          "planned %" PRIu64 ", expected %" PRIu64, plan.refreshUs, expectedRefresh);
+    check(plan.release == expectedRelease, scenario, "use the expected release policy",
+          "release %d, expected %d", int(plan.release), int(expectedRelease));
+    const uint64_t shown = slots.observeSubmission(true, ready, ready, ready);
+    check(shown == expectedRefresh, scenario, "the submission occupies the expected refresh",
+          "modeled %" PRIu64 ", expected %" PRIu64, shown, expectedRefresh);
+
+    const uint64_t nextReady = ready + 50;
+    const auto next = slots.plan(nextReady, source + period, nextReady);
+    check(next.holdUntilUs == expectedRefresh + config.guardUs, scenario,
+          "hold the successor only until the occupied refresh passes",
+          "hold %" PRIu64 ", expected %" PRIu64, next.holdUntilUs, expectedRefresh + config.guardUs);
+}
+
 } // namespace
 
 int main()
 {
     testRefreshGrid();
+    testQueueEvictionGap(false);
+    testQueueEvictionGap(true);
     testAgainstUnifiedBuffer();
     testSourceDrift();
     std::printf("Fixed-refresh contracts: %d checks, %d failed\n", g_Checks, g_Failures);

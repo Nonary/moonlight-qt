@@ -427,8 +427,8 @@ VrrTimingParameters vrrTimingParametersForSession(
         parameters.playoutSmoothingResetSlewUs = 0;
     }
     if (fixedRefresh) {
-        parameters.fixedRefreshSlots = nativeScheduledPresentation ? 2 :
-            sessionConfig.smoothFrameTiming ? 1 : 3;
+        parameters.fixedRefreshSlots = nativeScheduledPresentation ? VrrFixedRefreshNative :
+            sessionConfig.smoothFrameTiming ? VrrFixedRefreshPaced : VrrFixedRefreshImmediate;
         // Replacement sheds phase measured against sub-refresh targets. The
         // refresh plan releases whole refreshes of lead itself.
         parameters.playoutCeilingPhaseReplacement = 0;
@@ -494,10 +494,12 @@ void VrrTimingController::reset()
 void VrrTimingController::configureRefreshSlots()
 {
     Vrr13::RefreshSlots::Config refreshConfig;
-    refreshConfig.periodUs = m_Parameters.fixedRefreshSlots != 0 ? m_DisplayPeriodUs : 0;
+    refreshConfig.periodUs = m_Parameters.fixedRefreshSlots != VrrFixedRefreshOff ? m_DisplayPeriodUs : 0;
     refreshConfig.targetPerMillion = m_Parameters.playoutOnTimeTargetPerMillion;
     refreshConfig.windowUs = std::max<uint64_t>(m_Parameters.playoutReadinessWindowUs, 1000000);
-    refreshConfig.framePacing = m_Parameters.fixedRefreshSlots == 1;
+    refreshConfig.framePacing = m_Parameters.fixedRefreshSlots == VrrFixedRefreshPaced ||
+        m_Parameters.fixedRefreshSlots == VrrFixedRefreshLegacyPaced;
+    refreshConfig.preserveSourceGaps = m_Parameters.fixedRefreshSlots == VrrFixedRefreshLegacyPaced;
     m_RefreshSlots.configure(refreshConfig);
 }
 
