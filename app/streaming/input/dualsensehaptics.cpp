@@ -49,6 +49,10 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto staleChunk = std::chrono::milliseconds(40);
 constexpr auto idleTimeout = std::chrono::milliseconds(60);
+// Bluetooth: how long speaker reports continue after the last nonzero sample.
+// Game audio has short silent stretches; switching between speaker and
+// haptics-only reports on each of them is audible as chopping.
+constexpr auto speakerHold = std::chrono::milliseconds(3000);
 constexpr auto period = std::chrono::nanoseconds(32000000000LL / SAXENSE_RATE);
 
 struct Chunk {
@@ -327,7 +331,7 @@ struct Playback final : Backend {
                     if (speakerFirstNonzero == Clock::time_point{}) speakerFirstNonzero = now;
                 }
                 // Bound latency if the network producer gets ahead.
-                if (speakerFifo.size() > DualSenseBtAudio::inputFrames * 2 * 4)
+                if (speakerFifo.size() > DualSenseBtAudio::inputFrames * 2 * 6)
                     speakerFifo.erase(speakerFifo.begin(), speakerFifo.end() - DualSenseBtAudio::inputFrames * 2);
             }
 #endif
@@ -369,10 +373,10 @@ struct Playback final : Backend {
             }
 #if defined(__linux__) || defined(_WIN32)
             const bool speakerPending = speaker && speakerLastNonzero != Clock::time_point{} &&
-                now - speakerLastNonzero <= std::chrono::milliseconds(80);
+                now - speakerLastNonzero <= speakerHold;
             if (speakerPending && !speakerPrimed &&
-                (speakerFifo.size() >= DualSenseBtAudio::inputFrames * 2 ||
-                 now - speakerFirstNonzero >= std::chrono::milliseconds(20))) speakerPrimed = true;
+                (speakerFifo.size() >= DualSenseBtAudio::inputFrames * 2 * 2 ||
+                 now - speakerFirstNonzero >= std::chrono::milliseconds(30))) speakerPrimed = true;
             const bool speakerActive = speakerPending && speakerPrimed;
             // Prebuffered samples also need discontinuity packets, including
             // silent ones, so the worker can discard obsolete audio promptly.
@@ -380,7 +384,8 @@ struct Playback final : Backend {
             std::array<int16_t, DualSenseBtAudio::inputFrames * 2> speakerSamples{};
             if (speakerActive) {
                 for (auto &sample : speakerSamples) {
-                    if (speakerFifo.empty()) break;
+                    // Ran dry: prime again, but keep the report format (silence).
+                    if (speakerFifo.empty()) { speakerPrimed = false; break; }
                     sample = speakerFifo.front();
                     speakerFifo.pop_front();
                 }
@@ -397,7 +402,9 @@ struct Playback final : Backend {
             lock.unlock();
             bool success = true;
 #if defined(__linux__) || defined(_WIN32)
-            if (speakerActive) {
+            // While pending, send speaker reports even before priming
+            // (silence), so the report format doesn't flip.
+            if (speakerPending) {
                 success = submitSpeakerFrame(outputOwner, [&](bool validOwner) {
                     if (!validOwner) return !includeHaptics || write(sequence++, samples);
                     std::array<uint8_t, DualSenseBtAudio::reportBytes> report{};
