@@ -922,6 +922,18 @@ std::mutex registryMutex;
 std::array<std::shared_ptr<Backend>, 16> registry;
 std::array<uint32_t, 16> speakerGenerationFloor{};
 std::array<std::weak_ptr<Backend>, 16> speakerGenerationOwner{};
+// One speaker owner per slot for the whole stream. A host that keeps the
+// controller allocated across a reconnect (USB <-> Bluetooth) ignores the
+// second arrival and keeps tagging speaker PCM with the first owner.
+std::array<uint64_t, 16> slotSpeakerOwner{};
+void adoptSlotOwner(unsigned slot, Backend& backend) { // registryMutex held
+    if (slotSpeakerOwner[slot]) {
+        backend.speakerOwnerToken = slotSpeakerOwner[slot];
+        SDL_LogInfo(SDL_LOG_CATEGORY_INPUT, "DualSense slot %u: kept the speaker owner across a reconnect", slot);
+    } else {
+        slotSpeakerOwner[slot] = backend.speakerOwnerToken;
+    }
+}
 #ifdef _WIN32
 std::shared_ptr<Backend> openUsb(SDL_GameController* controller, const char* path) {
     auto playback = std::make_shared<WasapiPlayback>();
@@ -983,6 +995,7 @@ bool DualSenseHaptics::attach(unsigned slot, SDL_GameController* controller) {
             }
             std::lock_guard<std::mutex> lock(registryMutex);
             if (registry[slot]) return false;
+            adoptSlotOwner(slot, *usb);
             registry[slot] = std::move(usb);
             SDL_LogInfo(SDL_LOG_CATEGORY_INPUT,
                         "DualSense USB speaker and waveform output ready for slot %u (%s)", slot, api);
@@ -1014,6 +1027,7 @@ bool DualSenseHaptics::attach(unsigned slot, SDL_GameController* controller) {
     if (registry[slot]) return false; // Single-controller merging is ambiguous.
     if (playback->speakerOutputReady())
         SDL_LogInfo(SDL_LOG_CATEGORY_INPUT, "DualSense Bluetooth speaker output ready for slot %u", slot);
+    adoptSlotOwner(slot, *playback);
     playback->worker = std::thread([p = playback.get()] { p->run(); });
     registry[slot] = std::move(playback);
     SDL_LogInfo(SDL_LOG_CATEGORY_INPUT, "DualSense Bluetooth waveform backend ready for slot %u (SAxense)", slot);
@@ -1066,6 +1080,8 @@ void DualSenseHaptics::resetSpeakerGenerationFloor() {
   std::lock_guard<std::mutex> lock(registryMutex);
   speakerGenerationFloor.fill(0);
   speakerGenerationOwner.fill({});
+  for (size_t i = 0; i < registry.size(); ++i)
+    slotSpeakerOwner[i] = registry[i] ? registry[i]->speakerOwnerToken.load() : 0;
 }
 
 void DualSenseHaptics::receive(uint16_t slot, uint32_t sequence, const uint8_t* pcm, uint16_t frames) {
