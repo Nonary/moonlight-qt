@@ -53,6 +53,13 @@ constexpr auto idleTimeout = std::chrono::milliseconds(60);
 // Game audio has short silent stretches; switching between speaker and
 // haptics-only reports on each of them is audible as chopping.
 constexpr auto speakerHold = std::chrono::milliseconds(3000);
+// Haptics jitter buffer, in SAxense reports (10.67 ms each). Hosts can deliver
+// haptics in bursts; start once hapticsPrime are buffered, and above
+// hapticsCap drop the oldest audio down to hapticsTrim.
+constexpr int hapticsPrime = 6, hapticsCap = 16, hapticsTrim = 8;
+constexpr size_t speakerQueueLimit = 16;
+// Speaker gaps up to this many frames (20 ms) are concealed instead of flushed.
+constexpr uint64_t speakerConcealFrames = 960;
 constexpr auto period = std::chrono::nanoseconds(32000000000LL / SAXENSE_RATE);
 
 struct Chunk {
@@ -103,6 +110,10 @@ struct Backend {
     uint64_t speakerNextSamplePosition = 0;
     bool haveSpeakerSequence = false;
     bool haveSpeakerSamplePosition = false;
+    // The last speaker block, repeated (fading) to conceal short gaps.
+    std::array<uint8_t, ML_SPEAKER_PCM_MAX_FRAMES * ML_SPEAKER_PCM_FRAME_BYTES> lastSpeakerPcm{};
+    uint16_t lastSpeakerFrames = 0;
+    unsigned concealRepeat = 0;
 
     virtual ~Backend() = default;
     virtual void notify() = 0; // Called with mutex held.
@@ -127,6 +138,7 @@ struct Backend {
         speakerGeneration = 0;
         haveSpeakerSequence = false;
         haveSpeakerSamplePosition = false;
+        lastSpeakerFrames = 0;
         notify();
     }
 
@@ -204,6 +216,37 @@ struct Backend {
         return;
       }
 
+      // A short gap in an otherwise continuous stream: fill it with the last
+      // block at halving level per block, instead of flushing and re-priming.
+      if (!generationChanged && !(flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY) &&
+          haveSpeakerSamplePosition && samplePosition > speakerNextSamplePosition &&
+          samplePosition - speakerNextSamplePosition <= speakerConcealFrames) {
+        uint64_t missing = samplePosition - speakerNextSamplePosition;
+        while (missing > 0) {
+          SpeakerChunk fill{};
+          fill.generation = generation;
+          fill.sequence = sequence;
+          fill.samplePosition = speakerNextSamplePosition;
+          fill.frames = uint16_t(missing < ML_SPEAKER_PCM_MAX_FRAMES ? missing : ML_SPEAKER_PCM_MAX_FRAMES);
+          fill.received = Clock::now();
+          if (lastSpeakerFrames > 0) {
+            const unsigned shift = concealRepeat++;
+            for (uint16_t f = 0; f < fill.frames; ++f) {
+              const uint16_t src = uint16_t(f % lastSpeakerFrames);
+              for (unsigned c = 0; c < ML_SPEAKER_PCM_FRAME_BYTES / 2; ++c) {
+                int16_t v;
+                memcpy(&v, lastSpeakerPcm.data() + src * ML_SPEAKER_PCM_FRAME_BYTES + c * 2, 2);
+                v = int16_t(shift >= 15 ? 0 : (v >> shift));
+                memcpy(fill.pcm.data() + f * ML_SPEAKER_PCM_FRAME_BYTES + c * 2, &v, 2);
+              }
+            }
+          }
+          if (speakerQueue.size() < speakerQueueLimit) speakerQueue.push_back(fill);
+          speakerNextSamplePosition += fill.frames;
+          missing -= fill.frames;
+        }
+        concealRepeat = 0;
+      }
       SpeakerChunk chunk{};
       chunk.generation = generation;
       chunk.sequence = sequence;
@@ -212,6 +255,8 @@ struct Backend {
       chunk.flags = flags;
       chunk.received = Clock::now();
       memcpy(chunk.pcm.data(), pcm, frames * ML_SPEAKER_PCM_FRAME_BYTES);
+      memcpy(lastSpeakerPcm.data(), pcm, frames * ML_SPEAKER_PCM_FRAME_BYTES);
+      lastSpeakerFrames = frames;
       if (generationChanged || (flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY) ||
           (haveSpeakerSamplePosition &&
            samplePosition != speakerNextSamplePosition)) {
@@ -220,7 +265,7 @@ struct Backend {
         speakerQueue.clear();
         chunk.flags |= ML_SPEAKER_PCM_FLAG_DISCONTINUITY;
       }
-      if (speakerQueue.size() >= 8) {
+      if (speakerQueue.size() >= speakerQueueLimit) {
         speakerQueue.clear();
         chunk.flags |= ML_SPEAKER_PCM_FLAG_DISCONTINUITY;
       }
@@ -285,6 +330,7 @@ struct Playback final : Backend {
         bool speakerPrimed = false;
 #endif
         auto deadline = Clock::now();
+        bool hapticsPrimed = false;
         std::unique_lock<std::mutex> lock(mutex);
         while (!stopped && !failed) {
             if (!active) {
@@ -348,8 +394,16 @@ struct Playback final : Backend {
                     SDL_AudioStreamClear(converter);
                 }
                 expected = chunk.sequence + 1; haveSequence = true;
-                if (SDL_AudioStreamAvailable(converter) > 4 * SAXENSE_PCM_BYTES)
-                    SDL_AudioStreamClear(converter);
+                if (SDL_AudioStreamAvailable(converter) > hapticsCap * SAXENSE_PCM_BYTES) {
+                    // Drop only the oldest excess and keep playing.
+                    uint8_t scrap[hapticsCap * SAXENSE_PCM_BYTES];
+                    int excess = SDL_AudioStreamAvailable(converter) - hapticsTrim * SAXENSE_PCM_BYTES;
+                    while (excess > 0) {
+                        const int n = excess < int(sizeof(scrap)) ? excess : int(sizeof(scrap));
+                        if (SDL_AudioStreamGet(converter, scrap, n) <= 0) break;
+                        excess -= n;
+                    }
+                }
                 if (SDL_AudioStreamPut(converter, chunk.pcm.data(), chunk.frames * 4) < 0) {
                     failed = true; break;
                 }
@@ -360,7 +414,10 @@ struct Playback final : Backend {
                 continue;
             }
             uint8_t samples[SAXENSE_PCM_BYTES] {};
-            if (SDL_AudioStreamAvailable(converter) >= SAXENSE_PCM_BYTES &&
+            const int buffered = SDL_AudioStreamAvailable(converter);
+            if (!hapticsPrimed && buffered >= hapticsPrime * SAXENSE_PCM_BYTES) hapticsPrimed = true;
+            if (hapticsPrimed && buffered < SAXENSE_PCM_BYTES) hapticsPrimed = false;
+            if (hapticsPrimed && buffered >= SAXENSE_PCM_BYTES &&
                 SDL_AudioStreamGet(converter, samples, sizeof(samples)) != sizeof(samples)) {
                 failed = true; break;
             }
@@ -369,6 +426,7 @@ struct Playback final : Backend {
             if (hapticsIdle) {
                 SDL_AudioStreamClear(converter);
                 memset(samples, 0, sizeof(samples));
+                hapticsPrimed = false;
                 waveformMode = false; haveSequence = false;
             }
 #if defined(__linux__) || defined(_WIN32)
@@ -420,8 +478,10 @@ struct Playback final : Backend {
             lock.lock();
             failed = !success;
             if (!active) waveformMode = false;
-            // Do not burst old samples after a scheduler stall.
-            deadline = std::max(deadline + period, Clock::now());
+            // Keep the report cadence: a late wake is caught up on the next
+            // ticks. Do not burst old samples after a real scheduler stall.
+            deadline += period;
+            if (Clock::now() - deadline > 4 * period) deadline = Clock::now();
         }
         queue.clear();
         speakerQueue.clear();

@@ -523,10 +523,21 @@ static void testBluetoothSpeakerAndHaptics() {
                 (probe.speakerQueue.front().flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY),
                 "silent generation change reaches the pending prebuffer as a boundary");
         probe.speakerQueue.clear();
+        // A short gap (240 frames) is concealed: a fill block, then the
+        // packet, and no boundary that would flush the pending prebuffer.
         probe.receiveSpeaker(owner, 2, 1, 480, 0, silent.data(), 240);
+        require(probe.speakerQueue.size() == 2 &&
+                probe.speakerQueue.front().samplePosition == 240 &&
+                probe.speakerQueue.front().frames == 240 &&
+                !(probe.speakerQueue.front().flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY) &&
+                !(probe.speakerQueue.back().flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY),
+                "short silent sample gap is concealed, not a boundary");
+        probe.speakerQueue.clear();
+        // A long gap (2000 frames, over 20 ms) still reaches the prebuffer as a boundary.
+        probe.receiveSpeaker(owner, 2, 2, 2720, 0, silent.data(), 240);
         require(probe.speakerQueue.size() == 1 &&
                 (probe.speakerQueue.front().flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY),
-                "silent sample gap reaches the pending prebuffer as a boundary");
+                "long silent sample gap reaches the pending prebuffer as a boundary");
     }
     struct MixedOutput final : DualSenseHidOutput {
         std::mutex mutex;
