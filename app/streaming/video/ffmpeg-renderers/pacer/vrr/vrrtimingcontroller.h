@@ -273,7 +273,8 @@ enum VrrFixedRefreshMode : uint64_t {
     VrrFixedRefreshNative = 2,     // A compositor or native scheduler paces frames.
     VrrFixedRefreshImmediate = 3,  // The worker submits each frame when ready.
     VrrFixedRefreshBoundAllPaced = 4, // Historical replay of readiness-bounded cadence.
-    VrrFixedRefreshPaced = 5,      // Frame Pacing that bounds gaps after skipped frames.
+    VrrFixedRefreshSkippedPaced = 5, // Historical replay of skipped-frame cadence.
+    VrrFixedRefreshPaced = 6,      // Frame Pacing with a fractional source phase.
 };
 
 // Current smoothing modes. Numeric values are serialized, not revision selectors.
@@ -302,7 +303,8 @@ struct VrrTimingParameters {
     bool fixedRefreshWorkerPaced() const
     {
         return fixedRefreshSlots == VrrFixedRefreshLegacyPaced || fixedRefreshSlots == VrrFixedRefreshBoundAllPaced ||
-            fixedRefreshSlots == VrrFixedRefreshImmediate || fixedRefreshSlots == VrrFixedRefreshPaced;
+            fixedRefreshSlots == VrrFixedRefreshImmediate || fixedRefreshSlots == VrrFixedRefreshSkippedPaced ||
+            fixedRefreshSlots == VrrFixedRefreshPaced;
     }
     bool enforceScanoutSpacing() const { return playoutAdaptiveOnly < 2 && !fixedRefreshWorkerPaced(); }
 

@@ -61,6 +61,7 @@ struct Input {
     uint64_t handoffUs = 0;     // worker wake and present-call delay after the target
     uint64_t earlyUs = 0;       // decode completion before the steady pipeline
     bool omitted = false;
+    uint32_t extraRtpTicks = 0; // departure from the steady source clock
 };
 
 struct Report { uint64_t id = 0, displayUs = 0, observedUs = 0; };
@@ -125,6 +126,7 @@ struct Outcome {
 
 struct FrameResult {
     uint64_t plannedUs = 0, cutoffUs = 0, submissionUs = 0, shownUs = 0;
+    uint64_t decodedUs = 0, targetUs = 0;
     bool replacementRequested = false;
 };
 
@@ -137,7 +139,7 @@ struct Policy {
 template<class MakeInput>
 Outcome run(const Policy& policy, int latencyMode, Queue queue, uint64_t phaseUs, MakeInput makeInput,
             size_t frames, size_t scoreFrom, double sourceHz = 120.0, int displayHz = kDisplayHz,
-            std::vector<FrameResult>* results = nullptr)
+            std::vector<FrameResult>* results = nullptr, uint64_t decodeLatencyUs = kBaseLatencyUs)
 {
     const int streamHz = int(std::lround(sourceHz));
     auto session = vrrProductionSession(latencyMode, streamHz, displayHz, policy.framePacing);
@@ -145,7 +147,7 @@ Outcome run(const Policy& policy, int latencyMode, Queue queue, uint64_t phaseUs
     // Mailbox and FIFO both latch every present; neither is natively scheduled.
     const auto parameters = vrrTimingParametersForSession(session, true, false);
     VrrTimingController controller(session, true, parameters);
-    Display display(kOriginUs + kBaseLatencyUs + phaseUs, queue, displayHz);
+    Display display(kOriginUs + decodeLatencyUs + phaseUs, queue, displayHz);
     Rng rng{0x9E3779B97F4A7C15ull ^ (phaseUs * 2654435761ull) ^ uint64_t(latencyMode)};
 
     std::vector<Input> inputs(frames + 1);
@@ -153,19 +155,22 @@ Outcome run(const Policy& policy, int latencyMode, Queue queue, uint64_t phaseUs
     for (size_t i = 0; i <= frames; ++i) {
         inputs[i] = makeInput(i, rng);
         source[i] = kOriginUs + uint64_t(std::llround(double(i) * 1000000.0 / sourceHz));
-        decoded[i] = source[i] + kBaseLatencyUs + inputs[i].readyDelayUs - inputs[i].earlyUs;
+        decoded[i] = source[i] + decodeLatencyUs + inputs[i].readyDelayUs - inputs[i].earlyUs;
     }
     if (results) results->assign(frames, {});
     uint64_t workerFreeUs = 0, nextId = 1;
     for (size_t i = 0; i < frames; ++i) {
         const auto& input = inputs[i];
         if (input.omitted) continue;
-        PacedFrame frame(nullptr, int(i), uint32_t(i * (90000 / streamHz) + 0xFFF00000u), true, decoded[i]);
+        PacedFrame frame(nullptr, int(i), uint32_t(i * (90000 / streamHz) + 0xFFF00000u +
+                                                 input.extraRtpTicks), true, decoded[i]);
         uint64_t now = std::max(decoded[i], workerFreeUs);
         const auto d = controller.schedule(frame, now);
         if (results) {
             (*results)[i].plannedUs = d.originalScanoutUs;
             (*results)[i].cutoffUs = d.originalTargetUs;
+            (*results)[i].targetUs = d.targetUs;
+            (*results)[i].decodedUs = decoded[i];
             (*results)[i].replacementRequested = d.trajectory.resyncRecommended;
         }
         if (d.trajectory.resyncRecommended) {
@@ -433,46 +438,99 @@ void testConsecutiveHalfRefreshCadence()
           "%.0f uneven intervals, %.0f drops, %.3f%%", outcome.events, outcome.dropped, outcome.score);
 }
 
-void testConsecutiveFrames(bool early)
+void testConsecutiveFrames(bool early, uint64_t handoffUs = 0)
 {
     const Policy paced{"60-on-120", true, true};
     std::vector<FrameResult> results;
-    const auto outcome = run(paced, 1, Queue::Fifo, 8000, [early](size_t i, Rng&) {
+    const auto outcome = run(paced, 1, Queue::Fifo, 8000, [early, handoffUs](size_t i, Rng&) {
         Input input;
-        if (early && i == 180) input.earlyUs = 7000;
+        if (early && i == 180) {
+            input.earlyUs = 7000;
+            input.handoffUs = handoffUs;
+        }
         return input;
     }, 192, 175, 60, 120, &results);
     check(outcome.events == 0 && outcome.dropped == 0 && !results[181].replacementRequested,
           paced.name, "preserve two-refresh intervals and submit frame 181 without waiting for a replacement",
           "%.0f uneven intervals, %.0f drops, replacement %d",
           outcome.events, outcome.dropped, int(results[181].replacementRequested));
+    if (handoffUs) {
+        const auto leadUs = int64_t(results[180].shownUs) - int64_t(results[180].submissionUs);
+        check(leadUs > int64_t(kCutoffLeadUs) && leadUs < int64_t(Vrr13::RefreshSlots::DefaultCutoffLeadUs),
+              paced.name, "exercise a submission accepted inside the modeled cutoff", "%" PRId64 " us", leadUs);
+    }
 }
 
-void testReturnAfterSourceGap()
+void testFractionalCadence(int sourceHz, int displayHz, uint64_t phaseUs)
+{
+    const Policy paced{"clean fixed-refresh cadence", true, true};
+    std::vector<FrameResult> results;
+    const auto outcome = run(paced, 1, Queue::Fifo, phaseUs, [](size_t, Rng&) { return Input{}; },
+                             360, 0, sourceHz, displayHz, &results);
+    uint64_t maxResidenceUs = 0;
+    for (const auto& frame : results) {
+        if (frame.submissionUs)
+            maxResidenceUs = std::max(maxResidenceUs, frame.submissionUs - frame.decodedUs);
+    }
+    const uint64_t periodUs = 1000000 / sourceHz;
+    check(outcome.dropped == 0 && maxResidenceUs < periodUs, paced.name,
+          "present all frames without accumulating a source interval of worker residence",
+          "%.0f drops, max residence %" PRIu64 " us", outcome.dropped, maxResidenceUs);
+    const auto elapsed = results[359].shownUs - results[59].shownUs;
+    check(std::llabs(int64_t(elapsed) - int64_t(300000000 / sourceHz)) <= 1000000 / displayHz,
+          paced.name, "keep the average incoming rate across 300 frames", "%" PRIu64 " us", elapsed);
+}
+
+void testTimestampDeparture(uint32_t extraRtpTicks)
+{
+    const Policy paced{"60-on-60/RTP departure", true, true};
+    std::vector<FrameResult> results;
+    const auto outcome = run(paced, 1, Queue::Fifo, 9000, [extraRtpTicks](size_t i, Rng&) {
+        Input input;
+        if (i == 60) input.extraRtpTicks = extraRtpTicks;
+        return input;
+    }, 150, 0, 60, 60, &results);
+    const auto& outlier = results[60];
+    const auto& returned = results[61];
+    check(outcome.dropped == 0 && !outlier.replacementRequested &&
+          outlier.targetUs <= outlier.decodedUs + 16667 &&
+          outlier.submissionUs < returned.decodedUs &&
+          returned.submissionUs < results[62].decodedUs, paced.name,
+          "submit the outlier within one slot and process the very next frame",
+          "%.0f drops, target %" PRIu64 ", submitted %" PRIu64 ", returning decode %" PRIu64,
+          outcome.dropped, outlier.targetUs, outlier.submissionUs, returned.decodedUs);
+}
+
+void testReturnAfterSourceGap(bool twoEarly = false)
 {
     const Policy paced{"60-on-60/source-gap", true, true};
     std::vector<FrameResult> results;
-    const auto outcome = run(paced, 1, Queue::Fifo, 9000, [](size_t i, Rng&) {
+    const size_t normalFrame = twoEarly ? 182 : 181;
+    const uint64_t decodeLatencyUs = twoEarly ? 40000 : kBaseLatencyUs;
+    const auto outcome = run(paced, 1, Queue::Fifo, 9000, [twoEarly, normalFrame](size_t i, Rng&) {
         Input input;
         input.omitted = i == 179;
-        input.earlyUs = i == 180 ? 15500 : i == 182 ? 2000 : 0;
+        if (i == 180) input.earlyUs = twoEarly ? 22000 : 15500;
+        if (twoEarly && i == 181) input.earlyUs = 15500;
+        if (i == normalFrame + 1) input.earlyUs = 2000;
         return input;
-    }, 192, 0, 60, 60, &results);
+    }, 192, 0, 60, 60, &results, decodeLatencyUs);
     const auto& survivor = results[180];
-    const auto& next = results[181];
-    const uint64_t successorDecodedUs = kOriginUs + 3033333 + kBaseLatencyUs - 2000;
+    const auto& next = results[normalFrame];
+    const uint64_t successorDecodedUs = results[normalFrame + 1].decodedUs;
     check(survivor.plannedUs - results[178].plannedUs <= 16668 &&
           survivor.shownUs - results[178].shownUs <= 16668, paced.name,
           "use the next refresh after a skipped frame", "planned gap %" PRIu64 ", shown gap %" PRIu64,
           survivor.plannedUs - results[178].plannedUs, survivor.shownUs - results[178].shownUs);
     check(outcome.dropped == 0 && !next.replacementRequested && next.submissionUs &&
           next.submissionUs <= next.cutoffUs && successorDecodedUs > next.cutoffUs,
-          paced.name, "submit frame 181 by its cutoff despite frame 182 arriving too late to replace it",
-          "%.0f drops, replacement %d, submission %" PRIu64 ", cutoff %" PRIu64 ", successor %" PRIu64,
-          outcome.dropped, int(next.replacementRequested), next.submissionUs, next.cutoffUs, successorDecodedUs);
+          paced.name, "submit the normal-phase frame before its cutoff despite a too-late successor",
+          "frame %zu, %.0f drops, replacement %d, submission %" PRIu64 ", cutoff %" PRIu64 ", successor %" PRIu64,
+          normalFrame, outcome.dropped, int(next.replacementRequested), next.submissionUs, next.cutoffUs,
+          successorDecodedUs);
 }
 
-void testQueueEvictionGap(bool preserveSourceGaps)
+void testQueueEvictionGap(Vrr13::RefreshSlots::CadencePolicy policy)
 {
     // A 60 Hz stream has a ready successor after the worker evicts two
     // queued frames. Its source time advances three frames, but the display
@@ -483,7 +541,7 @@ void testQueueEvictionGap(bool preserveSourceGaps)
     config.targetPerMillion = 995000;
     config.windowUs = 120000000;
     config.guardUs = 500;
-    if (preserveSourceGaps) config.cadencePolicy = Vrr13::RefreshSlots::CadencePolicy::PreserveSourceGaps;
+    config.cadencePolicy = policy;
     slots.configure(config);
     const uint64_t period = config.periodUs;
     uint64_t refresh = 1000000;
@@ -500,6 +558,7 @@ void testQueueEvictionGap(bool preserveSourceGaps)
 
     source += 2 * period;
     const uint64_t ready = refresh - 4000;
+    const bool preserveSourceGaps = policy == Vrr13::RefreshSlots::CadencePolicy::PreserveSourceGaps;
     const char* scenario = preserveSourceGaps ? "queue-eviction/legacy-replay" : "queue-eviction";
     const uint64_t expectedRefresh = preserveSourceGaps ? refresh + 2 * period : refresh;
     const auto expectedRelease = preserveSourceGaps ?
@@ -536,11 +595,24 @@ int main(int argc, char** argv)
 {
     const struct { const char* name; void (*run)(); } tests[] = {
         {"refresh-grid", testRefreshGrid},
-        {"eviction-boundary", [] { testQueueEvictionGap(false); testQueueEvictionGap(true); }},
+        {"eviction-boundary", [] {
+            using Policy = Vrr13::RefreshSlots::CadencePolicy;
+            testQueueEvictionGap(Policy::TrackSourcePhase);
+            testQueueEvictionGap(Policy::SkippedFrames);
+            testQueueEvictionGap(Policy::PreserveSourceGaps);
+        }},
         {"standing-lead", testConsecutiveHalfRefreshCadence},
         {"early-frame", [] { testConsecutiveFrames(true); }},
+        {"early-handoff", [] { testConsecutiveFrames(true, 600); }},
         {"healthy-control", [] { testConsecutiveFrames(false); }},
-        {"source-gap", testReturnAfterSourceGap},
+        {"source-gap", [] { testReturnAfterSourceGap(); }},
+        {"extended-source-gap", [] { testReturnAfterSourceGap(true); }},
+        {"fractional", [] { testFractionalCadence(60, 100, 8000); }},
+        {"fractional-phase", [] { testFractionalCadence(60, 100, 3000); }},
+        {"integer-control", [] { testFractionalCadence(50, 100, 8000); }},
+        {"rtp-departure", [] { testTimestampDeparture(36000); }},
+        {"rtp-control", [] { testTimestampDeparture(0); }},
+        {"rtp-rebase", [] { testTimestampDeparture(99000); }},
         {"unified-buffer", testAgainstUnifiedBuffer},
         {"source-drift", testSourceDrift},
     };

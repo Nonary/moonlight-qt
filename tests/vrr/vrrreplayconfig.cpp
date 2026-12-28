@@ -662,7 +662,7 @@ bool validateVrrTimingParameters(const VrrTimingParameters& value,
         return fail("playout_offset_send_span_normalization must be 0 or 1");
     }
     if (value.fixedRefreshSlots > VrrFixedRefreshPaced) {
-        return fail("fixed_refresh_slots must be in 0..5");
+        return fail("fixed_refresh_slots must be in 0..6");
     }
     if (value.preparationInitialSampleExcluded > 2) {
         return fail("preparation_initial_sample_excluded must be in 0..2");
