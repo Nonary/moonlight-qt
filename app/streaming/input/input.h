@@ -171,6 +171,10 @@ private:
 
     void sendControllerArrival(GamepadState* state);
 
+    bool isGamepadIgnored(SDL_JoystickGUID guid, const char* name, char (&guidStr)[33]) const;
+
+    bool isIndexedGamepadIgnored(int deviceIndex) const;
+
     void sendGamepadState(GamepadState* state);
 
     void sendGamepadBatteryState(GamepadState* state, SDL_JoystickPowerLevel level);
@@ -228,7 +232,7 @@ private:
     QString m_OldIgnoreDevices;
     QString m_OldIgnoreDevicesExcept;
 #if HAVE_STEAM_CONTROLLER_DRIVER
-    bool m_SteamHintChanged;
+    bool m_SteamControllerEnabled;
     QString m_OldHidapiSteamHint;
     SteamControllerHost* m_SteamHost;
     SteamControllerRunner* m_SteamController;
