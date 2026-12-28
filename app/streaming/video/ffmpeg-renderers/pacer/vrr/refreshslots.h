@@ -17,8 +17,8 @@ namespace Vrr13 {
 //
 // This model learns the refresh grid and the compositor cutoff from display
 // feedback and places every frame on a refresh. With Frame Pacing it keeps one
-// frame per refresh: a frame waits only until its predecessor's refresh has
-// passed (so a mailbox never replaces it and a FIFO never queues two), and is
+// frame per refresh: a frame waits for the refresh before its intended slot
+// (so a mailbox never replaces it and a FIFO never queues two), and is
 // otherwise submitted as soon as it is ready. A late frame lands on a later
 // refresh, which is a whole refresh of standing lead for the frames that
 // follow. That lead is kept while the frames' own readiness shows that one
@@ -37,13 +37,15 @@ public:
     // cutoff; releasing then would trade one refresh for repeated misses.
     static constexpr uint64_t ReleaseQuietUs = 2000000;
 
+    enum class CadencePolicy { SkippedFrames, PreserveSourceGaps, BoundAllIntervals };
+
     struct Config {
         uint64_t periodUs = 0;
         uint64_t targetPerMillion = 990000;
         uint64_t windowUs = 60000000;
         uint64_t guardUs = 250;
         bool framePacing = true;
-        bool preserveSourceGaps = false; // Replay of the original Frame Pacing policy.
+        CadencePolicy cadencePolicy = CadencePolicy::SkippedFrames;
     };
 
     enum class Release : uint8_t {
@@ -61,6 +63,8 @@ public:
         uint64_t earliestRefreshUs = 0; // first refresh the expected readiness could make
         uint64_t leadZeroRefreshUs = 0; // the refresh it would occupy without standing lead
         uint64_t standingUs = 0;        // whole refreshes of lead beyond that refresh
+        uint64_t skippedCadenceUs = 0;   // source cadence before shortening a skipped interval
+        int frameNumber = -1;
         Release release = Release::None;
         uint64_t replacementWaitUs = 0; // how long to wait for the successor
     };
@@ -96,6 +100,8 @@ public:
     {
         m_HaveShown = false;
         m_LastStandingUs = 0;
+        m_LastSkippedCadenceUs = 0;
+        m_LastShownFrameNumber = -1;
         m_ReleasePending = false;
         m_PendingValid = false;
     }
@@ -210,8 +216,8 @@ public:
     }
 
     // Plan a frame expected to be ready for submission at readyUs. sourceUs
-    // is its position on the source clock; only differences are used.
-    Plan plan(uint64_t readyUs, uint64_t sourceUs, uint64_t nowUs)
+    // is its position on the source clock. Frame numbers identify skipped work.
+    Plan plan(uint64_t readyUs, uint64_t sourceUs, uint64_t nowUs, int frameNumber = -1)
     {
         Plan p;
         m_PendingValid = false;
@@ -220,26 +226,38 @@ public:
         const uint64_t cutoffLead = cutoffLeadUs();
         p.valid = true;
         p.sourceUs = sourceUs;
+        p.frameNumber = frameNumber;
         p.earliestRefreshUs = refreshAtOrAfter(readyUs + m_Config.guardUs + cutoffLead);
         p.refreshUs = p.earliestRefreshUs;
         p.leadZeroRefreshUs = p.earliestRefreshUs;
         if (m_Config.framePacing && m_HaveShown) {
-            // Keep consecutive source frames on consecutive refreshes. Host
-            // timestamp jitter inside a refresh never moves a frame; only a
-            // frame that cannot be ready for its refresh does.
+            // Keep the rounded source interval, including when consecutive
+            // frames span several refreshes.
             uint64_t steps = 1;
             if (sourceUs > m_LastShownSourceUs)
                 steps = std::max<uint64_t>(1, (sourceUs - m_LastShownSourceUs + period / 2) / period);
             if (m_ReleasePending && steps > 1) --steps;
-            // The worker holds only until the predecessor's refresh. A gap
-            // in source time (for example after queue eviction) cannot
-            // occupy extra refreshes if this frame is already ready.
             uint64_t cadence = m_LastShownUs + steps * period;
-            if (!m_Config.preserveSourceGaps) {
-                const uint64_t nextRefreshUs = m_LastShownUs + period;
-                cadence = std::min(cadence, std::max(nextRefreshUs, p.earliestRefreshUs));
-            }
             p.holdUntilUs = m_LastShownUs + m_Config.guardUs;
+            if (m_Config.cadencePolicy == CadencePolicy::BoundAllIntervals) {
+                // Replay of the policy that bounded every interval by readiness.
+                cadence = std::min(cadence, std::max(m_LastShownUs + period, p.earliestRefreshUs));
+            }
+            else if (m_Config.cadencePolicy == CadencePolicy::SkippedFrames) {
+                const bool skipped = m_LastShownFrameNumber >= 0 &&
+                    int64_t(frameNumber) - m_LastShownFrameNumber > 1 + int(m_ReleasePending);
+                if (skipped) {
+                    // A survivor can use the next available slot. Remember
+                    // its original cadence only for the next late decision.
+                    const uint64_t bounded = std::min(cadence,
+                        std::max(m_LastShownUs + period, p.earliestRefreshUs));
+                    if (bounded < cadence) p.skippedCadenceUs = cadence;
+                    cadence = bounded;
+                }
+                else {
+                    p.holdUntilUs = cadence - period + m_Config.guardUs;
+                }
+            }
             // The lead belongs to the sequence: a late frame that uses it up
             // still needed it. Its predecessor shows how much the cadence carries.
             const uint64_t sequenceLead = (m_LastStandingUs + period / 4) / period * period;
@@ -259,7 +277,14 @@ public:
                 // its successor takes the refresh this frame would show on,
                 // as a mailbox would; otherwise it lands late and the frames
                 // after it keep a refresh of lead.
-                if (canRelease(nowUs)) {
+                const uint64_t lateCadence = m_LastSkippedCadenceUs ?
+                    std::max(cadence, m_LastSkippedCadenceUs + steps * period) : cadence;
+                if (p.earliestRefreshUs <= lateCadence + period / 4) {
+                    // This is a return to source phase after an early
+                    // survivor. The intervening refresh was left free.
+                    p.leadZeroRefreshUs = lateCadence;
+                }
+                else if (canRelease(nowUs)) {
                     p.release = Release::Late;
                     p.replacementWaitUs = std::min<uint64_t>(period, 20000);
                 }
@@ -305,6 +330,8 @@ public:
         m_LastShownUs = shown;
         m_LastShownSourceUs = p.sourceUs;
         m_LastStandingUs = p.standingUs;
+        m_LastSkippedCadenceUs = p.skippedCadenceUs;
+        m_LastShownFrameNumber = p.frameNumber;
         m_HaveShown = true;
         m_ReleasePending = false;
         return shown;
@@ -400,6 +427,8 @@ private:
     Plan m_Pending;
     bool m_PendingValid = false;
     uint64_t m_LastShownUs = 0, m_LastShownSourceUs = 0, m_LastStandingUs = 0;
+    uint64_t m_LastSkippedCadenceUs = 0;
+    int m_LastShownFrameNumber = -1;
     bool m_HaveShown = false, m_ReleasePending = false;
     std::array<Bucket, Buckets> m_Buckets {};
     Counts m_Totals;

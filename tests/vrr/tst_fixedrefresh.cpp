@@ -59,15 +59,18 @@ struct Input {
     uint64_t readyDelayUs = 0;  // decode completion after the steady pipeline
     uint64_t prepareUs = 1500;  // render preparation
     uint64_t handoffUs = 0;     // worker wake and present-call delay after the target
+    uint64_t earlyUs = 0;       // decode completion before the steady pipeline
+    bool omitted = false;
 };
 
 struct Report { uint64_t id = 0, displayUs = 0, observedUs = 0; };
 
 class Display {
 public:
-    Display(uint64_t phaseUs, Queue queue) : m_PhaseUs(phaseUs), m_Queue(queue) {}
+    Display(uint64_t phaseUs, Queue queue, int refreshHz) :
+        m_PhaseUs(phaseUs), m_Queue(queue), m_PeriodUs(1000000.0 / refreshHz) {}
 
-    uint64_t refreshUs(uint64_t index) const { return m_PhaseUs + uint64_t(std::llround(double(index) * kRefreshUs)); }
+    uint64_t refreshUs(uint64_t index) const { return m_PhaseUs + uint64_t(std::llround(double(index) * m_PeriodUs)); }
 
     void advance(uint64_t toUs)
     {
@@ -107,6 +110,7 @@ public:
 private:
     uint64_t m_PhaseUs;
     Queue m_Queue;
+    double m_PeriodUs;
     uint64_t m_Next = 0;
     std::deque<std::pair<size_t, uint64_t>> m_Pending;
     std::vector<std::pair<size_t, uint64_t>> m_Shown;
@@ -119,6 +123,11 @@ struct Outcome {
     double dropped = 0;
 };
 
+struct FrameResult {
+    uint64_t plannedUs = 0, cutoffUs = 0, submissionUs = 0, shownUs = 0;
+    bool replacementRequested = false;
+};
+
 struct Policy {
     const char* name;
     bool fixedRefresh;
@@ -127,14 +136,16 @@ struct Policy {
 
 template<class MakeInput>
 Outcome run(const Policy& policy, int latencyMode, Queue queue, uint64_t phaseUs, MakeInput makeInput,
-            size_t frames, size_t scoreFrom, double sourceHz = 120.0)
+            size_t frames, size_t scoreFrom, double sourceHz = 120.0, int displayHz = kDisplayHz,
+            std::vector<FrameResult>* results = nullptr)
 {
-    auto session = vrrProductionSession(latencyMode, kDisplayHz, kDisplayHz, policy.framePacing);
+    const int streamHz = int(std::lround(sourceHz));
+    auto session = vrrProductionSession(latencyMode, streamHz, displayHz, policy.framePacing);
     session.fixedRefresh = policy.fixedRefresh;
     // Mailbox and FIFO both latch every present; neither is natively scheduled.
     const auto parameters = vrrTimingParametersForSession(session, true, false);
     VrrTimingController controller(session, true, parameters);
-    Display display(kOriginUs + kBaseLatencyUs + phaseUs, queue);
+    Display display(kOriginUs + kBaseLatencyUs + phaseUs, queue, displayHz);
     Rng rng{0x9E3779B97F4A7C15ull ^ (phaseUs * 2654435761ull) ^ uint64_t(latencyMode)};
 
     std::vector<Input> inputs(frames + 1);
@@ -142,22 +153,30 @@ Outcome run(const Policy& policy, int latencyMode, Queue queue, uint64_t phaseUs
     for (size_t i = 0; i <= frames; ++i) {
         inputs[i] = makeInput(i, rng);
         source[i] = kOriginUs + uint64_t(std::llround(double(i) * 1000000.0 / sourceHz));
-        decoded[i] = source[i] + kBaseLatencyUs + inputs[i].readyDelayUs;
+        decoded[i] = source[i] + kBaseLatencyUs + inputs[i].readyDelayUs - inputs[i].earlyUs;
     }
-    std::vector<bool> submitted(frames, false);
+    if (results) results->assign(frames, {});
     uint64_t workerFreeUs = 0, nextId = 1;
     for (size_t i = 0; i < frames; ++i) {
         const auto& input = inputs[i];
-        PacedFrame frame(nullptr, int(i), uint32_t(i * 750 + 0xFFF00000u), true, decoded[i]);
+        if (input.omitted) continue;
+        PacedFrame frame(nullptr, int(i), uint32_t(i * (90000 / streamHz) + 0xFFF00000u), true, decoded[i]);
         uint64_t now = std::max(decoded[i], workerFreeUs);
         const auto d = controller.schedule(frame, now);
+        if (results) {
+            (*results)[i].plannedUs = d.originalScanoutUs;
+            (*results)[i].cutoffUs = d.originalTargetUs;
+            (*results)[i].replacementRequested = d.trajectory.resyncRecommended;
+        }
         if (d.trajectory.resyncRecommended) {
             const uint64_t waitUs = (((d.replacementWaitUs ? d.replacementWaitUs :
                 std::min<uint64_t>(20000, 2 * d.sourcePeriodUs)) + 999) / 1000) * 1000;
-            if (decoded[i + 1] <= now + waitUs) {
+            size_t next = i + 1;
+            while (next < frames && inputs[next].omitted) ++next;
+            if (decoded[next] <= now + waitUs) {
                 controller.noteTrajectoryResyncDrop();
                 controller.noteSubmission(false, false, 0);
-                workerFreeUs = std::max(now, decoded[i + 1]);
+                workerFreeUs = std::max(now, decoded[next]);
                 continue;
             }
             now += waitUs;
@@ -170,7 +189,7 @@ Outcome run(const Policy& policy, int latencyMode, Queue queue, uint64_t phaseUs
         submitUs = std::max(submitUs, controller.earliestSubmissionUs());
         const uint64_t id = nextId++;
         display.submit(submitUs, i, id);
-        submitted[i] = true;
+        if (results) (*results)[i].submissionUs = submitUs;
         controller.noteSubmission(true, false, submitUs, submitUs);
         Vrr13::PresentationObservation observation;
         observation.smoothness = controller.smoothnessSample(d);
@@ -196,16 +215,21 @@ Outcome run(const Policy& policy, int latencyMode, Queue queue, uint64_t phaseUs
     // What a viewer sees after the warm-up: every shown frame should follow
     // its predecessor by the source interval rounded to whole refreshes.
     std::vector<int64_t> shownAt(frames, -1);
-    for (const auto& [frame, at] : display.shown()) shownAt[frame] = int64_t(at);
+    for (const auto& [frame, at] : display.shown()) {
+        shownAt[frame] = int64_t(at);
+        if (results) (*results)[frame].shownUs = at;
+    }
     Outcome outcome;
     std::vector<uint64_t> latencies;
     size_t previous = SIZE_MAX, dropped = 0;
     for (size_t i = scoreFrom; i < frames; ++i) {
+        if (inputs[i].omitted) continue;
         if (shownAt[i] < 0) { ++dropped; continue; }
         latencies.push_back(uint64_t(shownAt[i]) - source[i]);
         if (previous != SIZE_MAX) {
-            const double sourceSteps = std::max(1.0, std::round(double(source[i] - source[previous]) / kRefreshUs));
-            const double shownSteps = std::round(double(shownAt[i] - shownAt[previous]) / kRefreshUs);
+            const double refreshUs = 1000000.0 / displayHz;
+            const double sourceSteps = std::max(1.0, std::round(double(source[i] - source[previous]) / refreshUs));
+            const double shownSteps = std::round(double(shownAt[i] - shownAt[previous]) / refreshUs);
             outcome.events += (i - previous > 1) || shownSteps != sourceSteps;
         }
         previous = i;
@@ -398,6 +422,56 @@ void testRefreshGrid()
           "without matched reports the cutoff lead is the prior", "%" PRIu64, slots.cutoffLeadUs());
 }
 
+void testConsecutiveHalfRefreshCadence()
+{
+    const Policy paced{"50-on-100", true, true};
+    const auto outcome = run(paced, 1, Queue::Fifo, 5208, [](size_t i, Rng&) {
+        return Input{i == 45 ? 14000u : i && i % 150 == 0 ? 4000u : 0u};
+    }, 7200, 200, 50, 100);
+    check(outcome.events == 0 && outcome.dropped == 0 && outcome.score >= 99.5, paced.name,
+          "keep 20 ms FIFO intervals with standing lead after warm-up",
+          "%.0f uneven intervals, %.0f drops, %.3f%%", outcome.events, outcome.dropped, outcome.score);
+}
+
+void testConsecutiveFrames(bool early)
+{
+    const Policy paced{"60-on-120", true, true};
+    std::vector<FrameResult> results;
+    const auto outcome = run(paced, 1, Queue::Fifo, 8000, [early](size_t i, Rng&) {
+        Input input;
+        if (early && i == 180) input.earlyUs = 7000;
+        return input;
+    }, 192, 175, 60, 120, &results);
+    check(outcome.events == 0 && outcome.dropped == 0 && !results[181].replacementRequested,
+          paced.name, "preserve two-refresh intervals and submit frame 181 without waiting for a replacement",
+          "%.0f uneven intervals, %.0f drops, replacement %d",
+          outcome.events, outcome.dropped, int(results[181].replacementRequested));
+}
+
+void testReturnAfterSourceGap()
+{
+    const Policy paced{"60-on-60/source-gap", true, true};
+    std::vector<FrameResult> results;
+    const auto outcome = run(paced, 1, Queue::Fifo, 9000, [](size_t i, Rng&) {
+        Input input;
+        input.omitted = i == 179;
+        input.earlyUs = i == 180 ? 15500 : i == 182 ? 2000 : 0;
+        return input;
+    }, 192, 0, 60, 60, &results);
+    const auto& survivor = results[180];
+    const auto& next = results[181];
+    const uint64_t successorDecodedUs = kOriginUs + 3033333 + kBaseLatencyUs - 2000;
+    check(survivor.plannedUs - results[178].plannedUs <= 16668 &&
+          survivor.shownUs - results[178].shownUs <= 16668, paced.name,
+          "use the next refresh after a skipped frame", "planned gap %" PRIu64 ", shown gap %" PRIu64,
+          survivor.plannedUs - results[178].plannedUs, survivor.shownUs - results[178].shownUs);
+    check(outcome.dropped == 0 && !next.replacementRequested && next.submissionUs &&
+          next.submissionUs <= next.cutoffUs && successorDecodedUs > next.cutoffUs,
+          paced.name, "submit frame 181 by its cutoff despite frame 182 arriving too late to replace it",
+          "%.0f drops, replacement %d, submission %" PRIu64 ", cutoff %" PRIu64 ", successor %" PRIu64,
+          outcome.dropped, int(next.replacementRequested), next.submissionUs, next.cutoffUs, successorDecodedUs);
+}
+
 void testQueueEvictionGap(bool preserveSourceGaps)
 {
     // A 60 Hz stream has a ready successor after the worker evicts two
@@ -409,7 +483,7 @@ void testQueueEvictionGap(bool preserveSourceGaps)
     config.targetPerMillion = 995000;
     config.windowUs = 120000000;
     config.guardUs = 500;
-    config.preserveSourceGaps = preserveSourceGaps;
+    if (preserveSourceGaps) config.cadencePolicy = Vrr13::RefreshSlots::CadencePolicy::PreserveSourceGaps;
     slots.configure(config);
     const uint64_t period = config.periodUs;
     uint64_t refresh = 1000000;
@@ -420,7 +494,7 @@ void testQueueEvictionGap(bool preserveSourceGaps)
     // Collect enough clean evidence that the planner could release lead.
     for (int i = 0; i < 132; ++i, refresh += period, source += period) {
         const uint64_t ready = refresh - 4000;
-        slots.plan(ready, source, ready);
+        slots.plan(ready, source, ready, i);
         slots.observeSubmission(true, ready, ready, ready);
     }
 
@@ -430,7 +504,7 @@ void testQueueEvictionGap(bool preserveSourceGaps)
     const uint64_t expectedRefresh = preserveSourceGaps ? refresh + 2 * period : refresh;
     const auto expectedRelease = preserveSourceGaps ?
         Vrr13::RefreshSlots::Release::Lead : Vrr13::RefreshSlots::Release::None;
-    const auto plan = slots.plan(ready, source, ready);
+    const auto plan = slots.plan(ready, source, ready, 134);
     check(plan.valid && plan.refreshUs == expectedRefresh, scenario, "plan the expected refresh",
           "planned %" PRIu64 ", expected %" PRIu64, plan.refreshUs, expectedRefresh);
     check(plan.release == expectedRelease, scenario, "use the expected release policy",
@@ -440,21 +514,40 @@ void testQueueEvictionGap(bool preserveSourceGaps)
           "modeled %" PRIu64 ", expected %" PRIu64, shown, expectedRefresh);
 
     const uint64_t nextReady = ready + 50;
-    const auto next = slots.plan(nextReady, source + period, nextReady);
+    const auto next = slots.plan(nextReady, source + period, nextReady, 135);
     check(next.holdUntilUs == expectedRefresh + config.guardUs, scenario,
           "hold the successor only until the occupied refresh passes",
           "hold %" PRIu64 ", expected %" PRIu64, next.holdUntilUs, expectedRefresh + config.guardUs);
+
+    if (!preserveSourceGaps) {
+        // Even the original cadence was missed: the early survivor must not
+        // hide a genuine late frame from the replacement policy.
+        const uint64_t lateReady = refresh + 4 * period - 1000;
+        const auto late = slots.plan(lateReady, source + period, lateReady, 135);
+        check(late.release == Vrr13::RefreshSlots::Release::Late && late.replacementWaitUs > 0,
+              scenario, "recognize a successor that missed even the original cadence",
+              "release %d, wait %" PRIu64, int(late.release), late.replacementWaitUs);
+    }
 }
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
-    testRefreshGrid();
-    testQueueEvictionGap(false);
-    testQueueEvictionGap(true);
-    testAgainstUnifiedBuffer();
-    testSourceDrift();
+    const struct { const char* name; void (*run)(); } tests[] = {
+        {"refresh-grid", testRefreshGrid},
+        {"eviction-boundary", [] { testQueueEvictionGap(false); testQueueEvictionGap(true); }},
+        {"standing-lead", testConsecutiveHalfRefreshCadence},
+        {"early-frame", [] { testConsecutiveFrames(true); }},
+        {"healthy-control", [] { testConsecutiveFrames(false); }},
+        {"source-gap", testReturnAfterSourceGap},
+        {"unified-buffer", testAgainstUnifiedBuffer},
+        {"source-drift", testSourceDrift},
+    };
+    for (const auto& test : tests) {
+        if (argc == 1 || (argc == 2 && std::string(argv[1]) == test.name)) test.run();
+    }
+    if (!g_Checks) return 2;
     std::printf("Fixed-refresh contracts: %d checks, %d failed\n", g_Checks, g_Failures);
     return g_Failures ? 1 : 0;
 }

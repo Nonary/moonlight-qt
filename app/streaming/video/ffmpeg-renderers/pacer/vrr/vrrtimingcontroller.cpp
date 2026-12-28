@@ -498,8 +498,13 @@ void VrrTimingController::configureRefreshSlots()
     refreshConfig.targetPerMillion = m_Parameters.playoutOnTimeTargetPerMillion;
     refreshConfig.windowUs = std::max<uint64_t>(m_Parameters.playoutReadinessWindowUs, 1000000);
     refreshConfig.framePacing = m_Parameters.fixedRefreshSlots == VrrFixedRefreshPaced ||
+        m_Parameters.fixedRefreshSlots == VrrFixedRefreshBoundAllPaced ||
         m_Parameters.fixedRefreshSlots == VrrFixedRefreshLegacyPaced;
-    refreshConfig.preserveSourceGaps = m_Parameters.fixedRefreshSlots == VrrFixedRefreshLegacyPaced;
+    using CadencePolicy = Vrr13::RefreshSlots::CadencePolicy;
+    if (m_Parameters.fixedRefreshSlots == VrrFixedRefreshLegacyPaced)
+        refreshConfig.cadencePolicy = CadencePolicy::PreserveSourceGaps;
+    else if (m_Parameters.fixedRefreshSlots == VrrFixedRefreshBoundAllPaced)
+        refreshConfig.cadencePolicy = CadencePolicy::BoundAllIntervals;
     m_RefreshSlots.configure(refreshConfig);
 }
 
@@ -1837,9 +1842,10 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
             cadence.frameDelta == 1 ? cadence.intervalUs : 0;
         if (m_Parameters.fixedRefreshWorkerPaced()) {
             // The frame goes to the compositor as soon as it is ready, held
-            // only until its predecessor's refresh with Frame Pacing. Its
+            // until the preceding refresh with Frame Pacing. Its
             // deadline is the cutoff of the refresh it is planned on.
-            const auto plan = m_RefreshSlots.plan(readyTargetUs, decision.sourceTimeUs, nowUs);
+            const auto plan = m_RefreshSlots.plan(readyTargetUs, decision.sourceTimeUs, nowUs,
+                                                 frame.frameNumber());
             decision.trajectory.resyncRecommended = plan.valid &&
                 plan.release != Vrr13::RefreshSlots::Release::None;
             decision.replacementWaitUs = 0;

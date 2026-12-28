@@ -111,17 +111,20 @@ void VrrReplayConfigTest::fixedRefreshPolicyRoundTrip()
     config.fixedRefresh = true;
     config.smoothFrameTiming = true;
     const auto production = vrrTimingParametersForSession(vrrProductionSessionConfig(config), true, false);
-    QCOMPARE(production.fixedRefreshSlots, uint64_t(4));
+    QCOMPARE(production.fixedRefreshSlots, uint64_t(5));
     const auto snapshot = vrrTimingParametersToJson(production);
     VrrTimingParameters restored;
     QString error;
     QVERIFY2(applyVrrReplayControllerSnapshot(snapshot, restored, error), qPrintable(error));
-    QCOMPARE(restored.fixedRefreshSlots, uint64_t(4));
+    QCOMPARE(restored.fixedRefreshSlots, uint64_t(5));
     auto historical = snapshot;
     historical["fixed_refresh_slots"] = 1;
     QVERIFY2(applyVrrReplayControllerSnapshot(historical, restored, error), qPrintable(error));
     QCOMPARE(restored.fixedRefreshSlots, uint64_t(1));
-    QVERIFY(!applyVrrReplayControllerSnapshot({{"fixed_refresh_slots", 5}}, restored, error));
+    historical["fixed_refresh_slots"] = 4;
+    QVERIFY2(applyVrrReplayControllerSnapshot(historical, restored, error), qPrintable(error));
+    QCOMPARE(restored.fixedRefreshSlots, uint64_t(4));
+    QVERIFY(!applyVrrReplayControllerSnapshot({{"fixed_refresh_slots", 6}}, restored, error));
 }
 
 void VrrReplayConfigTest::initialCalibrationPolicyRoundTrip()
