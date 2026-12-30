@@ -73,7 +73,7 @@ CenteredGridView {
         if (count === 0 || addingPc) addPcDialog.open()
         else if (currentItem) currentItem.activateHost()
     }
-    function optionsAction() { if (currentItem) currentItem.pcContextMenu.open() }
+    function optionsAction() { if (currentItem) currentItem.openContextMenu(false) }
     function refreshHost() { selectedHost = computerModel.get(currentIndex) }
     function refreshAfterModelChange() {
         // A reset or reorder can replace the host at an unchanged row number.
@@ -201,7 +201,14 @@ CenteredGridView {
     delegate: NavigableItemDelegate {
         width: pcGrid.cellWidth; height: pcGrid.height
         grid: pcGrid
-        property alias pcContextMenu: pcContextMenuLoader.item
+        function openContextMenu(atCursor) {
+            // A tile can receive input before its menu has finished loading.
+            // Complete just this loader synchronously if it's still pending.
+            pcContextMenuLoader.asynchronous = false
+            var menu = pcContextMenuLoader.item
+            if (atCursor && menu.popup) menu.popup()
+            else menu.open()
+        }
         background: Item { }
         Rectangle {
             x: 0; y: pcGrid.cardY
@@ -227,7 +234,6 @@ CenteredGridView {
             id: pcContextMenuLoader
             asynchronous: true
             sourceComponent: NavigableMenu {
-                id: pcContextMenu
                 initiator: pcContextMenuLoader.parent
                 MenuItem {
                     text: qsTr("PC Status: %1").arg(model.online ? qsTr("Online") : qsTr("Offline"))
@@ -309,22 +315,12 @@ CenteredGridView {
                     pairDialog.open()
                 }
             } else if (!model.online) {
-                // Using open() here because it may be activated by keyboard
                 if (model.wakeable) computerModel.wakeComputer(index)
-                else pcContextMenu.open()
+                else openContextMenu(false)
             }
         }
 
-        onPressAndHold: {
-            // popup() ensures the menu appears under the mouse cursor
-            if (pcContextMenu.popup) {
-                pcContextMenu.popup()
-            }
-            else {
-                // Qt 5.9 doesn't have popup()
-                pcContextMenu.open()
-            }
-        }
+        onPressAndHold: openContextMenu(true)
 
         MouseArea {
             anchors.fill: parent
@@ -334,11 +330,7 @@ CenteredGridView {
             }
         }
 
-        Keys.onMenuPressed: {
-            // We must use open() here so the menu is positioned on
-            // the ItemDelegate and not where the mouse cursor is
-            pcContextMenu.open()
-        }
+        Keys.onMenuPressed: openContextMenu(false)
 
         Keys.onDeletePressed: {
             deletePcDialog.pcIndex = index

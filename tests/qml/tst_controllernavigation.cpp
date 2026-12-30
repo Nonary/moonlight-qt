@@ -476,9 +476,19 @@ private slots:
         QTRY_COMPARE(grid->property("selectedHost").toMap().value("name").toString(), QString("Gaming PC"));
         prefs->uiLastHostUuid.clear();
     }
+    void pcOptionsMenuOpensWithUsableWidth_data() {
+        QTest::addColumn<bool>("pauseLoading");
+        QTest::newRow("preloaded") << false;
+        QTest::newRow("still-loading") << true;
+    }
     void pcOptionsMenuOpensWithUsableWidth() {
+        QFETCH(bool, pauseLoading);
         prefs->uiLastHostUuid.clear();
+        // Options can be requested as soon as the tile is focused, before
+        // the engine has time to finish asynchronous loaders.
+        QQmlIncubationController paused;
         QQmlApplicationEngine engine;
+        if (pauseLoading) engine.setIncubationController(&paused);
         engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
         engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
         engine.rootContext()->setContextProperty("runConfigChecks", false);
@@ -498,7 +508,7 @@ private slots:
 
         QQuickItem* host = nullptr;
         QTRY_VERIFY((host = grid->property("currentItem").value<QQuickItem*>()));
-        settleLayout(engine, root);
+        if (!pauseLoading) settleLayout(engine, root);
         QTRY_VERIFY(host->hasActiveFocus());
 
         QVERIFY(QMetaObject::invokeMethod(root, "activateOptions"));
