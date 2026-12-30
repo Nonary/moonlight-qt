@@ -1,4 +1,4 @@
-import QtQuick 2.0
+import QtQuick 2.9
 import QtQuick.Controls 2.5
 import QtQuick.Window 2.2
 import "ConsoleStyle.js" as Style
@@ -7,6 +7,7 @@ Menu {
     readonly property var hostWindow: parent ? parent.Window.window : null
     background: Rectangle {
         implicitWidth: Style.px(280, hostWindow)
+        implicitHeight: Style.px(48, hostWindow)
         color: Style.raised
         radius: Style.px(10, hostWindow)
         border.color: Style.outline

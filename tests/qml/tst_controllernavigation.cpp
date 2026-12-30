@@ -486,21 +486,35 @@ private slots:
         QVERIFY(!engine.rootObjects().isEmpty());
         auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
         QVERIFY(root);
+        // A 1x window would also pass if the menu couldn't resolve its host window.
+        root->showNormal();
+        root->resize(960, 540);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        constexpr qreal scale = 0.75;
+        QTRY_COMPARE(root->property("uiScale").toReal(), scale);
         auto* grid = root->findChild<QQuickItem*>("Computers");
         QVERIFY(grid);
 
         QQuickItem* host = nullptr;
         QTRY_VERIFY((host = grid->property("currentItem").value<QQuickItem*>()));
-        QObject* menu = nullptr;
-        QTRY_VERIFY((menu = host->property("pcContextMenu").value<QObject*>()));
-        QVERIFY(!menu->property("visible").toBool());
+        settleLayout(engine, root);
+        QTRY_VERIFY(host->hasActiveFocus());
 
         QVERIFY(QMetaObject::invokeMethod(root, "activateOptions"));
+        QObject* menu = nullptr;
+        QTRY_VERIFY(root->activeFocusItem() &&
+                    (menu = root->activeFocusItem()->property("menu").value<QObject*>()));
+        QCOMPARE(menu->property("initiator").value<QQuickItem*>(), host);
         QTRY_VERIFY(menu->property("opened").toBool());
-        QVERIFY(menu->property("width").toReal() > 100);
+        QCOMPARE(menu->property("width").toReal(), 280 * scale);
         auto* content = menu->property("contentItem").value<QQuickItem*>();
         QVERIFY(content);
         QVERIFY(content->width() > 100);
+        auto* action = root->activeFocusItem();
+        QVERIFY(action && action->isVisible());
+        QVERIFY(action->width() > 100);
+        QCOMPARE(action->height(), 48 * scale);
     }
     void recentGameActionsFollowIdentityAfterCatalogueRowsMove() {
         QSettings().remove("ui/selectedApps/host-one");
