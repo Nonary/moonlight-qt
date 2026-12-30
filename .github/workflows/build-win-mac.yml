@@ -42,7 +42,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.build_macos && '["windows-2025", "macos-26"]' || '["windows-2025"]') }}
+        # The hosted ARM64 pool can time out before checkout. The DMG is
+        # still built and verified for both x86_64 and arm64 on Intel.
+        os: ${{ fromJSON(inputs.build_macos && '["windows-2025", "macos-26-intel"]' || '["windows-2025"]') }}
         qt_version: ['6.11.1']
 
     runs-on: ${{ matrix.os }}
@@ -317,6 +319,19 @@ jobs:
           (cd build/tests-updates && qmake ../../tests/updates/updates.pro CONFIG+=release && make -j2 && ./tst_autoupdatechecker)
           (cd build/tests-timing && qmake ../../tests/vrr/macdisplaytiming.pro CONFIG+=release && make -j2 && ./tst_macdisplaytiming)
 
+      # Compiling the test tree can take nine minutes on Intel. Give the
+      # suites their full timeout even when the build runs slowly.
+      - name: Build macOS VRR diagnostics and settings tests
+        if: runner.os == 'macOS'
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/tests-macos
+          cd build/tests-macos
+          qmake ../../tests/tests.pro CONFIG+=tests CONFIG+=release QMAKE_APPLE_DEVICE_ARCHS="$(uname -m)"
+          make -j2
+
       - name: Test macOS VRR diagnostics and settings
         if: runner.os == 'macOS'
         timeout-minutes: 10
@@ -326,8 +341,6 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: |
           set -euo pipefail
-          mkdir -p build/tests-macos
-          (cd build/tests-macos && qmake ../../tests/tests.pro CONFIG+=tests CONFIG+=release QMAKE_APPLE_DEVICE_ARCHS=arm64 && make -j2)
           build/tests-macos/vrr/tst_vrrtimingcontroller
           build/tests-macos/vrr/tst_vrrratepolicy
           build/tests-macos/vrr/tst_vrrreplayconfig
@@ -355,6 +368,19 @@ jobs:
           trap 'hdiutil detach "$mount"' EXIT
           app="$mount/Moonlight.app"
           test -d "$app"
+          python3 - app/Info.plist "$app/Contents/Info.plist" <<'PY'
+          import plistlib
+          import sys
+
+          # A pinned source revision can predate the Bonjour declaration.
+          with open(sys.argv[1], "rb") as plist:
+              source_declares_bonjour = "NSBonjourServices" in plistlib.load(plist)
+          if source_declares_bonjour:
+              with open(sys.argv[2], "rb") as plist:
+                  services = plistlib.load(plist).get("NSBonjourServices")
+              if not isinstance(services, list) or "_nvstream._tcp" not in services:
+                  sys.exit("Packaged Moonlight.app is missing _nvstream._tcp in NSBonjourServices")
+          PY
           codesign --verify --deep --strict "$app"
           lipo "$app/Contents/MacOS/Moonlight" -verify_arch x86_64 arm64
           version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")

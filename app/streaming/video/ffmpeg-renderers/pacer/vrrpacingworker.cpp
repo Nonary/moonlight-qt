@@ -8,6 +8,7 @@
 #include "vrr/vrrtargetwaiter.h"
 #include "vrr/vrrtimingcontroller.h"
 #include "vrr/vrrframedroppolicy.h"
+#include "vrr/judderclock.h"
 
 #include <Limelight.h>
 #include <QFileInfo>
@@ -368,6 +369,14 @@ int VrrPacingWorker::run()
 
     const bool compositorPaced = m_CompositorCadence != VrrCompositorCadence::Disabled;
     uint64_t previousPresentEntryUs = 0;
+    Judder::RepairClock repairClock{};
+    uint64_t lastRepairTargetUs = 0;
+    const bool supportsCadenceRepair = m_Presenter && m_Presenter->repairsAtDisplayCadence();
+    const bool cadenceRepair = supportsCadenceRepair &&
+        (!m_NativeScheduledPresentation || m_Config.fixedRefresh || compositorPaced ||
+         m_Config.streamRateHz >= m_Config.displayRefreshHz);
+    const unsigned repairMarginUs = m_NativeScheduledPresentation && !m_Config.fixedRefresh && !cadenceRepair ?
+        m_Presenter->judderRepairMarginUs() : 0;
     QueuedFrame reservedFrame;
     bool reservedDiscontinuity = false;
     while (!isStopping()) {
@@ -489,9 +498,38 @@ int VrrPacingWorker::run()
             m_RebaseOnNextFrameFlags = 0;
             externalRebaseApplied = true;
         }
+        const auto previousDisplayUs = !externalRebaseApplied && m_LastCompositionId ?
+            m_Presenter->previousDisplayTimeUs(m_LastCompositionId) : 0;
         const uint64_t decisionTimeUs = LiGetMicroseconds();
         VrrTimingDecision decision = m_TimingController->schedule(
-            frame, decisionTimeUs);
+            frame, decisionTimeUs, previousDisplayUs);
+        Judder::RepairSlot repair{};
+        Judder::RepairClock priorClock;
+        VrrTimingDecision ordinary;
+        const bool interrupted = externalRebaseApplied || queueDiscontinuity || decision.rebased ||
+            decision.phaseDiscontinuity || decision.sourceRateChanged;
+        const auto previous = std::exchange(lastRepairTargetUs, uint64_t(0));
+        auto planRepair = [&](uint64_t now, bool allowShader) {
+            repair = Judder::plan(&repairClock, frame, frame.frame()->color_trc, now,
+                interrupted ? 0 : previous, uint32_t(m_TimingController->displayPeriodUs()),
+                m_Config.timingOptions.resolved(m_Config.latencyMode).toleranceUs, repairMarginUs,
+                decision.sourceTimeUs + decision.cadenceSmoothingUs, decision.targetUs, allowShader);
+            if (repair.target && !m_TimingController->applyJudderSlot(
+                    decision, now, repair.target, repair.period)) {
+                repair.phase = 0;
+                repairClock = {};
+            }
+        };
+        if (cadenceRepair) {
+            repair = Judder::predict(&repairClock, frame, frame.frame()->color_trc, decisionTimeUs,
+                interrupted ? 0 : previous, uint32_t(m_TimingController->displayPeriodUs()),
+                m_Config.timingOptions.resolved(m_Config.latencyMode).toleranceUs, 0, true, true);
+        }
+        else if (repairMarginUs) {
+            priorClock = repairClock;
+            ordinary = decision;
+            planRepair(decisionTimeUs, true);
+        }
         publishReceiveDeadline(frame, decision);
         noteSettledDelay(decisionTimeUs, decision.playoutDelayUs);
         FrameTelemetry telemetry;
@@ -683,7 +721,12 @@ int VrrPacingWorker::run()
         }
 
         VrrPresentRequest presentRequest;
+        presentRequest.retainOriginal = repair.retain;
+        presentRequest.repairSequence = uint32_t(frame.frameNumber());
+        presentRequest.repairPhase = supportsCadenceRepair && repairMarginUs && decision.targetUs < nowUs + repairMarginUs ?
+            0 : repair.phase;
         presentRequest.captureStartHostUs = frame.captureStartHostUs();
+        presentRequest.decoderOutputUs = frame.decoderOutputUs();
         presentRequest.latchedPresentation = decision.latchedPresentation;
         presentRequest.collectDiagnostics = m_DeepTraceEnabled;
         if (m_NativeScheduledPresentation) presentRequest.displayTargetUs = decision.targetUs;
@@ -694,6 +737,21 @@ int VrrPacingWorker::run()
                 frame.frame(), frame.decodeBoundary(), presentRequest) :
             m_Presenter->prepareFrame(frame.frame(), frame.decodeBoundary(), presentRequest);
         telemetry.preparationEndUs = LiGetMicroseconds();
+        if (repairMarginUs && repair.phase > 0 && preparation.prepared && !preparation.reconstructed) {
+            // The renderer can lose its reference or upload lead during preparation.
+            // Re-plan the same original once, without scheduling a second picture.
+            m_TimingController->withdrawJudderSlot(decision, ordinary);
+            repairClock = priorClock;
+            planRepair(telemetry.preparationEndUs, false);
+            presentRequest.displayTargetUs = decision.targetUs;
+        }
+        if (preparation.reconstructed) {
+            decision.reconstructed = true;
+            // A synthetic phase has no measured capture instant. Keep the
+            // original RTP and delivery evidence for host timing diagnostics.
+            frame.setCaptureStartHostUs(0);
+            presentRequest.captureStartHostUs = 0;
+        }
         telemetry.preparationDurationUs =
             telemetry.preparationEndUs >= telemetry.preparationStartUs ?
                 telemetry.preparationEndUs - telemetry.preparationStartUs : 0;
@@ -937,8 +995,16 @@ int VrrPacingWorker::run()
         else {
             telemetry.spacingCheckUs = LiGetMicroseconds();
             telemetry.spacingRecheckUs = telemetry.spacingCheckUs;
-            // The controller reserved display spacing. CPU enqueue is
-            // intentionally early and must not be checked against a flip floor.
+            // Keep early enqueue unless matched Composition flips proved
+            // that Windows is displaying before the requested deadline.
+            // Sleep before the final lifecycle check, outside the renderer.
+            auto& hold = presentRequest.compositionWait;
+            hold = m_TimingController->compositionHandoff(decision, telemetry.spacingCheckUs,
+                frame.decoderQueueUs(), repairMarginUs ?
+                    (frame.receiveUs() && frame.receiveUs() <= frame.reassembledUs() ?
+                        frame.receiveUs() : frame.reassembledUs()) : 0);
+            if (hold.releaseUs > telemetry.spacingCheckUs + hold.fineUs)
+                m_TargetWaiter->sleepUntil(hold.releaseUs - hold.fineUs);
         }
 
         // The mathematical floor and its correction can add another
@@ -1042,10 +1108,13 @@ int VrrPacingWorker::run()
                 telemetry.renderWaitOvershootUs,
                 targetWait.schedulerDelayUs, targetWait.schedulerDelayValid);
         }
-        if (m_Telemetry) m_Presenter->collectCaptureEstimate(feedback);
+        if (m_Telemetry && !m_Telemetry->localDisplayTiming()) m_Presenter->collectCaptureEstimate(feedback);
         recordSubmission(frame, decision, feedback, telemetry.presentStartUs,
                          telemetry.presentEndUs,
                          telemetry);
+        if (feedback.presented && !feedback.cancelled &&
+                (cadenceRepair || (repairMarginUs && feedback.nativeTargetValid)))
+            lastRepairTargetUs = telemetry.schedulingBoundaryUs;
         if (m_Telemetry != nullptr) {
             VrrTelemetrySample sample;
             sample.graph.submitted = feedback.presented && !feedback.cancelled;
@@ -1503,6 +1572,14 @@ void VrrPacingWorker::recordSubmission(
         telemetry.schedulingBoundaryUs, telemetry.submissionBoundaryUs);
     Vrr13::PresentationObservation observation;
     observation.smoothness = m_TimingController->smoothnessSample(decision);
+    m_LastCompositionId = 0;
+    if ((m_TimingController->parameters().scheduledNearRefresh || decision.repairTarget) &&
+        feedback.nativeTargetValid &&
+        feedback.presented && !feedback.cancelled && feedback.submissionIdValid &&
+        feedback.nativeBackend == VrrNativePresentationBackend::Composition) {
+        m_LastCompositionId = feedback.submissionId;
+        observation.smoothness.compositionTargetUs = feedback.nativeTargetUs;
+    }
     observation.submitted = feedback.presented && !feedback.cancelled;
     observation.idValid = feedback.submissionIdValid;
     observation.id = feedback.submissionId;
@@ -1531,23 +1608,18 @@ void VrrPacingWorker::recordSubmission(
 
     // Buffered renderers supply their native capture observations through renderFrameWithCaptureTiming().
     if (m_Telemetry != nullptr && !m_Presenter->readsSourceOnlyAtPresent()) {
-        Overlay::TimingGraphInput event;
-        event.backend = feedback.nativeBackendValid ? uint32_t(feedback.nativeBackend) : 0;
-        event.submitted = observation.submitted && feedback.submissionTimeValid;
-        event.idValid = observation.idValid;
-        event.submissionId = observation.id;
-        event.submissionUs = feedback.submissionTimeUs;
-        // This input goes only to the capture HUD. Predictions can be a little
-        // ahead of the poll; the HUD waits until the estimated time has passed.
-        event.displayValid = observation.sampleValid && !feedback.captureDisplayIsNested &&
-            (observation.timeKind == Vrr13::PresentationTimeKind::DisplayEstimate ||
-             (observation.timeKind == Vrr13::PresentationTimeKind::DisplayEvent &&
-              observation.sampleTime <= observation.observed));
-        event.displayId = observation.sampleId;
-        event.displayUs = observation.sampleTime;
-        if (feedback.captureTimingDiscontinuity) m_Telemetry->resetCaptureLatency();
-        m_Telemetry->recordCapturePresentation(event, frame.captureStartHostUs(), observation.uncertainty,
-                                               observation.timeKind);
+        if (m_Telemetry->localDisplayTiming() && m_NativeScheduledPresentation &&
+                feedback.nativeBackend == VrrNativePresentationBackend::Vulkan) {
+            // Newly enabled Gamescope estimates for older hosts belong only to
+            // the HUD. Do not feed them to the controller, trace or graph.
+            auto capture = feedback;
+            m_Presenter->collectCaptureEstimate(capture);
+            m_Telemetry->recordCapturePresentation(capture, 0, frame.decoderOutputUs(), operationEndUs);
+        }
+        else {
+            m_Telemetry->recordCapturePresentation(feedback, frame.captureStartHostUs(),
+                                                   frame.decoderOutputUs(), operationEndUs);
+        }
     }
 }
 

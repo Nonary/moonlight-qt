@@ -62,6 +62,7 @@ public:
         bool recoverableHitch = false;
         bool incomingStretch = false;
         uint64_t sourceIntervalUs = 0;
+        uint64_t playoutPeriodUs = 0; // Explicit spacing for this adjacent pair only.
 
         uint64_t independentLatenessUs() const {
             const auto unbufferedUs = deadline - std::min(deadline, buffer);
@@ -222,7 +223,7 @@ public:
         }
 
         const auto actual = s.submitted - previous.submitted;
-        const auto intended = s.intended - previous.intended;
+        const auto intended = s.playoutPeriodUs ? s.playoutPeriodUs : s.intended - previous.intended;
         const auto error = std::max(actual, intended) - std::min(actual, intended);
         // One late input can stretch its incoming interval and compress its
         // outgoing interval. Require delivery evidence for both endpoints.

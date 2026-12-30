@@ -24,6 +24,7 @@ include(../globaldefs.pri)
 }
 
 TEMPLATE = app
+HEADERS += streaming/video/ffmpeg-renderers/pacer/vrr/judderclock.h
 
 # The following define makes your compiler emit warnings if you use
 # any feature of Qt which has been marked as deprecated (the exact warnings
@@ -357,6 +358,7 @@ ffmpeg {
         streaming/video/ffmpeg-renderers/pacer/vrr/receivedriftclock.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/inputcoveragehistory.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/extrabufferslew.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/scheduledhandoff.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/sourcegapsmoothing.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/vrrframedroppolicy.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/vrrcatchup.h \
@@ -504,6 +506,11 @@ win32 {
 win32:!winrt {
     message(DXVA2 and D3D11VA renderers selected)
 
+    LIBS += -ld3dcompiler
+    SOURCES += streaming/video/ffmpeg-renderers/fsr/d3d11repair.cpp
+    HEADERS += streaming/video/ffmpeg-renderers/fsr/d3d11repair.h
+    RESOURCES += streaming/video/ffmpeg-renderers/fsr/repair.qrc
+
     SOURCES += \
         streaming/video/ffmpeg-renderers/dxva2.cpp \
         streaming/video/ffmpeg-renderers/d3d11va.cpp \
@@ -629,6 +636,9 @@ pyrowave {
         streaming/video/pyrowave/pyrowaveframing.h \
         streaming/video/pyrowave/pyrowavesurfaces.h
     linux {
+        SOURCES += streaming/video/ffmpeg-renderers/fsr/vulkanrepair.cpp
+        HEADERS += streaming/video/ffmpeg-renderers/fsr/vulkanrepair.h
+        RESOURCES += streaming/video/ffmpeg-renderers/fsr/vulkan.qrc
         SOURCES += streaming/video/pyrowave/pyrowaveplacebo.cpp
         HEADERS += streaming/video/pyrowave/pyrowaveplacebo.h
     }
@@ -708,8 +718,8 @@ win32:CONFIG(release, debug|release): LIBS += -L$$OUT_PWD/../h264bitstream/relea
 else:win32:CONFIG(debug, debug|release): LIBS += -L$$OUT_PWD/../h264bitstream/debug/ -lh264bitstream
 else:unix: LIBS += -L$$OUT_PWD/../h264bitstream/ -lh264bitstream
 
-INCLUDEPATH += $$PWD/../h264bitstream/h264bitstream
-DEPENDPATH += $$PWD/../h264bitstream/h264bitstream
+INCLUDEPATH += $$PWD/../h264bitstream
+DEPENDPATH += $$PWD/../h264bitstream
 
 !winrt {
     win32:CONFIG(release, debug|release): LIBS += -L$$OUT_PWD/../AntiHooking/release/ -lAntiHooking

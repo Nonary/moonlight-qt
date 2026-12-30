@@ -119,7 +119,7 @@ void D3D11CompositionPresenter::reset()
 
 HRESULT D3D11CompositionPresenter::initialize(ID3D11Device* device, HWND window,
                                              UINT width, UINT height, DXGI_FORMAT format,
-                                             LUID adapter, UINT sourceId)
+                                             LUID adapter, UINT sourceId, bool forceVSyncInterrupt)
 {
     reset();
     if (!runtimeSupported()) return DXGI_ERROR_UNSUPPORTED;
@@ -152,10 +152,12 @@ HRESULT D3D11CompositionPresenter::initialize(ID3D11Device* device, HWND window,
         if (FAILED(hr)) return hr;
         hr = m_Manager->EnablePresentStatisticsKind(PresentStatisticsKind_CompositionFrame, TRUE);
         if (FAILED(hr)) return hr;
-        // Request prompt notification even with hardware flip queues. This is
-        // an interrupt policy, not a wait or an extra VSync presentation delay.
-        hr = m_Manager->ForceVSyncInterrupt(TRUE);
-        if (FAILED(hr)) return hr;
+        // Leave interrupt delivery to Windows for below-refresh VRR.
+        // Display statistics and scheduled presents use the same manager.
+        if (forceVSyncInterrupt) {
+            hr = m_Manager->ForceVSyncInterrupt(TRUE);
+            if (FAILED(hr)) return hr;
+        }
         hr = DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, nullptr, &m_SurfaceHandle);
         if (FAILED(hr)) return hr;
         hr = m_Manager->CreatePresentationSurface(m_SurfaceHandle, &m_Surface);
@@ -327,7 +329,8 @@ HRESULT D3D11CompositionPresenter::present(uint64_t& id)
 }
 
 HRESULT D3D11CompositionPresenter::present(uint64_t targetUs, uint64_t (*clockUs)(),
-                                          uint64_t& id, PresentResult* result)
+                                          uint64_t& id, PresentResult* result,
+                                          Vrr13::ScheduledHandoff::Wait wait)
 {
     id = 0;
     if (result) *result = {};
@@ -387,7 +390,7 @@ HRESULT D3D11CompositionPresenter::present(uint64_t targetUs, uint64_t (*clockUs
     const size_t acquired = m_Acquired;
     // Keep the actual API enqueue boundary distinct from clock correlation,
     // ownership queries, and feedback processing performed by this wrapper.
-    observation.submissionTimeUs = clockUs ? clockUs() : 0;
+    observation.submissionTimeUs = clockUs ? wait.finish(clockUs, [] { YieldProcessor(); }) : 0;
     hr = m_Manager->Present();
     observation.submissionEndUs = clockUs ? clockUs() : 0;
     cancel();
@@ -476,6 +479,17 @@ bool D3D11CompositionPresenter::pollPresentStatus(PresentStatusFrame& frame)
     frame = m_StatusFrames.front();
     m_StatusFrames.pop_front();
     return true;
+}
+
+uint64_t D3D11CompositionPresenter::previousDisplayTimeUs(uint64_t presentId, uint64_t (*clockUs)())
+{
+    if (!m_Manager || !presentId || presentId != m_LastContentId || m_GapRefreshId > presentId) return 0;
+    drainStatistics();
+    if (m_LastObservedDisplayId != presentId) return 0;
+    const auto beforeUs = clockUs();
+    const auto reference = presentationTime100ns();
+    return PresentationClockSample::translate(m_LastObservedDisplayTime100ns,
+                                               reference, beforeUs, clockUs()).timeUs;
 }
 
 bool D3D11CompositionPresenter::pollDisplayedFrame(uint64_t (*clockUs)(), DisplayedFrame& frame)

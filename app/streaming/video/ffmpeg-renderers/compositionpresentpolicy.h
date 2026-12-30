@@ -4,7 +4,16 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+
+namespace CompositionVSyncInterrupt {
+inline bool forced(bool vrrWithVsync, int streamFps, int displayHz, const char* overrideValue)
+{
+    return !vrrWithVsync || streamFps <= 0 || streamFps >= displayHz ||
+        (overrideValue && std::strcmp(overrideValue, "1") == 0);
+}
+}
 
 // The pacing clock has a local epoch. Windows presentation uses QPC-scaled
 // 100 ns units. Correlate them for each present, just as for display feedback;

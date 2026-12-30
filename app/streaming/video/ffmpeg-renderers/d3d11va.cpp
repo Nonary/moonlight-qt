@@ -3,6 +3,7 @@
 
 #include "d3d11va.h"
 #include "d3d11bindpolicy.h"
+#include "d3d11displayconfig.h"
 #include "d3d11fencewait.h"
 #include "dxutil.h"
 #include "path.h"
@@ -311,6 +312,9 @@ D3D11VARenderer::~D3D11VARenderer()
         texture.Reset();
     }
 
+    if (m_RepairMarginUs)
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "FSR Frame Smoothing: %u reconstructed pictures", m_RepairPasses);
+    m_Repair = {};
     m_OverlayPixelShader.Reset();
 
     m_OverlayBlendState.Reset();
@@ -921,9 +925,13 @@ bool D3D11VARenderer::initialize(PDECODER_PARAMETERS params)
         LUID adapter = {};
         adapter.LowPart = static_cast<DWORD>(m_VrrDisplayTiming.sourceAdapterLuid);
         adapter.HighPart = static_cast<LONG>(m_VrrDisplayTiming.sourceAdapterLuid >> 32);
+        const QByteArray forceInterruptOverride = qgetenv("MOONLIGHT_VRR_COMPOSITION_FORCE_VSYNC_INTERRUPT");
+        const bool forceVSyncInterrupt = CompositionVSyncInterrupt::forced(
+            params->enableVrr && params->vrrDisplay && params->enableVsync && !params->testOnly,
+            params->frameRate, params->vrrDisplayRefreshHz, forceInterruptOverride.constData());
         const HRESULT compositionResult = m_CompositionPresenter.initialize(
             m_RenderDevice.Get(), info.info.win.window, swapChainDesc.Width, swapChainDesc.Height,
-            swapChainDesc.Format, adapter, m_VrrDisplayTiming.sourceId);
+            swapChainDesc.Format, adapter, m_VrrDisplayTiming.sourceId, forceVSyncInterrupt);
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Windows presentation timing: %s (result: %x)",
                     SUCCEEDED(compositionResult) ? "composition manager active" : "DXGI estimate fallback",
@@ -1008,6 +1016,16 @@ bool D3D11VARenderer::initialize(PDECODER_PARAMETERS params)
 
     if (!setupRenderingResources()) {
         return false;
+    }
+
+    if (params->fsrJudderRepair && !params->testOnly) {
+        if (params->vrrDisplay && params->enableVsync && m_CompositionPresenter.active() &&
+                m_Repair.initialize(m_RenderDevice.Get())) {
+            m_RepairMarginUs = m_DisplayWidth > 1920 || m_DisplayHeight > 1080 ? 4000 : 2000;
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "FSR Frame Smoothing active on scheduled VRR");
+        }
+        else SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                         "FSR Frame Smoothing unavailable, using ordinary frame pacing");
     }
 
     return true;
@@ -2622,8 +2640,8 @@ void D3D11VARenderer::queueRenderDeviceReset()
     SDL_PushEvent(&event);
 }
 
-bool D3D11VARenderer::prepareFrameForPresent(AVFrame* frame,
-                                             uint64_t decodeBoundary)
+bool D3D11VARenderer::prepareFrameForPresent(AVFrame* frame, uint64_t decodeBoundary,
+                                             const VrrPresentRequest* request, VrrPrepareResult* result)
 {
     if (frame == nullptr || m_RenderDeviceContext == nullptr ||
             m_RenderTargetView == nullptr || m_SwapChain == nullptr) {
@@ -2653,6 +2671,14 @@ bool D3D11VARenderer::prepareFrameForPresent(AVFrame* frame,
     if (!renderVideo(frame, decodeBoundary)) {
         m_RenderDeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
         return false;
+    }
+    if (m_RepairMarginUs && request && result && request->retainOriginal) {
+        const uint64_t now = LiGetMicroseconds();
+        const unsigned margin = m_DisplayWidth > 1920 || m_DisplayHeight > 1080 ? 4000 : 2000;
+        const float phase = request->displayTargetUs >= now + margin ? request->repairPhase : 0;
+        result->reconstructed = m_Repair.draw(m_RenderDeviceContext.Get(), m_RenderTargetView.Get(),
+                                              request->repairSequence, phase);
+        if (result->reconstructed) ++m_RepairPasses;
     }
     for (int i = 0; i < Overlay::OverlayMax; i++) {
         renderOverlay((Overlay::OverlayType)i);
@@ -2984,6 +3010,10 @@ HRESULT D3D11VARenderer::presentPreparedFrame(
         capture->nativeBackendValid = capture->presented = capture->submissionTimeValid = true;
         capture->nativeBackend = VrrNativePresentationBackend::Dxgi;
         capture->submissionTimeUs = submissionUs;
+        capture->nativePresentParametersValid = true;
+        capture->nativePresentSyncInterval = parameters.syncInterval;
+        capture->nativePresentFlags = parameters.flags;
+        queryDxgiPresentation(*capture, false);
     }
     return result;
 }
@@ -3024,6 +3054,12 @@ VrrFallbackReason D3D11VARenderer::checkSupport() const
 
 VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame,
                                                uint64_t decodeBoundary)
+{
+    return prepareFrame(frame, decodeBoundary, {});
+}
+
+VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame, uint64_t decodeBoundary,
+                                               const VrrPresentRequest& request)
 {
     VrrPrepareResult result;
     if (m_VrrSuspended || frame == nullptr) {
@@ -3080,7 +3116,7 @@ VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame,
         return result;
     }
 
-    if (!prepareFrameForPresent(frame, decodeBoundary)) {
+    if (!prepareFrameForPresent(frame, decodeBoundary, &request, &result)) {
         releasePreparedVrrFrame();
         return result;
     }
@@ -3241,7 +3277,8 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
         D3D11CompositionPresenter::PresentResult nativeTarget;
         const HRESULT hr = request.displayTargetUs != 0 ?
             m_CompositionPresenter.present(request.displayTargetUs, LiGetMicroseconds,
-                                           m_CompositionPresentId, &nativeTarget) :
+                                           m_CompositionPresentId, &nativeTarget,
+                                           request.compositionWait) :
             m_CompositionPresenter.present(m_CompositionPresentId);
         feedback.nativePresentEndUs = LiGetMicroseconds();
         // Preserve the enqueue boundary even if rendering is still in flight.
@@ -3444,10 +3481,12 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
             // A handle opened by GDI name is insufficient on cloned or
             // ambiguous outputs. Qualify the current physical path before
             // allowing its raster to authorize adaptive presentation.
+            // Recovered signal timing is usable for diagnostics. Keep flip
+            // protection when the OS did not index the mode from this path.
             if (observation.statisticsValid && !observation.pending &&
                     feedback.nativeVblankVirtualizationDisabled &&
                     m_VrrSameGpuOutput && m_VrrDisplayTiming.pathValid &&
-                    m_VrrDisplayTiming.targetAvailable && m_VrrDisplayTiming.signalValid &&
+                    m_VrrDisplayTiming.targetAvailable && m_VrrDisplayTiming.signalModeIndexed &&
                     m_VrrRenderAdapterLuidValid &&
                     m_VrrDisplayTiming.sourceAdapterLuid == m_VrrRenderAdapterLuid &&
                     m_VrrDisplayTiming.sourceId == m_VrrRasterVidPnSourceId &&
@@ -3516,6 +3555,40 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
     feedback.submissionTimeValid = true;
     feedback.submissionTimeUs = submissionTimeUs;
 
+    queryDxgiPresentation(feedback, request.collectDiagnostics);
+    m_VrrPriorPresentCountValid = feedback.submissionIdValid;
+    if (m_VrrPriorPresentCountValid) m_VrrPriorPresentCount = feedback.submissionId;
+    m_VrrPriorFrameStatsValid = feedback.latchSampleValid;
+    if (m_VrrPriorFrameStatsValid) {
+        m_VrrPriorFrameStatsPresentCount = feedback.latchSubmissionId;
+        m_VrrPriorFrameStatsTimeUs = feedback.latchTimeUs;
+        m_VrrPriorFrameStatsPresentRefreshSequence = feedback.latchPresentRefreshSequence;
+        m_VrrPriorFrameStatsRefreshSequence = feedback.latchRefreshSequence;
+    }
+
+    // Present(), both raster samples, and the DXGI ID/statistics queries are
+    // now one state-consistent observation. Release only after their evidence
+    // has been copied into feedback.
+    releasePreparedVrrFrame();
+    return feedback;
+}
+
+void D3D11VARenderer::queryDxgiPresentation(VrrPresentFeedback& feedback, bool collectDiagnostics)
+{
+    // Qualify the actual submission, not the mode requested by the user.
+    // Prefer the output's fractional rate (e.g. 60000/1001) when available.
+    if (m_DecoderParams.enableVsync && !m_DecoderParams.vrrDisplay &&
+            feedback.nativePresentSyncInterval && !feedback.nativePresentFlags) {
+        const auto& mode = m_VrrDisplayTiming;
+        if (mode.pathValid && mode.pathRefreshNumerator && mode.pathRefreshDenominator) {
+            feedback.captureFixedPeriodNs = (1000000000ULL * mode.pathRefreshDenominator +
+                mode.pathRefreshNumerator / 2) / mode.pathRefreshNumerator;
+        }
+        else if (m_DecoderParams.vrrDisplayRefreshHz > 0) {
+            feedback.captureFixedPeriodNs = 1000000000ULL / m_DecoderParams.vrrDisplayRefreshHz;
+        }
+    }
+
     // Observation-only presentation feedback. DXGI frame statistics describe
     // the most recent present that reached the screen, which may lag this
     // submission by several frames. PresentRefreshCount identifies its
@@ -3526,12 +3599,12 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
     // FRAME_STATISTICS_DISJOINT after a mode change or a composed swapchain)
     // leaves the sample invalid.
     UINT lastPresentCount = 0;
-    if (request.collectDiagnostics) {
+    if (collectDiagnostics) {
         feedback.submissionIdQueryStartUs = LiGetMicroseconds();
     }
     const HRESULT presentCountResult =
         m_SwapChain->GetLastPresentCount(&lastPresentCount);
-    if (request.collectDiagnostics) {
+    if (collectDiagnostics) {
         feedback.submissionIdQueryEndUs = LiGetMicroseconds();
     }
     feedback.submissionIdQueryResultValid = true;
@@ -3540,22 +3613,17 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
     if (presentCountResult == S_OK) {
         feedback.submissionIdValid = true;
         feedback.submissionId = lastPresentCount;
-        m_VrrPriorPresentCountValid = true;
-        m_VrrPriorPresentCount = lastPresentCount;
-    }
-    else {
-        m_VrrPriorPresentCountValid = false;
     }
 
     DXGI_FRAME_STATISTICS frameStats = {};
     uint64_t syncSampleTimeUs = 0;
     uint64_t syncQpcFrequency = 0;
-    if (request.collectDiagnostics) {
+    if (collectDiagnostics) {
         feedback.frameStatsQueryStartUs = LiGetMicroseconds();
     }
     const HRESULT frameStatsResult =
         m_SwapChain->GetFrameStatistics(&frameStats);
-    if (request.collectDiagnostics) {
+    if (collectDiagnostics) {
         feedback.frameStatsQueryEndUs = LiGetMicroseconds();
     }
     feedback.frameStatsQueryResultValid = true;
@@ -3598,22 +3666,7 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
         feedback.latchPresentRefreshSequence =
             frameStats.PresentRefreshCount;
         feedback.latchRefreshSequence = frameStats.SyncRefreshCount;
-        m_VrrPriorFrameStatsValid = true;
-        m_VrrPriorFrameStatsPresentCount = frameStats.PresentCount;
-        m_VrrPriorFrameStatsTimeUs = syncSampleTimeUs;
-        m_VrrPriorFrameStatsPresentRefreshSequence =
-            frameStats.PresentRefreshCount;
-        m_VrrPriorFrameStatsRefreshSequence = frameStats.SyncRefreshCount;
     }
-    else {
-        m_VrrPriorFrameStatsValid = false;
-    }
-
-    // Present(), both raster samples, and the DXGI ID/statistics queries are
-    // now one state-consistent observation. Release only after their evidence
-    // has been copied into feedback.
-    releasePreparedVrrFrame();
-    return feedback;
 }
 
 VrrPresentFeedback D3D11VARenderer::cancelFrame()
@@ -3677,6 +3730,15 @@ void D3D11VARenderer::setSuspended(bool suspended)
         m_VrrPriorPresentCountValid = false;
         m_VrrPriorFrameStatsValid = false;
     }
+}
+
+uint64_t D3D11VARenderer::previousDisplayTimeUs(uint64_t presentId)
+{
+    lockPresentation();
+    const auto displayed = m_VrrSuspended ? 0 :
+        m_CompositionPresenter.previousDisplayTimeUs(presentId, LiGetMicroseconds);
+    unlockPresentation();
+    return displayed;
 }
 
 void D3D11VARenderer::refreshDisplayedFrame(uint64_t priorId, uint64_t nextSlotUs, uint64_t periodUs)
@@ -3832,31 +3894,20 @@ void D3D11VARenderer::refreshVrrDisplayTiming()
         matchedTiming.pathRefreshDenominator =
             path.targetInfo.refreshRate.Denominator;
 
-        const bool virtualMode =
-            (path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE) != 0;
-        const UINT32 targetModeIndex = virtualMode ?
-            path.targetInfo.targetModeInfoIdx :
-            path.targetInfo.modeInfoIdx;
-        const UINT32 invalidTargetModeIndex = virtualMode ?
-            DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID :
-            DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        if (targetModeIndex == invalidTargetModeIndex ||
-                targetModeIndex >= modes.size()) {
-            continue;
-        }
-        const DISPLAYCONFIG_MODE_INFO& mode = modes[targetModeIndex];
-        if (mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET ||
-                mode.id != path.targetInfo.id ||
-                mode.adapterId.HighPart !=
-                    path.targetInfo.adapterId.HighPart ||
-                mode.adapterId.LowPart !=
-                    path.targetInfo.adapterId.LowPart) {
+        const auto targetMode = D3D11DisplayConfig::findTargetMode(path, modes);
+        if (!targetMode.mode) {
             continue;
         }
 
         const DISPLAYCONFIG_VIDEO_SIGNAL_INFO& signal =
-            mode.targetMode.targetVideoSignalInfo;
+            targetMode.mode->targetMode.targetVideoSignalInfo;
+        if (!D3D11PresentPolicy::canPublishDisplaySignal(
+                targetMode.indexed, signal.vSyncFreq.Numerator, signal.vSyncFreq.Denominator,
+                m_DecoderParams.vrrDisplayRefreshHz)) {
+            continue;
+        }
         matchedTiming.signalValid = true;
+        matchedTiming.signalModeIndexed = targetMode.indexed;
         matchedTiming.signalPixelRateHz = signal.pixelRate;
         matchedTiming.signalHSyncNumerator =
             signal.hSyncFreq.Numerator;
@@ -4101,6 +4152,7 @@ bool D3D11VARenderer::setupRenderingResources()
 
 bool D3D11VARenderer::setupSwapchainDependentResources()
 {
+    m_Repair.resetHistory();
     HRESULT hr;
 
     // Create our render target view
@@ -4331,5 +4383,6 @@ QString D3D11VARenderer::getCalibrationIdentity()
         .arg(driver.QuadPart).arg(m_DecodeDevice == m_RenderDevice)
         .arg(m_CompositionPresenter.active() ? "composition" : "dxgi")
         .arg(1).arg(m_CompositionPresenter.active() ? 1 : 0) +
-        (m_DxgiWaitableActive ? QString("|waitable=2") : QString());
+        (m_DxgiWaitableActive ? QString("|waitable=2") : QString()) +
+        (m_RepairMarginUs ? QString("|fsr-judder=1") : QString());
 }

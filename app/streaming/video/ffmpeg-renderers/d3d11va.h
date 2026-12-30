@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dxgipresent.h"
+#include "fsr/d3d11repair.h"
 #include "dxgiwaitable.h"
 #include "d3d11composition.h"
 #include "d3d11decodecompletion.h"
@@ -45,8 +46,10 @@ public:
         return m_CompositionPresenter.active() || (m_DecoderParams.enableVsync && !m_DecoderParams.vrrDisplay);
     }
     bool supportsScheduledPresentation() const override { return m_CompositionPresenter.active(); }
+    unsigned judderRepairMarginUs() const override { return m_RepairMarginUs; }
     bool probeNativePresentation(bool, bool borderless) override;
     bool supportsUltraLowLatencyVrr() const override { return m_CompositionPresenter.active(); }
+    uint64_t previousDisplayTimeUs(uint64_t presentId) override;
     bool supportsGapRefresh() const override { return m_CompositionGapRefresh; }
     void refreshDisplayedFrame(uint64_t priorId, uint64_t nextSlotUs, uint64_t periodUs) override;
     void clearScheduledPresentation() override;
@@ -58,6 +61,8 @@ public:
     void prepareBeforeDecodeReady(AVFrame* frame) override;
     virtual VrrPrepareResult prepareFrame(AVFrame* frame,
                                           uint64_t decodeBoundary) override;
+    VrrPrepareResult prepareFrame(AVFrame* frame, uint64_t decodeBoundary,
+                                  const VrrPresentRequest& request) override;
     virtual VrrPresentFeedback presentAdaptive(
         const VrrPresentRequest& request) override;
     virtual VrrPresentFeedback cancelFrame() override;
@@ -106,13 +111,18 @@ private:
     bool setupSwapchainDependentResources();
     bool setupVideoTexture(AVHWFramesContext* framesContext); // for !m_BindDecoderOutputTextures
     bool setupTexturePoolViews(AVHWFramesContext* framesContext); // for m_BindDecoderOutputTextures
-    bool prepareFrameForPresent(AVFrame* frame,
-                                uint64_t decodeBoundary = 0);
+    bool prepareFrameForPresent(AVFrame* frame, uint64_t decodeBoundary = 0,
+                                const VrrPresentRequest* request = nullptr,
+                                VrrPrepareResult* result = nullptr);
+    D3D11JudderRepair m_Repair;
+    unsigned m_RepairMarginUs = 0;
+    unsigned m_RepairPasses = 0;
     bool initializeVrrPresentReadyFence();
     bool beginVrrPresentReady();
     bool finishVrrPresentReady(bool releasePresentationWhileWaiting);
     HRESULT presentPreparedFrame(const DxgiPresentParameters& parameters,
                                  VrrPresentFeedback* capture = nullptr);
+    void queryDxgiPresentation(VrrPresentFeedback& feedback, bool collectDiagnostics);
     UINT legacyPresentFlags() const;
     void initializeVrrPresentationState(SDL_Window* window,
                                         DXGI_SWAP_CHAIN_DESC1* swapChainDesc);
@@ -170,6 +180,7 @@ private:
         uint32_t pathRefreshNumerator = 0;
         uint32_t pathRefreshDenominator = 0;
         bool signalValid = false;
+        bool signalModeIndexed = false;
         uint64_t signalPixelRateHz = 0;
         uint32_t signalHSyncNumerator = 0;
         uint32_t signalHSyncDenominator = 0;

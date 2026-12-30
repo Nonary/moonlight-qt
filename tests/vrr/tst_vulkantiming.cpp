@@ -31,6 +31,7 @@ uint64_t nativeTarget = 0;
 bool nativeComplete = false;
 bool nativeSurfaceSupported = true;
 bool stageLocal = false;
+VkTimeDomainKHR systemClockDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
 uint64_t nativePixelOut = 0;
 uint64_t stageDeviationNs = 0;
 uint64_t reportDomainId = 42;
@@ -73,7 +74,7 @@ VKAPI_ATTR VkResult VKAPI_CALL timeDomains(VkDevice, VkSwapchainKHR handle,
     if (props->pTimeDomains) {
         assert(props->timeDomainCount == 1);
         props->pTimeDomains[0] = stageLocal ? VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT :
-            VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+            systemClockDomain;
         props->pTimeDomainIds[0] = 42;
     }
     props->timeDomainCount = 1;
@@ -111,7 +112,7 @@ VKAPI_ATTR VkResult VKAPI_CALL scheduledPast(VkDevice, const VkPastPresentationT
             timing.presentId = pendingTokens[i];
             timing.reportComplete = VK_TRUE;
             timing.timeDomain = stageLocal ? VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT :
-                VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+                systemClockDomain;
             timing.timeDomainId = reportDomainId;
             timing.pPresentStages[0] = {VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, nativePixelOut};
         }
@@ -271,14 +272,29 @@ int main()
     assert(!frame(100).latchSampleValid);
     assert(timing.statistics().beforeSubmission == 1);
     timingOffsetNs = 1000000000;
-    assert(!frame(110).latchSampleValid);
+    const auto implausible = frame(110);
+    assert(!implausible.latchSampleValid && !implausible.capturePrediction.timeUs);
     assert(timing.statistics().future == 1);
+    timingOffsetNs = 20000000;
+    const auto predicted = frame(111);
+    assert(!predicted.latchSampleValid && predicted.capturePrediction.submissionId == 111);
+    assert(predicted.capturePrediction.timeUs > LiGetMicroseconds());
+    assert(predicted.capturePrediction.uncertaintyUs <= 500);
+    hold = true;
+    assert(!frame(112).capturePrediction.timeUs);
+    hold = false;
+    assert(frame(113).capturePrediction.submissionId == 112);
+    assert(frame(114).capturePrediction.submissionId == 113);
     timingOffsetNs = 0;
     assert(frame(120).latchSampleValid);
     assert(timing.statistics().emitted == emitted + 1);
     const auto returned = timing.statistics().returned;
     timing.reset();
     assert(timing.statistics().returned == returned);
+    timingOffsetNs = 20000000;
+    assert(!frame(121).capturePrediction.timeUs); // reset drops backlog and startup report
+    assert(frame(122).capturePrediction.submissionId == 122);
+    timingOffsetNs = 0;
 
 #ifdef VK_EXT_present_timing
     assert(VulkanTiming::supportsScheduling(instanceProc, instance, VK_NULL_HANDLE, VK_NULL_HANDLE));
@@ -367,7 +383,7 @@ int main()
         assert(scheduled.slotAvailable()); // Invalid display data still retires the present.
         VrrPresentFeedback discarded;
         scheduled.collectScheduledEstimate(discarded);
-        assert(!discarded.latchSampleValid);
+        assert(!discarded.latchSampleValid && !discarded.capturePrediction.timeUs);
         if (!keepPending) return;
         scheduled.begin(411);
         assert(submit(queue, &info) == VK_SUCCESS);
@@ -392,6 +408,28 @@ int main()
     destroyChain(device, handle, nullptr);
 
     stageLocal = false;
+    // Scheduled Gaming Mode may expose either Linux monotonic domain.
+    // Keep these new matches exclusively in the HUD.
+    for (auto domain : {VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR, VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR}) {
+        systemClockDomain = domain;
+        assert(create(device, &createInfo, nullptr, &handle) == VK_SUCCESS);
+        scheduled.begin(412);
+        assert(submit(queue, &info) == VK_SUCCESS);
+        VrrPresentFeedback system;
+        scheduled.finish(system);
+        timespec value{};
+        const auto source = domain == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR ? CLOCK_MONOTONIC : CLOCK_MONOTONIC_RAW;
+        const auto expectedUs = LiGetMicroseconds() + 4000;
+        assert(clock_gettime(source, &value) == 0);
+        nativePixelOut = uint64_t(value.tv_sec) * 1000000000 + value.tv_nsec + 4000000;
+        nativeComplete = true;
+        assert(scheduled.slotAvailable());
+        scheduled.collectScheduledEstimate(system);
+        assert(!system.latchSampleValid && system.capturePrediction.submissionId == 412);
+        assert(system.capturePrediction.timeUs + 500 >= expectedUs && system.capturePrediction.timeUs <= expectedUs + 500);
+        destroyChain(device, handle, nullptr);
+    }
+    systemClockDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
     nativeCapacity = 3;
     VulkanTiming wayland;
     assert(wayland.initializeScheduled(device, true));
@@ -416,6 +454,8 @@ int main()
     assert(native.nativeOutstandingPresents == 3 && !wayland.slotAvailable(408));
     nativeComplete = true;
     assert(wayland.slotAvailable() && wayland.statistics().returned == 3);
+    wayland.collectScheduledEstimate(native);
+    assert(!native.latchSampleValid && !native.capturePrediction.timeUs);
     destroyChain(device, handle, nullptr);
 #endif
     auto destroy = reinterpret_cast<PFN_vkDestroyDevice>(getDevice(device, "vkDestroyDevice"));

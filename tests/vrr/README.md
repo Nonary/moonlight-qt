@@ -13,6 +13,25 @@ qmake6 ../../tests/vrr/vrr.pro CONFIG+=tests
 make -j2
 ```
 
+`tst_schedulednearrefresh` runs the nine-leg 120/120 clean and impaired
+sweep with both Reduce Judder settings. A separate 116/120 test runs on
+Smooth, Balanced and Low Latency with a virtual display clock. It checks
+individual gaps, 12-gap windows, recovery from a late flip, sustained 120 FPS
+and the return to 116 FPS. The 420 µs alternating sender test counts gaps
+rounding to 110 Hz or below and 118 Hz or above. For early flips with 250 µs
+of upload variation it compares against the same GPU costs at exactly 116 FPS.
+The input tolerance still applies to the score, including the expected cost
+of smoothing variation larger than the band. These checks model presentation
+timing. They cannot measure panel flicker.
+
+`run_trace_contracts.py` requires this suite and checks both Composition
+traces for exact replay. To inspect a single scheduled trace, set
+`MOONLIGHT_VRR_TEST_EXPORT_NEAR_TRACE` to a new file path when running
+`tst_vrrpacingworker` to export the scheduled Composition fixture. Verify it
+with `vrrreplay <file> --require-exact-baseline --output baseline.json`.
+The original unscheduled Composition fixture remains available through
+`MOONLIGHT_VRR_TEST_EXPORT_COMPOSITION_TRACE`.
+
 `productionpolicybaseline.pro` records exact deterministic fingerprints across
 production presets, smoothing modes, and presentation capabilities. These are
 regression checks of the controller model, not measurements of screen output.

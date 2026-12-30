@@ -21,6 +21,8 @@ compositionpresentpolicy.file = $$PWD/compositionpresentpolicy.pro
 SUBDIRS += compositionpresentpolicy
 
 win32 {
+    fsr.file = $$PWD/fsr.pro
+    SUBDIRS += fsr
     compositionprobe.file = $$PWD/compositionprobe.pro
     SUBDIRS += compositionprobe
 }
@@ -107,6 +109,8 @@ linux:packagesExist(wayland-client wayland-server) {
 
 phasetrajectory.file = $$PWD/phasetrajectory.pro
 SUBDIRS += phasetrajectory
+schedulednearrefresh.file = $$PWD/schedulednearrefresh.pro
+SUBDIRS += schedulednearrefresh
 inputgoalintegration.file = $$PWD/inputgoalintegration.pro
 SUBDIRS += inputgoalintegration
 # Synthetic buffer development gate and extended historical regression contracts.

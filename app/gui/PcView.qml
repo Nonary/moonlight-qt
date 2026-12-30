@@ -1,4 +1,4 @@
-import QtQuick 2.9
+import QtQuick 2.11
 import QtQuick.Controls 2.5
 import QtQuick.Layouts 1.3
 import QtQuick.Window 2.2
@@ -199,10 +199,12 @@ CenteredGridView {
 
     model: computerModel
 
-    delegate: NavigableItemDelegate {
+    delegate: ItemDelegate {
         width: pcGrid.cellWidth; height: pcGrid.height
-        grid: pcGrid
         id: pcTile
+        containmentMask: pcCard
+        hoverEnabled: true
+        Accessible.name: model.name
         function openOptions(atPointer) {
             pcGrid.startupRestorePending = false
             pcGrid.currentIndex = index
@@ -214,13 +216,29 @@ CenteredGridView {
         }
         background: Item { }
         Rectangle {
+            id: pcCard
             x: 0; y: pcGrid.cardY
             width: Style.px(296, pcGrid.Window.window); height: Style.px(176, pcGrid.Window.window)
-            radius: Style.px(6, pcGrid.Window.window); color: Style.surface
+            radius: Style.px(6, pcGrid.Window.window)
+            color: pcTile.hovered ? Style.control : Style.surface
+            border.width: 1
+            border.color: pcGrid.currentIndex === index && !pcGrid.addingPc ? Style.muted : Style.outline
             Row {
                 x: Style.px(24, pcGrid.Window.window); y: Style.px(24, pcGrid.Window.window); spacing: Style.px(8, pcGrid.Window.window)
                 Rectangle { width: Style.px(8, pcGrid.Window.window); height: width; radius: width/2; color: model.online ? Style.ok : Style.caption; anchors.verticalCenter: parent.verticalCenter }
                 ConsoleText { role: "caption"; text: model.statusUnknown ? qsTr("Checking…") : !model.online ? qsTr("Offline") : !model.paired ? qsTr("Pairing required") : qsTr("Online") }
+            }
+            ToolButton {
+                anchors.right: parent.right; anchors.top: parent.top
+                anchors.margins: Style.px(6, pcGrid.Window.window)
+                visible: !!pcGrid.Window.window && pcGrid.Window.window.desktopBrowsing === true
+                focusPolicy: Qt.NoFocus
+                text: "⋯"
+                Accessible.name: qsTr("Options for %1").arg(model.name)
+                ToolTip.text: Accessible.name
+                ToolTip.visible: hovered
+                ToolTip.delay: 500
+                onClicked: pcTile.openOptions(false)
             }
             ConsoleText {
                 anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
@@ -229,8 +247,13 @@ CenteredGridView {
             }
             ConsoleFocus { focused: pcGrid.currentItem && pcGrid.currentItem.activeFocus && pcGrid.currentIndex === index; radius: parent.radius }
         }
+        Keys.onUpPressed: if (typeof window !== "undefined") window.focusNavigation()
+        Keys.onLeftPressed: pcGrid.moveCurrentIndexLeft()
         Keys.onRightPressed: {
-            if (index === pcGrid.count - 1 && pcGrid.footerItem) pcGrid.footerItem.button.forceActiveFocus()
+            if (index === pcGrid.count - 1 && pcGrid.footerItem) {
+                pcGrid.positionViewAtEnd()
+                pcGrid.footerItem.button.forceActiveFocus()
+            }
             else pcGrid.moveCurrentIndexRight()
         }
         Loader {
@@ -240,6 +263,8 @@ CenteredGridView {
             sourceComponent: NavigableMenu {
                 id: pcContextMenu
                 initiator: pcTile
+                // Finish restoring focus before a click can navigate to the library.
+                exit: Transition { }
                 MenuItem {
                     text: qsTr("PC Status: %1").arg(model.online ? qsTr("Online") : qsTr("Offline"))
                     font.bold: true
@@ -291,8 +316,12 @@ CenteredGridView {
             }
         }
 
-        onClicked: { pcGrid.currentIndex = index; forceActiveFocus() }
-        onDoubleClicked: activateHost()
+        onClicked: {
+            pcGrid.currentIndex = index
+            forceActiveFocus()
+            if (pcGrid.Window.window && pcGrid.Window.window.desktopBrowsing) activateHost()
+        }
+        onDoubleClicked: if (!pcGrid.Window.window || !pcGrid.Window.window.desktopBrowsing) activateHost()
         Keys.onReturnPressed: activateHost()
         Keys.onEnterPressed: activateHost()
         Keys.onSpacePressed: activateHost()
@@ -329,8 +358,10 @@ CenteredGridView {
         onPressAndHold: openOptions(true)
 
         MouseArea {
+            parent: pcCard
             anchors.fill: parent
             acceptedButtons: Qt.RightButton
+            cursorShape: Qt.PointingHandCursor
             onClicked: pcTile.openOptions(true)
         }
 
@@ -471,5 +502,5 @@ CenteredGridView {
         standardButtons: Dialog.Ok
     }
 
-    ScrollBar.vertical: ScrollBar {}
+    ScrollBar.horizontal: ScrollBar {}
 }

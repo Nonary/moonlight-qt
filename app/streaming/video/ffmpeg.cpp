@@ -935,7 +935,7 @@ bool FFmpegVideoDecoder::finishRenderInitialization(PDECODER_PARAMETERS params)
 {
     const int latencyMode = params->vrrLatencyMode >= 0 && params->vrrLatencyMode <= 2 ?
         params->vrrLatencyMode : 1;
-    m_IncomingFrameTiming = IncomingFrameTiming(params->vrrTimingOptions.resolved(latencyMode));
+    m_IncomingFrameTiming = IncomingFrameTiming(params->vrrTimingOptions.resolved(latencyMode).toleranceUs);
 
     if ((params->videoFormat & VIDEO_FORMAT_MASK_H264) &&
             !(m_BackendRenderer->getDecoderCapabilities() & CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC)) {
@@ -1250,17 +1250,17 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
     if (length <= 0) return;
     const auto capture = m_Pacer && captureTimingRequested() ?
         m_Pacer->captureLatencyStats() : CaptureLatencyStats{};
-    std::optional<double> latencyToPresent;
+    std::optional<PerformanceStats::PipelineLatency> pipelineMs;
     if (stats.framesWithHostProcessingLatency && stats.receivedFrames &&
             stats.decodedFrames && stats.renderedFrames) {
-        latencyToPresent = PerformanceStats::estimateLatencyToPresent(
+        pipelineMs = PerformanceStats::estimatePipelineLatency(capture,
             stats.totalHostProcessingLatency / (stats.framesWithHostProcessingLatency * 10.0),
             stats.lastRtt,
             stats.totalReassemblyTimeUs / (stats.receivedFrames * 1000.0),
             (stats.totalDecodeTimeUs + stats.totalDecodeHoldTimeUs) / (stats.decodedFrames * 1000.0),
             stats.totalClientProcessingTimeUs / (stats.renderedFrames * 1000.0));
     }
-    const auto footer = PerformanceStats::formatGlassToGlass(capture, latencyToPresent);
+    const auto footer = PerformanceStats::formatCaptureLatency(capture, pipelineMs, detailed);
     const int footerLength = static_cast<int>(footer.size());
     if (footerLength >= length) {
         stringifyVideoStatsBody(stats, output, length, detailed);
@@ -2471,11 +2471,12 @@ bool FFmpegVideoDecoder::initializePyroWave(PDECODER_PARAMETERS params)
     config.tenBit = (params->videoFormat & VIDEO_FORMAT_MASK_10BIT) != 0;
 #ifndef Q_OS_WIN32
     config.vulkanPool = m_BackendRenderer->getPyroWaveVulkanPool();
-#ifdef Q_OS_DARWIN
-    // The Mac path requires shared GPU planes; a failed interop setup cannot
-    // silently turn a high-bandwidth GPU codec into CPU readback and upload.
+#if defined(Q_OS_DARWIN) || defined(Q_OS_LINUX)
+    // Live PyroWave needs shared planes. Reject an incompatible renderer
+    // during negotiation instead of reading back and uploading every frame.
     config.requireSharedOutput = true;
     if (config.vulkanPool == nullptr) {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "PyroWave requires shared Vulkan output");
         reset();
         return false;
     }
@@ -2737,50 +2738,82 @@ void FFmpegVideoDecoder::writeBuffer(PLENTRY entry, int& offset)
         h264_stream_t* stream = h264_new();
         int nalStart, nalEnd;
 
-        // Read the old NALU
-        find_nal_unit((uint8_t*)entry->data, entry->length, &nalStart, &nalEnd);
-        read_nal_unit(stream,
-                      (unsigned char *)&entry->data[nalStart],
-                      nalEnd - nalStart);
+        // Find the old SPS NALU
+        if (find_nal_unit((uint8_t*)entry->data, entry->length, &nalStart, &nalEnd) <= 0) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Failed to find SPS");
+            h264_free(stream);
+            goto WriteUnmodifiedBuffer;
+        }
+
+        // Read the SPS. Pass it through unmodified if we fail to parse it.
+        if (read_nal_unit(stream, (uint8_t*)&entry->data[nalStart], nalEnd - nalStart) < 0) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Failed to read SPS");
+            h264_free(stream);
+            goto WriteUnmodifiedBuffer;
+        }
 
         SDL_assert(nalStart == 3 || nalStart == 4); // 3 or 4 byte Annex B start sequence
         SDL_assert(nalEnd == entry->length);
 
         // Fixup the SPS to what OS X needs to use hardware acceleration
         // This is also critical for decoding latency on the Pi 2.
-        stream->sps->num_ref_frames = 1;
-        stream->sps->vui.max_dec_frame_buffering = 1;
+        if (stream->sps->num_ref_frames != 1 || stream->sps->vui.max_dec_frame_buffering != 1) {
+            stream->sps->num_ref_frames = 1;
+            stream->sps->vui.max_dec_frame_buffering = 1;
 
-        // NVENC doesn't seem to add bitstream restrictions anymore (591.59),
-        // so we need to add them ourselves if not present to ensure that
-        // the max_dec_frame_buffering option actually takes effect.
-        // We use the defaults for everything except max_dec_frame_buffering.
-        if (!stream->sps->vui.bitstream_restriction_flag) {
-            stream->sps->vui.bitstream_restriction_flag = 1;
-            stream->sps->vui.motion_vectors_over_pic_boundaries_flag = 1;
-            stream->sps->vui.max_bytes_per_pic_denom = 2;
-            stream->sps->vui.max_bits_per_mb_denom = 1;
-            stream->sps->vui.log2_max_mv_length_horizontal = 16;
-            stream->sps->vui.log2_max_mv_length_vertical = 16;
-            stream->sps->vui.num_reorder_frames = 0;
+            // NVENC doesn't seem to add bitstream restrictions anymore (591.59),
+            // so we need to add them ourselves if not present to ensure that
+            // the max_dec_frame_buffering option actually takes effect.
+            // We use the defaults for everything except max_dec_frame_buffering.
+            if (!stream->sps->vui.bitstream_restriction_flag) {
+                stream->sps->vui.bitstream_restriction_flag = 1;
+                stream->sps->vui.motion_vectors_over_pic_boundaries_flag = 1;
+                stream->sps->vui.max_bytes_per_pic_denom = 2;
+                stream->sps->vui.max_bits_per_mb_denom = 1;
+                stream->sps->vui.log2_max_mv_length_horizontal = 16;
+                stream->sps->vui.log2_max_mv_length_vertical = 16;
+                stream->sps->vui.num_reorder_frames = 0;
+            }
+
+            int initialOffset = offset;
+
+            // Copy the modified NALU data. This clobbers byte 0 and starts NALU data at byte 1.
+            // Since it prepended one extra byte, subtract one from the returned length.
+            //
+            // Pass the SPS through unmodified if the write fails.
+            int writeLength = write_nal_unit(stream, (uint8_t*)&m_DecodeBuffer.data()[initialOffset + nalStart - 1],
+                                             MAX_SPS_EXTRA_SIZE + entry->length - nalStart);
+            if (writeLength < 0) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                            "Failed to write modified SPS");
+                h264_free(stream);
+                goto WriteUnmodifiedBuffer;
+            }
+
+            offset += writeLength - 1;
+
+            // Copy the NALU prefix over from the original SPS
+            memcpy(&m_DecodeBuffer.data()[initialOffset], entry->data, nalStart);
+            offset += nalStart;
         }
-
-        int initialOffset = offset;
-
-        // Copy the modified NALU data. This clobbers byte 0 and starts NALU data at byte 1.
-        // Since it prepended one extra byte, subtract one from the returned length.
-        offset += write_nal_unit(stream, (uint8_t*)&m_DecodeBuffer.data()[initialOffset + nalStart - 1],
-                                 MAX_SPS_EXTRA_SIZE + entry->length - nalStart) - 1;
-
-        // Copy the NALU prefix over from the original SPS
-        memcpy(&m_DecodeBuffer.data()[initialOffset], entry->data, nalStart);
-        offset += nalStart;
+        else {
+            // Write the SPS as-is if it required no modification
+            memcpy(&m_DecodeBuffer.data()[offset],
+                   entry->data,
+                   entry->length);
+            offset += entry->length;
+        }
 
         h264_free(stream);
     }
     else
 #endif
     {
+#ifdef HAVE_H264BITSTREAM
+WriteUnmodifiedBuffer:
+#endif
         // Write the buffer as-is
         memcpy(&m_DecodeBuffer.data()[offset],
                entry->data,

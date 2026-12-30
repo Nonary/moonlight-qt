@@ -26,6 +26,16 @@ private:
     bool m_Ready = false;
 };
 
+// The capture records the pacing session's integer refresh rate. An
+// unindexed target may describe a different physical rate on a boosted path.
+constexpr bool canPublishDisplaySignal(bool indexed, uint32_t refreshNumerator,
+                                       uint32_t refreshDenominator, int captureHz)
+{
+    return indexed || (captureHz > 0 && refreshDenominator != 0 &&
+        (static_cast<uint64_t>(refreshNumerator) + refreshDenominator / 2) /
+            refreshDenominator == static_cast<uint64_t>(captureHz));
+}
+
 struct FlipObservation
 {
     bool predecessorKnown = false;

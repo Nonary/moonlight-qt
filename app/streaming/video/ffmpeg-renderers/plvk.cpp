@@ -1,4 +1,7 @@
 #include "plvk.h"
+#if defined(HAVE_PYROWAVE) && defined(Q_OS_LINUX)
+#include "fsr/vulkanrepair.h"
+#endif
 #include "plvkpresentation.h"
 #include "plvkswapchain.h"
 #include "../videothreadpriority.h"
@@ -8,6 +11,7 @@
 #include "streaming/video/vrrrenderpolicy.h"
 
 #include <Limelight.h>
+#include <CaptureClock.h>
 
 // Implementation in plvk_c.c
 #define PL_LIBAV_IMPLEMENTATION 0
@@ -327,6 +331,11 @@ PlVkRenderer::~PlVkRenderer()
 
     if (m_Vulkan != nullptr) {
 #if defined(HAVE_PYROWAVE) && defined(Q_OS_LINUX)
+        if (m_Repair) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Vulkan FSR Frame Smoothing: %u reconstructed pictures",
+                        m_RepairPasses);
+            m_Repair.reset();
+        }
         m_PyroWavePool.reset();
 #endif
 #ifdef PLVK_USE_EARLY_RENDER_TO_WAIT
@@ -562,7 +571,7 @@ bool PlVkRenderer::tryInitializeDevice(VkPhysicalDevice device, VkPhysicalDevice
     const char* videoDriver = SDL_GetCurrentVideoDriver();
     const bool gamescopeWsi = isGamescopeWsiPresentation(videoDriver);
     const bool gamescopeTiming = gamescopeWsi &&
-        (decoderParams->enableVrr || (!decoderParams->testOnly && LiIsCaptureTimingEnabled())) &&
+        (decoderParams->enableVrr || (!decoderParams->testOnly && captureTimingRequested())) &&
         isExtensionSupportedByPhysicalDevice(device, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
     if (gamescopeTiming) optionalExtensions.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
 #ifdef VK_EXT_present_timing
@@ -685,7 +694,7 @@ bool PlVkRenderer::tryInitializeDevice(VkPhysicalDevice device, VkPhysicalDevice
         }
         auto timing = std::make_unique<VulkanTiming>();
         if (timed && id && timing->initializeScheduled(m_Vulkan->device,
-                isWaylandPresentation(videoDriver), LiIsCaptureTimingEnabled() &&
+                isWaylandPresentation(videoDriver), captureTimingRequested() &&
                     gamescopeWsi && videoDriver && !strcmp(videoDriver, "x11")))
             m_VulkanTiming = std::move(timing);
     }
@@ -908,7 +917,7 @@ bool PlVkRenderer::initialize(PDECODER_PARAMETERS params)
 #ifdef HAS_WAYLAND
     const bool desktopWayland = isWaylandPresentation(SDL_GetCurrentVideoDriver());
     const bool vrrFeedback = m_VrrRequested && m_VrrFallbackReason == VrrFallbackReason::NoFallback;
-    if (vrrFeedback || (desktopWayland && !params->testOnly && LiIsCaptureTimingEnabled())) {
+    if (vrrFeedback || (desktopWayland && !params->testOnly && captureTimingRequested())) {
         auto feedback = std::make_unique<Vrr13::WaylandFeedback>();
 #ifdef Q_OS_LINUX
         if (m_VulkanTiming && !supportsScheduledPresentation()) feedback.reset();
@@ -943,6 +952,21 @@ bool PlVkRenderer::initialize(PDECODER_PARAMETERS params)
     m_PrepareDuringGamescopePresent = gamescopeWsi && m_UltraLowLatencyVrr && m_PyroWavePool &&
         params->smoothVrrFrameTiming && params->frameRate > 0 &&
         params->frameRate < params->vrrDisplayRefreshHz;
+    // At matched FIFO the worker has already acquired compositor admission.
+    // Render directly into the swapchain and save a full-resolution blit.
+    // Keep the deferred target when preparing before admission is intentional.
+    if (m_PyroWavePool && params->frameRate >= params->vrrDisplayRefreshHz &&
+            compositorCadence() != VrrCompositorCadence::Disabled &&
+            !(m_UltraLowLatencyVrr && !m_VrrDisplay &&
+              compositorCadence() == VrrCompositorCadence::WaylandFrameCallback)) {
+        m_DeferredAcquireEnabled = false;
+    }
+    if (m_PyroWavePool && !params->testOnly && params->fsrJudderRepair &&
+            params->enableVsync && checkSupport() == VrrFallbackReason::NoFallback) {
+        m_Repair = std::make_unique<VulkanJudderRepair>();
+        m_RepairMarginUs = params->width > 1920 || params->height > 1080 ? 4000 : 2000;
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "FSR Frame Smoothing enabled for Vulkan PyroWave");
+    }
 #endif
 #endif
 
@@ -2306,7 +2330,8 @@ std::shared_ptr<VrrPreparedFrame> PlVkRenderer::queueFramePreparation(AVFrame* f
     if (!frame || frame->pkt_dts <= 0) return {};
     bool preparable = frame->format == AV_PIX_FMT_VAAPI;
 #ifdef HAVE_PYROWAVE
-    preparable = preparable || (m_PyroWavePool && m_PyroWavePool->ownsFrame(frame));
+    // The repair phase is known only after the worker schedules this frame.
+    preparable = preparable || (!m_Repair && m_PyroWavePool && m_PyroWavePool->ownsFrame(frame));
 #endif
     if (!preparable) return {};
     std::shared_ptr<PreparedImage> evicted;
@@ -2448,8 +2473,9 @@ VrrPrepareResult PlVkRenderer::prepareFrame(AVFrame* frame,
 
 VrrPrepareResult PlVkRenderer::prepareFrame(AVFrame* frame,
                                             uint64_t decodeBoundary,
-                                            const VrrPresentRequest&)
+                                            const VrrPresentRequest& request)
 {
+    (void) request;
     (void) decodeBoundary;
     VrrPrepareResult result;
     if (frame == nullptr || checkSupport() != VrrFallbackReason::NoFallback ||
@@ -2546,7 +2572,16 @@ VrrPrepareResult PlVkRenderer::prepareFrame(AVFrame* frame,
 #ifdef Q_OS_LINUX
     m_VrrCurrentSourceRetained = false;
 #endif
+#if defined(HAVE_PYROWAVE) && defined(Q_OS_LINUX)
+    if (windowChanged && m_Repair) m_Repair->reset();
+    m_RepairRequest = &request;
+    m_Reconstructed = false;
+#endif
     renderFrame(frame);
+#if defined(HAVE_PYROWAVE) && defined(Q_OS_LINUX)
+    m_RepairRequest = nullptr;
+    result.reconstructed = m_Reconstructed;
+#endif
     const uint64_t renderEndUs = LiGetMicroseconds();
     result.renderUs = renderEndUs >= acquireEndUs ? renderEndUs - acquireEndUs : 0;
 
@@ -2735,6 +2770,7 @@ VrrPresentFeedback PlVkRenderer::presentAdaptive(const VrrPresentRequest& reques
     feedback.presented = true;
     feedback.submissionTimeValid = true;
     feedback.submissionTimeUs = submissionTimeUs;
+    feedback.captureFifo = m_VkPresentMode == VK_PRESENT_MODE_FIFO_KHR;
 #ifdef Q_OS_LINUX
     if (m_VulkanTiming) {
         m_VulkanTiming->finish(feedback);
@@ -2798,20 +2834,9 @@ void PlVkRenderer::pollWaylandPresentation(VrrPresentFeedback& feedback)
             SDL_strlcpy(row.detail, reason, sizeof(row.detail));
             m_GpuTrace->record(row);
         }
-        if (sample.outcome == Vrr13::Outcome::Reset) {
-            feedback.captureTimingDiscontinuity = true;
-            break;
-        }
-        if (sample.outcome != Vrr13::Outcome::Presented ||
-            sample.presented <= 0 || sample.presented > sample.observed ||
-            sample.observed - sample.presented > 100 * Vrr13::Millisecond ||
-            sample.uncertainty > 500000) continue;
-        feedback.latchSampleValid = true;
-        feedback.latchTimeKind = Vrr13::PresentationTimeKind::DisplayEvent;
+        if (!Vrr13::applyWaylandFeedback(sample, feedback)) continue;
+        if (feedback.captureTimingDiscontinuity) break;
         feedback.captureDisplayIsNested = !isWaylandPresentation(SDL_GetCurrentVideoDriver());
-        feedback.latchSubmissionId = sample.id;
-        feedback.latchTimeUs = uint64_t(sample.presented / 1000);
-        feedback.presentationUncertaintyUs = uint64_t((sample.uncertainty + 999) / 1000);
         if (!m_LoggedPresentationFeedback) {
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "Vulkan VRR: received Wayland presentation timestamp (clock uncertainty %llu us)",
@@ -2884,6 +2909,9 @@ void PlVkRenderer::setSuspended(bool suspended)
 #endif
 #ifdef HAS_WAYLAND
     if (m_PresentationFeedback) m_PresentationFeedback->clear();
+#endif
+#if defined(HAVE_PYROWAVE) && defined(Q_OS_LINUX)
+    if (m_Repair) m_Repair->reset();
 #endif
     m_VrrSuspended = suspended;
     if (!suspended) {
@@ -3081,10 +3109,23 @@ void PlVkRenderer::renderFrameWithCaptureTiming(AVFrame *frame, const CapturePre
         renderParams.info_callback = gpuRenderInfo;
         renderParams.info_priv = this;
     }
+#if defined(HAVE_PYROWAVE) && defined(Q_OS_LINUX)
+    const bool repair = m_Repair && m_RepairRequest && m_PyroWavePool->ownsFrame(frame);
+    if (repair) {
+        m_Repair->prepare(mappedFrame, frame->buf[0], m_RepairRequest->repairSequence,
+                          m_RepairRequest->repairPhase, m_RepairRequest->retainOriginal, renderParams);
+    }
+#endif
     const auto renderCpu = m_GpuTrace ? GpuTrace::ThreadSample::capture() : GpuTrace::ThreadSample{};
     const auto renderStartUs = m_GpuTrace ? LiGetMicroseconds() : 0;
     const bool renderSucceeded = renderMappedImage(m_Renderer, mappedFrame,
                                                     targetFrame, renderParams);
+#if defined(HAVE_PYROWAVE) && defined(Q_OS_LINUX)
+    if (repair) {
+        m_Reconstructed = m_Repair->finish(renderSucceeded);
+        if (m_Reconstructed) ++m_RepairPasses;
+    }
+#endif
     if (m_GpuTrace && m_VrrPreparingFrame) m_GpuTrace->recordThreadSpan({"render_commands",
         m_GpuTracePts, m_GpuTraceOutputUs, renderStartUs, LiGetMicroseconds(), 0, renderSucceeded}, renderCpu);
     if (!renderSucceeded) {
@@ -3146,6 +3187,7 @@ void PlVkRenderer::renderFrameWithCaptureTiming(AVFrame *frame, const CapturePre
     submitted = submitSwapchainFrame(capture.submissionIdValid ? &capture.submissionTimeUs : nullptr);
     if (capture.submissionIdValid) {
         capture.presented = capture.submissionTimeValid = submitted;
+        capture.captureFifo = m_VkPresentMode == VK_PRESENT_MODE_FIFO_KHR;
 #ifdef Q_OS_LINUX
         if (m_VulkanTiming) m_VulkanTiming->finish(capture);
 #endif
@@ -3478,6 +3520,9 @@ QString PlVkRenderer::getCalibrationIdentity()
         .arg(QString::fromLatin1(QByteArray(reinterpret_cast<const char*>(properties.pipelineCacheUUID),
                                           VK_UUID_SIZE).toHex()))
         .arg(static_cast<int>(m_VkPresentMode));
+#if defined(HAVE_PYROWAVE) && defined(Q_OS_LINUX)
+    if (m_Repair) identity += "|fsr=pyrowave";
+#endif
     if (supportsScheduledPresentation()) {
         const bool gamescope = isGamescopeWsiPresentation(SDL_GetCurrentVideoDriver());
         if (compositorCadence() != VrrCompositorCadence::Disabled) {

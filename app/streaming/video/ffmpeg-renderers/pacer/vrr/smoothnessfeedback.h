@@ -16,6 +16,8 @@ public:
         // raw unwrapped RTP, never a retimed target or a moving clock offset.
         uint64_t sourceTimestampUs = 0;
         bool sourceTimestampValid = false;
+        // Carried through the present-ID match only, never part of the score.
+        uint64_t compositionTargetUs = 0;
     };
     // Return demand only for a newly confirmed interval miss. Consumers that
     // gate adaptation on events must not replay an old histogram tail.

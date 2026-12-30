@@ -644,24 +644,47 @@ bool vrrPeriodPicosecondsFromRefreshRational(
     refreshNumerator /= divisor;
     refreshDenominator /= divisor;
     constexpr uint64_t picosecondsPerSecond = 1000000000000ULL;
-    if (refreshDenominator >
-            std::numeric_limits<uint64_t>::max() /
-                picosecondsPerSecond) {
+    constexpr uint64_t maximum = std::numeric_limits<uint64_t>::max();
+    const uint64_t wholeSeconds = refreshDenominator / refreshNumerator;
+    if (wholeSeconds > maximum / picosecondsPerSecond) {
         return false;
     }
-    const uint64_t scaledDenominator =
-        refreshDenominator * picosecondsPerSecond;
-    periodPicoseconds = scaledDenominator / refreshNumerator;
-    const uint64_t remainder =
-        scaledDenominator % refreshNumerator;
-    if (remainder >=
-            refreshNumerator / 2 + refreshNumerator % 2) {
-        if (periodPicoseconds ==
-                std::numeric_limits<uint64_t>::max()) {
-            return false;
-        }
-        ++periodPicoseconds;
+
+    uint64_t remainder = refreshDenominator % refreshNumerator;
+    uint64_t fraction = 0;
+    if (remainder <= maximum / picosecondsPerSecond) {
+        const uint64_t scaled = remainder * picosecondsPerSecond;
+        fraction = scaled / refreshNumerator;
+        remainder = scaled % refreshNumerator;
     }
+    else {
+        // Generate the fractional digits without forming a scaled product
+        // that can overflow even when the final period fits.
+        for (uint64_t place = picosecondsPerSecond; place > 1; place /= 10) {
+            const uint64_t previousRemainder = remainder;
+            remainder = 0;
+            unsigned digit = 0;
+            for (unsigned i = 0; i < 10; ++i) {
+                if (remainder >= refreshNumerator - previousRemainder) {
+                    remainder -= refreshNumerator - previousRemainder;
+                    ++digit;
+                }
+                else {
+                    remainder += previousRemainder;
+                }
+            }
+            fraction = fraction * 10 + digit;
+        }
+    }
+    if (remainder >= refreshNumerator / 2 + refreshNumerator % 2) {
+        ++fraction;
+    }
+
+    const uint64_t whole = wholeSeconds * picosecondsPerSecond;
+    if (fraction > maximum - whole) {
+        return false;
+    }
+    periodPicoseconds = whole + fraction;
     return periodPicoseconds != 0;
 }
 

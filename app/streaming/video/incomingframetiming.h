@@ -6,16 +6,14 @@
 #include <deque>
 #include <optional>
 
-#include "../../settings/vrrtimingoptions.h"
 #include "ffmpeg-renderers/pacer/vrr/intervalscore.h"
 
 // Spacing of adjacent host frames on the 90 kHz RTP clock.
 class IncomingFrameTiming
 {
 public:
-    explicit IncomingFrameTiming(VrrTimingOptions options = VrrTimingOptions::preset(1))
-        : m_HistoryBuckets(uint64_t(options.historySeconds) * 1000000 / Vrr13::IntervalScoreBucketUs),
-          m_ToleranceUs(options.toleranceUs)
+    explicit IncomingFrameTiming(uint64_t toleranceUs = 500)
+        : m_ToleranceUs(toleranceUs)
     {
     }
 
@@ -70,6 +68,9 @@ public:
     }
 
 private:
+    // The Host pacing overlay is independent of the playback policy history.
+    static constexpr uint64_t HistoryBuckets = 20'000'000 / Vrr13::IntervalScoreBucketUs;
+
     struct Interval { uint32_t ticks; uint64_t bucket; };
     struct Totals {
         uint64_t durationUs = 0;
@@ -79,7 +80,7 @@ private:
     struct Bucket { uint64_t tick; Totals total; };
 
     uint64_t currentBucket() const { return m_SourceTicks / (Vrr13::IntervalScoreBucketUs * 9 / 100); }
-    bool expired(uint64_t tick) const { return currentBucket() - tick >= m_HistoryBuckets; }
+    bool expired(uint64_t tick) const { return currentBucket() - tick >= HistoryBuckets; }
     size_t tailStart() const { return m_Count > 2 ? m_Count - 2 : 0; }
 
     Totals evaluate(size_t i) const
@@ -114,7 +115,6 @@ private:
         for (size_t i = tailStart(); i < m_Count; ++i) commit(i);
     }
 
-    uint64_t m_HistoryBuckets;
     uint64_t m_ToleranceUs;
     std::optional<uint32_t> m_PreviousFrame;
     uint32_t m_PreviousTimestamp = 0;

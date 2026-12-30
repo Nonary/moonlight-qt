@@ -5,13 +5,16 @@ refresh slots (`fix/fixed-refresh-slots`, 2026-11-30). Every Moonlight-owned
 decoded frame enters the adaptive buffer through one controller. V-Sync and
 the VRR setting decide how it meets the display. With V-Sync and the VRR
 setting on a display with refresh headroom, the session presents for variable
-refresh exactly as `e77ff437` did: same presenter selection, latch and
+refresh with the usual presenter selection, latch and
 synchronization classification, borderless window, calibration identity and
-startup reserve. With V-Sync on any other display, presentation is on fixed
+startup reserve by default. Windows FSR Frame Smoothing has its own calibration
+identity and can adjust scheduled deadlines (section 10.5). With V-Sync on
+any other display, presentation is on fixed
 refreshes and the controller plans whole refreshes (section 9.1). V-Sync off
 presents at the buffered source deadline. The VRR setting also selects the
 below-refresh maximum FPS preset. Ultra Low Latency requests a qualified native
-presenter independently.
+presenter independently. The latency HUD sections reflect the M6 changes on
+top of `61cff94a`.
 The original Valve Steam Link SLVideo decoder owns its own external presentation.
 The opt-in Windows Composition gap refresh uses first-packet RTP timing and
 verified independent-flip feedback as described in section 10.4.
@@ -113,12 +116,15 @@ negotiates separate capture-start metadata and
 the client maps the host monotonic clock into the presentation clock using
 periodic four-timestamp probes. Capture timing is requested by default
 when the host advertises v1 and uses encrypted ENet control.
-`MOONLIGHT_CAPTURE_TIMING=0` opts a launch out. The **Glass to Glass Latency
-(estimate)** row prioritizes same-frame platform-reported presentation,
-followed by a frame-matched and clock-correlated Gamescope scanout prediction.
-The three values are median, p95, and timing uncertainty (±). The row requires
-display evidence for these three values. Without display feedback it shows
-the stage estimate through Present return when stage data is available.
+`MOONLIGHT_CAPTURE_TIMING=0` opts a launch out of the presentation history.
+The latency row names its endpoint. **Capture to OS display** uses a matched
+platform event. Fresh events take priority over predictions, and the two
+populations stay separate. DXGI and Gamescope estimates name their source.
+**Capture to video layer (est.)** brackets a non-Metal image change.
+**Capture to submit only** ends at the start of a successful native submission. The latter
+excludes time in the call and the OS queue. Compare latency modes using the
+same endpoint and statistic. None of these paths measures optical scanout,
+input latency or the time the game took to produce a frame.
 
 Common-c requests up to four initial probes at intervals of at least 200 ms
 and probes at intervals of at least 500 ms afterward. Only one encrypted
@@ -132,8 +138,10 @@ client time invalidate history and leave timing unavailable until another
 compatible reply arrives. Overlap does not rule out clock steps within the
 bounds of the probes. No uncertainty reduction comes from intersecting probes.
 
-The overlay adds the platform allowance and rounds the largest bound in its
-five-second sample window upward to the next tenth of a millisecond.
+The HUD reports median and p95 for matched frames over five seconds. A
+display source needs a sample in the last two seconds. The clock ± value includes clock conversion
+allowances, rounded up to a tenth of a millisecond. It does not bound the error
+of a scanout prediction. DXGI uses separate timing ranges described below.
 
 FFmpeg associates capture metadata with the compressed packet's reference and
 recovers it from the decoded frame with `AV_CODEC_FLAG_COPY_OPAQUE`. Without
@@ -142,13 +150,62 @@ decode result with the metadata only when it queues an output. The presentation
 history tracks successful native submissions by ID and drops duplicate host
 captures, unmatched events, and retired clock or display epochs.
 
-Windows Composition uses qualified independent-flip present IDs. DXGI's refresh
-anchor does not provide the same-frame presentation timestamp. On macOS, Metal
-uses its drawable's presented handler for VRR, fixed refresh, and the display
-link. Desktop Wayland uses `wp_presentation` for the committed Vulkan surface.
-Gamescope's nested Wayland output is not treated as the display. It can report
-a prediction through a qualified Vulkan WSI timing interface. These events do
-not measure photons. Pacing uses its own readiness and submission observations.
+Windows Composition uses qualified independent-flip present IDs. Legacy DXGI
+reports a refresh reference and an image ID (section on DXGI statistics below).
+Metal uses the drawable's presented handler. The sample layer uses image
+observations or DisplayLink predictions. Desktop Wayland uses `wp_presentation` on the video
+surface for Vulkan, EGL and SDL, with feedback requested before the swap.
+Discarded commits, paint callbacks, resets and nested Gamescope output cannot
+supply a display timestamp. In Gaming Mode the HUD can use a frame-matched
+Vulkan WSI prediction where the driver and compositor support it. Missing
+feedback never adds a latency-mode-specific offset.
+
+Direct DRM, X11 VA-API, VDPAU, MMAL and DXVA2 record the start of an
+accepted display call. On DXVA2 the timestamp belongs to the successful
+retry. SDL and EGL also record the swap boundary on builds without Wayland.
+These observations carry no display ID. They support fixed-refresh scenarios
+and a submission endpoint. A failed call supplies no latency sample.
+
+### Latency estimates without a presentation report
+
+`CaptureLatency::modelMissingReports` runs only when stats are requested. It
+uses successful submissions after the last usable report. It can start with
+no reports or when submissions have continued for more than 250 ms beyond
+the last report. A pause alone cannot trigger it. A mode change, gap longer
+than 250 ms or known Wayland discard cuts off prediction history. The HUD
+keeps measured and modeled samples separate. It suppresses modeled p95 and
+does not feed forecasts to the scheduler, timing score or frame graph.
+
+* **Recent model.** Use 8 to 32 recent frame matches within two seconds of
+  the latest submission. Subtract the later of submission or accepted native
+  target from each display time. Preserve early flips as negative residuals.
+  Apply the median residual to each missing frame, flooring at submission.
+  The brackets use the outer residuals after trimming 5% from each side and
+  include capture clock uncertainty. These are empirical scenarios, with no
+  guarantee that a new queue or a changed compositor path stays inside them.
+  Prior reports already include queuing, so no extra FIFO term is added.
+* **Refresh model.** With a synchronized fixed output and no usable history,
+  start at the later of submission or accepted target. Add the fixed pacer's
+  startup cutoff lead (2 ms, capped at half a period). Vary the unknown phase
+  over one refresh and show the effect of zero or one extra compositor hold.
+  For known FIFO paths, each endpoint must also follow its predecessor by at
+  least one period. Mailbox images can replace each other. This interval
+  illustrates queue assumptions rather than bounding an unknown OS delay.
+  On macOS a usable display link prediction supplies phase. The scenarios
+  then start at its target and extend to the following refresh.
+* **Target model.** Without a known period or enough recent reports, use
+  the current and next distinct increasing presentation targets from
+  consecutive submissions. These can be accepted Vulkan or Composition
+  targets or macOS display link predictions. A zero, elapsed, non-increasing
+  or distant target invalidates that pair. Both endpoints must be within
+  100 ms of the first submission and in the past at HUD sampling time.
+  The next target can span multiple refreshes. This scenario cannot prove
+  an image was shown or that the OS had a particular number of frames queued.
+* Without usable history, a refresh model or a target pair, retain the explicit
+  submission/handoff fallback. A refresh-rate ceiling alone cannot establish
+  a cadence for VRR or tearing. No model proves that a frame was displayed.
+  On hosts without a capture clock the same ranges replace only the final
+  term of the estimated pipeline mean.
 
 ## 2. Source map and reading order
 
@@ -422,12 +479,18 @@ payload rate over recent completed measurement buckets, excluding transport
 headers, FEC packets, and audio. Frame queue and rendering time appear side by
 side.
 Queue/pacing excludes explicit GPU decode wait, which is included in the total.
-The Glass to Glass fallback adds host-reported processing, half the latest control RTT,
-mean frame reassembly, mean decode (including any deliberate pre-decode hold),
-and mean decoder-output-to-Present-return time. It requires host processing
-and RTT data. These stage averages use their own frame populations. Actual
-pacing waits are in the measured spans. The overlay's VRR buffer value combines
-the applied buffer and extra delay without adding them again to latency.
+The pipeline fallback estimates a mean from host-reported processing, half
+the latest control RTT, mean frame reassembly, mean decode (including deliberate
+pre-decode hold) and mean decoder-output-to-handoff time. Each stage has its own
+frame population. Without host processing or RTT it reads N/A. On a host
+without negotiated capture timing the pacer can still match local decoder
+output times to display feedback. Where available, the mean of this span
+replaces the entire decoder-output-to-handoff term. This counts blocking in
+Present, pacing and GPU waits once. Otherwise the label says **handoff only**,
+ending at Present return. A clock outage on a negotiated session clears its
+history and cannot change its time origin to decoder output. The VRR buffer
+value combines the applied buffer and extra delay without adding them again to
+latency.
 The next row shows the controller's pacing score and goal. The frame graph
 shows the individual buffer components, client timing and present timing issues.
 Session logs retain their detailed breakdown.
@@ -757,6 +820,24 @@ controller also uses bounded phase-trajectory catch-up, readiness and display
 floors, and presenter-specific latch protection. Applied input buffering,
 planned extra delay, queue capacity and retained phase are distinct quantities.
 
+Near the panel limit, scheduled VRR protects display spacing with Reduce Judder
+off or on. The configured stream must be below refresh and within twice the
+period margin of the recommended rate. Recovery starts only after a presenter
+accepts a future deadline. Untargeted FIFO, fixed refresh and full refresh keep
+their existing clocks. For a 116 FPS request on a 120 Hz panel the guard keeps
+five eighths of the available margin, giving a temporary 8,513 µs minimum gap.
+The controller tracks the last accepted slot and matched flips, pays back
+phase gradually and allows sustained faster delivery to reach panel rate.
+Recovery is bounded by the carry limit and a 40 ms planning horizon.
+A lower source rate requires evidence of a missed flip before the extra
+guard applies.
+
+The correction can smooth at least 500 µs of short/long sender variation.
+The selected tolerance still determines the interval score and bounds the
+rate of release. Uniform output can score below a tight target when the
+sender moves outside that band. The captured `scheduled_near_refresh` policy
+and optional `previous_display_us` observation default to zero on old traces.
+
 After a confirmed source-clock jump, the controller recomputes the nominal
 submission deadline from the new clock mapping. Phase recovery and the render
 wait use that deadline and still respect readiness and display spacing.
@@ -778,6 +859,12 @@ presentation floor. With 8.0 ms covered and readiness at 8.6 ms, the observer
 sees a 0.6 ms miss before applying tolerance.
 
 The buffer uses the rolling Pacing score shown with the timing target.
+For a scheduled FSR repair slot, the intended interval for that adjacent
+pair is the predicted period. The observed handoff is still the later of
+the accepted native deadline and the actual submission. A pushed deadline
+or a late enqueue can lose points even when the shader runs. A skipped
+shader pass keeps the schedule. Ordinary intervals use the source timeline
+as before. Neither case overwrites RTP or the separate delivery observations.
 The observer accumulates closed buckets and caches the still-active tail of
 the preceding time block. This avoids scanning five minutes of history on
 ordinary frames. For weighted comparisons close to the control threshold it
@@ -1446,6 +1533,21 @@ The fallback DXGI statistics provider supplies no verified display events.
 The graph separately joins its image IDs and measured refresh-count/QPC anchors
 to show `Display refresh (DXGI)`. That observation does not enter verified
 display-event cadence, latency learning, or adaptation.
+
+The latency HUD also joins `GetLastPresentCount` at submission with the
+matching `GetFrameStatistics` PresentCount, including delayed reports on the
+buffered path. For a synchronized fixed-refresh flip, the estimate is the
+translated SyncQPCTime plus the signed, wrap-aware difference between
+PresentRefreshCount and SyncRefreshCount times the display period. The rate
+comes from the active path when known, with the nominal display rate as a
+fallback. A disjoint report resets history. A stale reference or an estimate
+outside the interval from Present entry to observation is rejected.
+For variable refresh, tearing or unknown period, an ID match gives only that
+interval. The HUD shows ranges without assigning a midpoint. Quantile bounds
+sort the lower and upper endpoints independently, accounting for capture clock
+uncertainty. Detailed fixed-refresh stats include these bounds and match counts.
+With no ID match the HUD cannot infer a display time from a QPC sample alone.
+
 The frametime graph marks a VRR18 client hitch with a red X in the submission
 lane when both frames had timely input and their scored interval stretches
 beyond the tolerance against intended cadence. Each marker belongs to the
@@ -1461,8 +1563,9 @@ Readiness prediction independently adapts padding in both directions. Compositio
 display instant, so the same estimator covers periods without independent-flip
 events. This lower-confidence timing remains internal telemetry; it does not
 claim native display coverage or learn display-service latency from it.
-Linux Wayland presentation feedback and Gamescope actual-present timestamps
-are explicitly marked as display events and remain eligible for measurement.
+Desktop Wayland presentation events remain eligible for measurement. On
+Gamescope the capture HUD treats WSI pixel-out predictions as estimates even
+when a driver returns a target in an actual-present field.
 
 `MOONLIGHT_VRR_ALIGN=1` adds observation-only raster probes around Present.
 The independent protection guard can record a before-only sample with alignment
@@ -1574,17 +1677,24 @@ keeps every controller decision latched without claiming DXGI flag switching.
 The independent `native_scheduled_presentation` flag enforces a display-period
 deadline floor and permits early CPU enqueue. `submission_us` records actual
 native enqueue; `native_target_us` records an accepted deadline, and
-`scheduling_boundary_us` is their maximum for accepted work. CPU holding occurs
-after enqueue, outside the renderer lock. Failed enqueue does not reserve a
-future anchor. Raw target/clock-bracket fields audit native deadline translation;
+`scheduling_boundary_us` is their maximum for accepted work. The normal CPU
+hold follows enqueue outside the renderer lock. Failed enqueue does not
+reserve a future anchor. Raw clock brackets audit native deadline translation and
 skipped/canceled counts distinguish acceptance from display. The raw
 `native_displayed_duration_100ns` field is Windows' `GetPresentDuration()` value:
 the driver-approved custom refresh duration, not measured image residency or
-proof that the image remained visible for that long. A native display event
-earlier than the requested target is diagnostic rather than capture corruption;
-Windows documents the target as an attempt to display as close as possible.
-Session-policy replay resolves
-the current composition capabilities, but cannot predict native service timing
+proof that the image remained visible for that long.
+
+An independent flip can precede its target. Before the next scheduling decision
+the worker can read the last content ID's matched display timestamp without
+consuming its feedback. Only normal feedback contributes to the score.
+Three matched flips more than 1 ms early qualify a bounded pre-enqueue wait
+near refresh. The worker sleeps outside the renderer lock, checks for lifecycle
+changes, then the presenter spends only the remainder of the fine wait after
+buffer setup. The wait expires with stale evidence, a clock reset or a full
+frame of decoder backlog. Continued early flips can tighten submission spacing.
+Session-policy replay resolves the current composition capabilities, but
+cannot predict native service timing
 under a changed queue model. D3D11 calibration identity includes
 `native-scheduled=1` so old scheduling history is not silently reused.
 Resize replaces
@@ -1635,6 +1745,68 @@ exploratory: old and new replay both exit 3 with identical fidelity results
 (6,622 exact targets and tear classifications, 6,621 exact submissions). This
 change has not been validated in a new live gameplay stream.
 
+### 10.5 FSR Frame Smoothing
+
+On Windows, **Settings → FSR Frame Smoothing** is independent of Frame Pacing,
+off by default and read at the next connection. Allow an extra frame of
+latency. This port of Moonlight 7 core-repair 0.3.6 and Core VRR 1.6.2
+(M7 commit `6bcc2c8`)
+uses the existing M6 worker and D3D11 Composition presenter. It requires
+VRR, V-Sync and native scheduled presentation. Other paths keep their
+usual behavior. The renderer advertises support only after shader setup
+succeeds.
+
+[`judderclock.h`](app/streaming/video/ffmpeg-renderers/pacer/vrr/judderclock.h)
+fits the previous 12–32 original RTP timestamps, with a shorter fit for
+changing rates. A stable 40–125 FPS source must have at least 10% of
+a display interval of headroom (up to 109 FPS at 120 Hz). A 60 FPS game in a 116 FPS
+stream can qualify, while actual 116 FPS playback stays on ordinary VRR.
+Packet completion and decode service estimate readiness in the worker's
+`LiGetMicroseconds` clock. Gaps, lost continuity, transfer changes and
+restarts discard history. The controller accepts at most one future slot
+per frame. A short clean history lets the clock recover after a stall.
+The worker limits added waits against a 25 ms frame age budget. A full
+queued interval cancels the hold. Only matched early display events can
+authorize an advance near a missed flip. Ordinary VRR resumes from the
+last handoff when repair ends.
+
+The VRR interval tolerance gates motion correction. The
+[video shader](app/streaming/video/ffmpeg-renderers/fsr/video.hlsl) uses
+a video motion field and the [AMD FSR 3 interpolation pass](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h)
+for late pictures. Early ones can project forward by up to a quarter of
+the observed motion. Both references are real pre-overlay pictures.
+Missing references, packet loss, extreme phases and less than 2 ms of
+remaining time (4 ms above 1080p) skip correction. If preparation skips
+a planned correction, the worker replans using the original RTP phase
+so the next interval starts from the motion actually shown. No additional frame
+is presented. Fast motion and game UI can show artifacts.
+
+The optional trace columns `fsr_target_us`, `fsr_period_us` and
+`fsr_reconstructed` distinguish accepted schedules from reconstruction
+dispatches. A target with zero period records the transition to ordinary
+VRR. A dispatch may leave individual pixels untouched. Reconstructed
+pictures omit the capture timestamp. Replay consumes recorded slots and
+cannot infer new GPU costs or physical display timing. The Windows
+`tst_fsr` test reads back 8-bit and 10-bit WARP output. The controller and
+worker suites cover interval scoring, late submissions and skipped passes.
+
+On Linux, the same preference is available for PyroWave. Vulkan playback
+with V-Sync and the native presenter uses the [video shader](app/streaming/video/ffmpeg-renderers/fsr/vulkan.glsl)
+through a libplacebo RGB hook. It searches the two original luma planes
+at tile resolution, checks the projected colors, then samples the shared
+planes with the input YUV matrix before output color mapping and overlays.
+The worker retains one original decoder slot during steady playback. A gap,
+suspension, transfer change or incompatible geometry prevents reuse.
+The optional ahead-of-schedule preparation thread skips these frames because
+it cannot yet know the correction phase.
+
+When the compositor owns cadence, refresh is fixed, the stream matches
+refresh or there is no native target, the shader can adjust motion while the
+ordinary worker retains its deadlines. These frames can have
+`fsr_reconstructed` with no FSR target. Timed VRR below refresh uses the
+scheduled repair clock and retains its original-picture fallback. The
+Linux `tst_vulkanrepair` test reads back a PQ pan, a cut and discontinuities.
+
 ## 11. Other presentation paths
 
 The shared presenter interface separates support checks, decode-boundary
@@ -1645,7 +1817,35 @@ native-present boundary, or unavailable when the backend instead retains source
 ownership asynchronously. The worker treats those cases explicitly.
 Do not transfer D3D11 fence or Present assumptions directly to Vulkan.
 
+### macOS sample layer presentation
+
+On macOS 14.4 and newer, builds with a compatible SDK ask
+`AVSampleBufferVideoRenderer` for the currently displayed buffer before the
+next enqueue. A short history associates pixel identities with submissions
+without retaining decoder surfaces. Two different matching observations
+bracket an image change between the prior read (or submission, if later) and
+the current read. Repeated observations of an old image move the lower bound
+forward. Slow reads are rejected, and two over 500 µs disable further lookups.
+
+When layer identity is unavailable, a screen-specific `CVDisplayLink` supplies
+the refresh target and period. The renderer brackets the host clock read
+after enqueueing on a ready layer. The latest candidate before the target can
+be modeled on that refresh or one refresh later. A visible, ready layer
+without a usable target can still use the session's fixed-refresh scenario.
+A missing screen or a layer reporting backpressure prevents that prediction.
+The observer never adds a V-Sync wait when V-Sync is off. Neither path
+proves panel emission.
+
 ### macOS Metal presentation
+
+On buffered Metal with an active `CAMetalDisplayLink`, the HUD reads the
+[per-drawable presentation target](https://developer.apple.com/documentation/quartzcore/cametaldisplaylink/update)
+from `targetPresentationTimestamp`. The separate `targetTimestamp` is the
+render deadline. A missed deadline, invalid target or Core Animation clock
+read spanning over 500 µs rejects the prediction. The presented handler's
+matched `presentedTime` takes precedence. The adaptive Metal worker does
+not start another display link to obtain predictions. It uses matched
+drawable reports or recent timing history when available.
 
 An Auto VideoToolbox renderer request uses `VTMetalRenderer` when either VRR
 playback or the matching startup renderer probe is requested. The probe does
@@ -1833,11 +2033,24 @@ Completed and discarded records retire by present ID in a single batch. The
 Gamescope path admits one present until its matching terminal timing record.
 SteamOS 3.10.1 reports the commit latch and predicted scanout in that record.
 The capture HUD can use the pixel-out estimate after matching the native
-present ID and correlating the stage-local clock. The timing graph and
-display interval score accept measured events only.
+present ID, stage, domain ID and domain generation. The conversion samples
+the swapchain's stage-local, monotonic or raw monotonic clock. For the
+GOOGLE timing extension, an early report within 100 ms of submission can
+enter the HUD after warmup. Predictions ahead of the poll are counted only
+after their timestamps pass. These paths also support the local
+decoder-to-display span without host capture timestamps. The timing graph
+and display interval score accept measured events only.
 Gamescope in Ultra Low Latency mode or at full refresh bounds its completion polling to 125 µs sleeps around
 the expected return, based on the previous retirement and the display period.
 Outside that window it can sleep up to 1 ms. Only a matching record opens the slot.
+
+Linux PyroWave playback requires a shared Vulkan device. An incompatible
+device fails the codec probe so negotiation can select a standard codec.
+Readback remains available to standalone diagnostics. At full refresh with
+compositor-paced FIFO, PyroWave renders directly to the admitted swapchain
+image, saving the full-size staging blit. Fixed-refresh Wayland retains its
+deferred target when Ultra Low Latency permits preparation before admission.
+The decode timeline and source retirement checks still apply.
 
 At full refresh on Wayland and Gamescope, and with Ultra Low Latency
 on Gamescope, FIFO sets the cadence and commits are
@@ -2037,6 +2250,12 @@ backpressure. Audio startup intentionally discards an initial backlog of about
 queued audio latency. Muting can suppress audio processing without retiming VRR.
 
 Input goes from SDL handlers to common-library input APIs and a separate sender.
+The direct Steam Controller (2026) path bypasses SDL's gamepad button handler.
+Its host bridge detects Start+View+LB+RB with a bitmask, queues one stream quit
+event per press unless `NO_GAMEPAD_QUIT=1`, sends a neutral host state, and holds
+the combination back until release. Stream teardown removes pending shortcut
+events. Focus suppression neither triggers the shortcut nor replays a held
+combination to the host.
 
 Windows/Linux DualSense waveform feedback (updated 2026-10-05) runs separately
 from video and ordinary stream audio. A Bluetooth Sony DualSense/Edge with an
@@ -2203,7 +2422,8 @@ the distance outside the range of those estimates, allowing a sustained rate
 change or ramp to carry through. At sequence boundaries a single available
 estimate suffices. The newest two intervals can be revised as evidence arrives.
 Errors use the Pacing score's tolerance and severity weighting. Host interval
-duration supplies the weight and the RTP clock ages the configured history.
+duration supplies the weight. The RTP clock ages a fixed 20-second Host pacing
+history, independent of the client playback and Pacing score history.
 Missing frame identities, repeated stamps and gaps of a second or more break
 the cadence fit. A backward clock jump starts a new history. This diagnostic
 reflects game and host capture timestamp variation. Packet arrival, decoding,

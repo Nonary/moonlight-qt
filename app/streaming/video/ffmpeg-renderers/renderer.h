@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SDL_compat.h"
+#include "ivrrframepresenter.h"
 
 #include <array>
 #include <functional>
@@ -137,12 +138,10 @@ private:
 #define RENDERER_ATTRIBUTE_HDR_SUPPORT 0x04
 #define RENDERER_ATTRIBUTE_NO_BUFFERING 0x08
 
-class IVrrFramePresenter;
 class IPyroWaveSurfacePool;
 class IPyroWaveVulkanPool;
 
 class GpuTrace;
-struct VrrPresentFeedback;
 using CapturePresentObserver = std::function<void(const VrrPresentFeedback&)>;
 
 class IFFmpegRenderer : public Overlay::IOverlayRenderer {
@@ -174,6 +173,32 @@ public:
     virtual void renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver&) {
         renderFrame(frame);
     }
+
+    // Call only after the native API accepts this frame. Record the start
+    // of the successful attempt because the call itself can block on vsync.
+    // These backends provide no matchable display identity.
+    static void observeBufferedSubmission(const CapturePresentObserver& observer, uint64_t startUs) {
+        if (!observer || !startUs) return;
+        VrrPresentFeedback result;
+        result.nativeBackendValid = true;
+        result.nativeBackend = VrrNativePresentationBackend::BufferedRenderer;
+        result.presented = result.submissionTimeValid = true;
+        result.submissionTimeUs = startUs;
+        observer(result);
+    }
+
+    template<class Swap>
+    static void observeSdlSwap(const CapturePresentObserver& observer, Swap swap) {
+        if (!observer) {
+            swap();
+            return;
+        }
+        SDL_ClearError();
+        const auto startUs = LiGetMicroseconds();
+        swap();
+        if (!*SDL_GetError()) observeBufferedSubmission(observer, startUs);
+    }
+
     virtual GpuTrace* gpuDiagnosticTrace() { return nullptr; }
 
     enum class InitFailureReason

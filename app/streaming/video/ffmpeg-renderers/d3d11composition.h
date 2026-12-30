@@ -2,6 +2,7 @@
 
 #include "presentationclock.h"
 #include "compositionpresentpolicy.h"
+#include "pacer/vrr/scheduledhandoff.h"
 
 #include <d3d11_4.h>
 #include <dcomp.h>
@@ -44,7 +45,8 @@ public:
     static constexpr UINT DeviceFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT |
                                         D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
     HRESULT initialize(ID3D11Device* device, HWND window, UINT width, UINT height,
-                       DXGI_FORMAT format, LUID adapter, UINT sourceId);
+                       DXGI_FORMAT format, LUID adapter, UINT sourceId,
+                       bool forceVSyncInterrupt = true);
     void reset();
     bool active() const { return m_Manager != nullptr; }
     HRESULT resize(UINT width, UINT height, DXGI_FORMAT format);
@@ -56,7 +58,8 @@ public:
     HRESULT setColorSpace(DXGI_COLOR_SPACE_TYPE colorSpace);
     HRESULT present(uint64_t& id);
     HRESULT present(uint64_t targetUs, uint64_t (*clockUs)(), uint64_t& id,
-                    PresentResult* result = nullptr);
+                    PresentResult* result = nullptr, Vrr13::ScheduledHandoff::Wait wait = {});
+    uint64_t previousDisplayTimeUs(uint64_t presentId, uint64_t (*clockUs)());
     bool pollDisplayedFrame(uint64_t (*clockUs)(), DisplayedFrame& frame);
     bool pollPresentStatus(PresentStatusFrame& frame);
     uint64_t composedFrames() const { return m_ComposedFrames; }

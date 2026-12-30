@@ -82,6 +82,24 @@ void VrrReplayConfigTest::nativeSchedulingRoundTrip()
     QVERIFY(!applyVrrReplayControllerSnapshot(
         {{"native_scheduled_presentation", 2}}, parameters, error));
     QCOMPARE(parameters.nativeScheduledPresentation, uint64_t(0));
+
+    VrrSessionConfig config;
+    config.streamRateHz = 116;
+    config.displayRefreshHz = 120;
+    config.vrr18IntervalFeedback = true;
+    const auto nearPolicy = vrrTimingParametersForSession(config, true, true);
+    QCOMPARE(nearPolicy.scheduledNearRefresh, uint64_t(1));
+    auto snapshot = vrrTimingParametersToJson(nearPolicy);
+    QVERIFY2(applyVrrReplayControllerSnapshot(snapshot, parameters, error), qPrintable(error));
+    QCOMPARE(parameters.scheduledNearRefresh, uint64_t(1));
+    QVERIFY(!applyVrrReplayControllerSnapshot({{"scheduled_near_refresh", 2}}, parameters, error));
+    QVERIFY(!applyVrrReplayControllerSnapshot({{"fixed_refresh_slots", 1}}, parameters, error));
+    QVERIFY(!applyVrrReplayControllerSnapshot({{"native_scheduled_presentation", 0}}, parameters, error));
+    QVERIFY(vrrCaptureDefaultsControllerFieldToZero("scheduled_near_refresh"));
+    snapshot.remove("scheduled_near_refresh");
+    parameters = VrrTimingParameters{};
+    QVERIFY2(applyVrrReplayControllerSnapshot(snapshot, parameters, error), qPrintable(error));
+    QCOMPARE(parameters.scheduledNearRefresh, uint64_t(0));
 }
 
 void VrrReplayConfigTest::initialCalibrationPolicyRoundTrip()
@@ -1688,6 +1706,18 @@ void VrrReplayConfigTest::rationalDisplayTiming()
     QVERIFY(vrrPeriodPicosecondsFromRefreshRational(
         60000, 1001, periodPs));
     QCOMPARE(periodPs, uint64_t(16683333333));
+
+    QVERIFY(vrrPeriodPicosecondsFromRefreshRational(
+        1186813187, 19800000, periodPs));
+    QCOMPARE(periodPs, uint64_t(16683333331));
+
+    constexpr uint64_t maximum = std::numeric_limits<uint64_t>::max();
+    QVERIFY(vrrPeriodPicosecondsFromRefreshRational(maximum, maximum - 1, periodPs));
+    QCOMPARE(periodPs, uint64_t(1000000000000ULL));
+    QVERIFY(vrrPeriodPicosecondsFromRefreshRational(1000000000000ULL, maximum, periodPs));
+    QCOMPARE(periodPs, maximum);
+    QVERIFY(!vrrPeriodPicosecondsFromRefreshRational(999999999999ULL, maximum, periodPs));
+    QCOMPARE(periodPs, uint64_t(0));
 
     QVERIFY(!vrrPeriodPicosecondsFromRefreshRational(
         0, 1, periodPs));

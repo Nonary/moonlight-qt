@@ -345,6 +345,7 @@ bool vrrCaptureDefaultsControllerFieldToZero(const QString& name)
 {
     return name == QStringLiteral("unlatched_guard_uses_source_slack") ||
            name == QStringLiteral("bound_unlatched_source_correction") ||
+           name == QStringLiteral("scheduled_near_refresh") ||
            name == QStringLiteral("playout_vrr18_interval_feedback") ||
            name == QStringLiteral("playout_interval_release_tau_us") ||
            name == QStringLiteral("playout_interval_taper_hold_us") ||
@@ -476,6 +477,10 @@ bool validateVrrTimingParameters(const VrrTimingParameters& value,
     }
     if (value.unlatchedGuardUsesSourceSlack > 1) {
         return fail("unlatched_guard_uses_source_slack must be 0 or 1");
+    }
+    if (value.scheduledNearRefresh > 1 || (value.scheduledNearRefresh &&
+            (!value.nativeScheduledPresentation || value.fixedRefreshSlots))) {
+        return fail("scheduled_near_refresh requires scheduled VRR and must be 0 or 1");
     }
     if (value.boundUnlatchedSourceCorrection > 1) {
         return fail("bound_unlatched_source_correction must be 0 or 1");

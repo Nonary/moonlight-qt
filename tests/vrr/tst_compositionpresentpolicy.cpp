@@ -12,6 +12,15 @@ int main()
             ++failures;
         }
     };
+    check(!CompositionVSyncInterrupt::forced(true, 120, 165, nullptr) &&
+          !CompositionVSyncInterrupt::forced(true, 90, 165, ""),
+          "below-refresh VRR with V-Sync leaves interrupt delivery to Composition");
+    check(CompositionVSyncInterrupt::forced(true, 120, 165, "1"),
+          "the diagnostic override restores forced interrupts within Composition");
+    check(CompositionVSyncInterrupt::forced(false, 120, 165, nullptr) &&
+          CompositionVSyncInterrupt::forced(true, 120, 120, nullptr) &&
+          CompositionVSyncInterrupt::forced(true, 120, 0, nullptr),
+          "other presentation modes retain forced interrupts");
     constexpr uint64_t period = 8333;
     const auto first = CompositionGapRefresh::nextSlot(2489, 0xffffff00, 23419296,
                                                        2490, 0x4bf, period);

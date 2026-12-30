@@ -25,9 +25,9 @@ struct Stream {
     uint32_t frame;
     uint32_t timestamp;
 
-    explicit Stream(VrrTimingOptions options = VrrTimingOptions::preset(1),
+    explicit Stream(uint64_t toleranceUs = 500,
                     uint32_t firstFrame = 1, uint32_t firstStamp = 0)
-        : timing(options), frame(firstFrame), timestamp(firstStamp)
+        : timing(toleranceUs), frame(firstFrame), timestamp(firstStamp)
     {
         timing.observe(frame, timestamp);
     }
@@ -58,7 +58,7 @@ int main()
     rates.run(20, 750);
     expectScore(rates.timing, 100, "sustained rate changes and steady 51 ms output carry no loss");
 
-    Stream jitter, boundary, tight(VrrTimingOptions::preset(0));
+    Stream jitter, boundary, tight(200);
     for (int i = 0; i < 200; ++i) {
         jitter.next(i % 2 ? 801 : 999); // 8.9 and 11.1 ms around 10 ms
         boundary.next(i % 2 ? 855 : 945);
@@ -75,19 +75,17 @@ int main()
     weighted.run(10, 900);
     expectScore(weighted.timing, 100 * (1 - 1800.0 / 212000), "loss is weighted by host interval duration");
 
-    auto options = VrrTimingOptions::preset(1);
-    options.historySeconds = 10;
-    Stream expiry(options);
+    Stream expiry;
     expiry.run(10, 900);
     expiry.next(1080);
-    expiry.run(990, 900);
-    check(expiry.timing.score() && *expiry.timing.score() < 100, "loss remains within ten seconds of host time");
+    expiry.run(1990, 900);
+    check(expiry.timing.score() && *expiry.timing.score() < 100, "a recent outlier remains before twenty seconds of host time");
     expiry.run(10, 900);
-    expectScore(expiry.timing, 100, "host time expires the configured history");
-    expiry.next(900000);
+    expectScore(expiry.timing, 100, "an outlier expires at twenty seconds of host time");
+    expiry.next(1800000);
     check(!expiry.timing.score(), "a long interruption expires old evidence");
 
-    Stream wrap(options, UINT32_MAX - 2, UINT32_MAX - 1799);
+    Stream wrap(500, UINT32_MAX - 2, UINT32_MAX - 1799);
     wrap.run(8, 900);
     expectScore(wrap.timing, 100, "frame and RTP wrap through zero");
 
