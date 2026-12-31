@@ -521,6 +521,19 @@ void testUsbWorkerRouting() {
                 playback.output[1920] == 0.25f && playback.output[1921] == -0.25f,
                 "USB gap concealment fades only the missing speaker block");
     }
+
+    RecordingUsb burst;
+    // Eight real packets plus one missing block exceed the USB FIFO by 5 ms.
+    for (unsigned i = 0; i <= 8; ++i) {
+        if (i != 1)
+            burst.receiveSpeaker(burst.speakerOwnerToken, 1, i, i * 240, 0, speaker.data(), 240);
+    }
+    burst.worker = std::thread([&] { burst.play(240); SDL_TLSCleanup(); });
+    std::unique_lock<std::mutex> lock(burst.deviceMutex);
+    require(burst.deviceEvent.wait_for(lock, std::chrono::milliseconds(250),
+                [&] { return burst.output.size() >= 960; }) &&
+            burst.output[0] == 0.125f && burst.output[1] == -0.125f,
+            "USB trims only the excess block and starts with the concealed audio");
 }
 #endif
 
@@ -546,18 +559,18 @@ static void testBluetoothBurst() {
         chunk.received = tick;
         std::copy(pcm.begin(), pcm.end(), chunk.pcm.begin());
         uint8_t samples[SAXENSE_PCM_BYTES]{};
-        for (unsigned i = 0; i < 12; ++i) require(buffer.put(chunk), "prebuffer input");
+        for (unsigned i = 0; i < 12; ++i) require(buffer.put(chunk, chunk.received), "prebuffer input");
         require(buffer.render(tick, samples) && !buffer.primed &&
                 std::all_of(samples, samples + sizeof(samples), [](uint8_t v) { return !v; }),
                 "60 ms of continuous input waits for six reports");
-        require(buffer.put(chunk) && buffer.render(tick, samples) && buffer.primed &&
+        require(buffer.put(chunk, chunk.received) && buffer.render(tick, samples) && buffer.primed &&
                 std::any_of(samples, samples + sizeof(samples), [](uint8_t v) { return v != 0; }),
                 "65 ms of continuous input starts playback");
         // Even if SDL stages the next few packets until flushed, the worker
         // has enough input to continue without waiting for another six reports.
         for (int i = 1; i <= 6; ++i) {
             chunk.received = tick + i * period;
-            for (int j = 0; j < 2; ++j) require(buffer.put(chunk), "continuous input");
+            for (int j = 0; j < 2; ++j) require(buffer.put(chunk, chunk.received), "continuous input");
             std::fill_n(samples, sizeof(samples), 0);
             require(buffer.render(chunk.received, samples) &&
                     std::any_of(samples, samples + sizeof(samples), [](uint8_t v) { return v != 0; }),
@@ -570,13 +583,21 @@ static void testBluetoothBurst() {
         for (int i = 0; i < 31; ++i) {
             if (i == 0 || i == 15) {
                 chunk.received = tick + i * period;
-                for (int j = 0; j < 34; ++j) require(buffer.put(chunk), "successive burst");
+                for (int j = 0; j < 34; ++j) require(buffer.put(chunk, chunk.received), "successive burst");
             }
             std::fill_n(samples, sizeof(samples), 0);
             require(buffer.render(tick + i * period, samples) &&
                     std::any_of(samples, samples + sizeof(samples), [](uint8_t v) { return v != 0; }),
                     "a report due on this tick does not cause the next burst to be trimmed");
         }
+
+        buffer.clear();
+        for (int i = 0; i < 13; ++i) require(buffer.put(chunk, chunk.received), "pre-stall input");
+        require(buffer.render(chunk.received + 2 * period, samples) && buffer.primed,
+                "a flushed burst still has buffered reports");
+        chunk.received += std::chrono::milliseconds(500);
+        require(buffer.put(chunk, chunk.received) && !buffer.primed && buffer.pendingFrames == chunk.frames,
+                "a fresh packet after a stall cannot revive a buffered effect");
     }
     for (unsigned packets : {4u, 34u, 35u}) {
         Reports recorded;
@@ -991,8 +1012,10 @@ int main(int argc, char** argv) {
         playback->worker = std::thread([p = playback.get()] { p->run(); });
         DualSenseHaptics::receive(0, 0, wave.data(), 240);
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
-        playback.reset(); // registry is the sole owner, as in production
+        // A concurrent stream reset can retain a snapshot past detach.
         DualSenseHaptics::detach(0);
+        require(!playback->worker.joinable(), "detach joins even with a retained backend");
+        playback.reset();
         require(!DualSenseHaptics::playing(0), "removed controller is inactive");
         bool gotFinal = false;
         while (recorded.pop(report)) gotFinal = true;

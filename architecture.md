@@ -2317,9 +2317,10 @@ four-channel PCM in exclusive mode when the shared mix is stereo. Linux matches
 the SDL HID or input path to a raw ALSA PCM on the same USB parent. USB playback
 writes 48 kHz audio with speaker samples in channels 1/2 and actuator samples in
 channels 3/4. The worker buffers up to 10 ms at startup, caps its software FIFO
-at 40 ms, and joins before SDL closes the controller. If the endpoint is busy
-or unavailable, ordinary controller feedback remains available. A compatible
-Pico bridge is treated as a USB controller.
+at 40 ms and trims only excess speaker frames after gap concealment. It checks
+both FIFOs for expiry before accepting fresh samples after a stall. If the
+endpoint is busy or unavailable, ordinary controller feedback remains available.
+A compatible Pico bridge is treated as a USB controller.
 
 Native game effects originate at the host's composite controller audio endpoint.
 Linux uses its composite DS5, and Windows uses the optional local usbip-win2
@@ -2331,9 +2332,12 @@ packet loss. It buffers six reports before starting and drains shorter effects
 after two quiet ticks. Once playing, it requests staged SDL samples as soon
 as a report is due. If more than sixteen reports would remain queued after
 the current tick, it trims to the newest eight before playback.
-It sends silence on underflow, idle and removal and joins its worker before SDL
-closes the controller. It cancels SDL emulated rumble when waveform playback
-starts and suppresses legacy rumble while active.
+After a stall longer than sixteen reports plus the 60 ms idle timeout, fresh
+input starts a new buffer. Bluetooth sends silence on underflow, idle and
+removal. It cancels SDL emulated rumble when waveform playback starts and
+suppresses legacy rumble while active. On either transport, detach joins the
+worker before SDL closes the controller, even when a concurrent stream reset
+still holds a reference to the backend.
 LED, motion and adaptive-trigger callbacks retain their own paths. Shared
 receive admission rejects late/duplicate sequences, including wrap, before
 changing rumble priority; the sequence remains tracked across idle silence.
