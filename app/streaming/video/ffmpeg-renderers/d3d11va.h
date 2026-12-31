@@ -93,6 +93,7 @@ private:
     void unlockPresentation();
 
     bool setupRenderingResources();
+    bool isWindowForeground() const;
     DxgiWaitable::Wake waitForDxgiPermit(unsigned timeoutMs);
     bool m_CompositionRequested = false;
     bool m_CompositionQueueBeforeReady = false;

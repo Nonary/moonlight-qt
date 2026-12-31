@@ -248,6 +248,22 @@ int main()
             [&] { return ++probes < RecoveryTimeouts; }, workPending, queueReset);
         check(probes == RecoveryTimeouts && !resets, "foreground loss must prevent a pending reset");
 
+        // A background frame can time out just as focus returns. Recovery
+        // first sees the foreground after the worker releases the source.
+        const auto epoch = playback.epoch();
+        check(playback.acquire(epoch, clock, timeout, false) == Status::Timeout,
+              "a background frame still needs admission");
+        const auto focusReturn = now;
+        playback.recoverAfterTimeout(epoch, clock, [&](unsigned ms) {
+            if (now - focusReturn >= (RecoveryTimeouts - 1) * AdmissionTimeoutUs)
+                return signal(ms);
+            return timeout(ms);
+        }, foreground, workPending, queueReset);
+        const auto afterLateSignal = calls;
+        present(true);
+        check(!resets && calls == afterLateSignal,
+              "a wait begun in the background must not shorten the foreground recovery budget");
+
         probes = 0;
         uint64_t refocusedAt = 0;
         playback.recoverAfterTimeout(miss(), clock, [&](unsigned ms) {

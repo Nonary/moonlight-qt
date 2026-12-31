@@ -62,7 +62,9 @@ public:
                              QueueReset queueReset)
     {
         if (!m_RecoveryArmed) return;
-        unsigned timeouts = 1;
+        // Focus may have returned during the first wait or while the worker
+        // released the skipped frame. Count only whole foreground waits.
+        unsigned timeouts = m_TimeoutBeganInForeground ? 1 : 0;
         while (!interrupted(expected)) {
             // Focus changes alone do not wake the worker. While covered, let
             // new frames take precedence and restart the full timeout budget
@@ -94,7 +96,7 @@ public:
     }
 
     template<class Clock, class Wait>
-    Status acquire(uint64_t expected, Clock&& clock, Wait&& wait)
+    Status acquire(uint64_t expected, Clock&& clock, Wait&& wait, bool foregroundAtStart = true)
     {
         const auto start = clock();
         // Both wall time and iteration bounds are needed if a clock stalls.
@@ -112,6 +114,7 @@ public:
                 return interrupted(expected) ? Status::Interrupted : Status::Admitted;
             }
         }
+        m_TimeoutBeganInForeground = foregroundAtStart;
         return interrupted(expected) ? Status::Interrupted : Status::Timeout;
     }
 private:
@@ -119,5 +122,6 @@ private:
     std::atomic<bool> m_Stopping{false};
     bool m_Held = false;
     bool m_RecoveryArmed = false;
+    bool m_TimeoutBeganInForeground = false;
 };
 }

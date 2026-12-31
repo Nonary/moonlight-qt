@@ -1620,7 +1620,8 @@ check. While the window is in the background, the worker stops probing DXGI
 and waits on the frame queue. New work takes precedence. Focus changes alone
 do not wake that queue, so an idle worker checks focus every 250 ms and starts
 a fresh timeout count when focus returns. After 20 consecutive foreground
-timeouts in one window epoch (including the original wait if uninterrupted),
+timeouts in one window epoch (including the original wait only if the window
+was in the foreground both at its start and when recovery began),
 the worker requests a renderer reset through SDL even if no further decoder
 output arrives. A queued reset disarms recovery until another successful
 Present. If SDL rejects the event, an idle worker waits 250 ms and checks

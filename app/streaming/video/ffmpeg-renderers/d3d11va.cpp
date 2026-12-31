@@ -3059,6 +3059,11 @@ VrrFallbackReason D3D11VARenderer::checkSupport() const
         VrrFallbackReason::InitializationFailed;
 }
 
+bool D3D11VARenderer::isWindowForeground() const
+{
+    return m_VrrWindowHandle && GetForegroundWindow() == m_VrrWindowHandle;
+}
+
 DxgiWaitable::Wake D3D11VARenderer::waitForDxgiPermit(unsigned timeoutMs)
 {
     const auto result = WaitForSingleObjectEx(m_DxgiFrameLatencyHandle.Get(), timeoutMs, FALSE);
@@ -3070,7 +3075,7 @@ void D3D11VARenderer::recoverFrameAdmission(uint64_t epoch, const WaitWhileIdle&
 {
     m_DxgiAdmission.recoverAfterTimeout(epoch, [] { return LiGetMicroseconds(); },
         [this](unsigned ms) { return waitForDxgiPermit(ms); },
-        [this] { return m_VrrWindowHandle && GetForegroundWindow() == m_VrrWindowHandle; },
+        [this] { return isWindowForeground(); },
         waitWhileIdle,
         [this](DxgiWaitable::Status status) {
             if (status == DxgiWaitable::Status::Timeout) {
@@ -3112,7 +3117,8 @@ VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame, uint64_t decodeBo
     const auto admissionEpoch = m_DxgiAdmission.epoch();
     if (m_DxgiWaitableActive) {
         const auto admitted = m_DxgiAdmission.acquire(admissionEpoch,
-            [] { return LiGetMicroseconds(); }, [this](unsigned ms) { return waitForDxgiPermit(ms); });
+            [] { return LiGetMicroseconds(); }, [this](unsigned ms) { return waitForDxgiPermit(ms); },
+            isWindowForeground());
         if (admitted != DxgiWaitable::Status::Admitted) {
             if (admitted == DxgiWaitable::Status::Failed) queueRenderDeviceReset();
             if (admitted == DxgiWaitable::Status::Timeout) {
@@ -3407,9 +3413,7 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
     feedback.nativeWindowFlags = m_VrrWindowFlags;
     feedback.nativePresentReadyAvailable =
         m_VrrPresentReadyAvailable;
-    feedback.nativeForegroundWindow =
-        m_VrrWindowHandle != nullptr &&
-        GetForegroundWindow() == m_VrrWindowHandle;
+    feedback.nativeForegroundWindow = isWindowForeground();
     feedback.nativeVrrFallbackReason = m_VrrFallbackReason;
     feedback.nativeDesktopMonitorCount = m_VrrDesktopMonitorCount;
     const WindowsVblankVirtualization::Snapshot

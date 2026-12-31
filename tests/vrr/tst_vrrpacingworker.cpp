@@ -661,7 +661,7 @@ void testAdmissionTimeoutReleasesSource(AdmissionScenario scenario)
                     now += ms * 1000;
                     return attempts == 0 || (attempts == 2 && scenario == AdmissionScenario::BackgroundFrame) ?
                         Wake::Signalled : Wake::Timeout;
-                });
+                }, foreground.load());
             ++attempts;
             if (status == Status::Timeout) {
                 return VrrPrepareResult::skippedBeforeRendering(epoch);
