@@ -22,6 +22,7 @@ public:
 
 private:
     bool submitAudioLegacy(int bytesWritten);
+    int queueLimitFrames(int target, int pull, int burst) const;
     void trackBurst(int frames, bool sameBurst, Uint64 now);
     void queueSilence(int frames);
 

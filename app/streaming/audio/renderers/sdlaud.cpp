@@ -3,9 +3,9 @@
 #include <Limelight.h>
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cstdint>
-#include <vector>
 
 // ------------------------------------------------------------------------------------------------
 // Clock-drift control
@@ -62,6 +62,58 @@ constexpr int kHistorySeconds = 600;
 constexpr int kStatsSeconds = 60;
 constexpr Uint64 kRestartGapMs = 100;
 constexpr Uint64 kSameBurstGapMs = 2;
+
+// One second of 1 ms polls. Use bounded storage so the SDL thread never
+// needs to allocate or grow its sample buffers after playback starts.
+struct PullWindow
+{
+    static constexpr size_t minSamples = 3;
+    std::array<int, 1000> samples;
+    size_t count;
+    Uint64 lastPullTime;
+    int prevLevel;
+    Uint32 prevSubmitted;
+
+    void reset(Uint64 now)
+    {
+        count = 0;
+        lastPullTime = now;
+        prevLevel = -1;
+    }
+
+    void observe(Uint64 now, int level, Uint32 submitted)
+    {
+        // A device pull can coincide with a packet on every tick for minutes.
+        // Add back successful writes (including glides) to recover the pull.
+        if (prevLevel >= 0) {
+            const int pulled = prevLevel + (int)(submitted - prevSubmitted) - level;
+            if (pulled > 0) {
+                lastPullTime = now;
+                if (count < samples.size()) {
+                    samples[count++] = pulled;
+                }
+            }
+        }
+        prevSubmitted = submitted;
+        prevLevel = level;
+    }
+
+    int median()
+    {
+        // Three samples suffice to reject a single outlier. An 8192-frame
+        // period at 48 kHz yields only five or six pulls per window.
+        if (count < minSamples) {
+            return 0;
+        }
+        std::nth_element(samples.begin(), samples.begin() + count / 2, samples.begin() + count);
+        return samples[count / 2];
+    }
+
+    int largest() const
+    {
+        return count ? *std::max_element(samples.begin(), samples.begin() + count) : 0;
+    }
+};
 
 // Resamples one packet of interleaved float audio from inFrames to inFrames + delta frames
 // (delta is +1 or -1) by sweeping the read position evenly from the first input frame to the
@@ -218,10 +270,7 @@ bool SdlAudioRenderer::prepareForPlayback(const OPUS_MULTISTREAM_CONFIGURATION* 
         m_ReportedPullFrames = have.samples ? have.samples : fallback;
         const int target = fallback + m_InitialMarginFrames;
         m_TargetFrames = target;
-        // The first pull can come a full device period after priming, just
-        // after a host burst. The queue check excludes the incoming packet.
-        const int startupSwing = m_ReportedPullFrames + SDL_max(0, fallback - opusConfig->samplesPerFrame);
-        m_QueueLimitFrames = target + SDL_max(startupSwing, kBacklogMs * m_SampleRate / 1000);
+        m_QueueLimitFrames = queueLimitFrames(target, m_ReportedPullFrames, fallback);
 
         m_GlideBuffer = (float*)SDL_malloc(m_FrameSize + m_BytesPerFrame);
         m_SilenceFrames = m_SampleRate * 60 / 1000;
@@ -295,6 +344,16 @@ void* SdlAudioRenderer::getAudioBuffer(int*)
     return m_AudioBuffer;
 }
 
+int SdlAudioRenderer::queueLimitFrames(int target, int pull, int burst) const
+{
+    // At startup and after silence we prime to the current target. A full
+    // device period and a burst can arrive before the next pull. The queue
+    // check excludes the packet about to be submitted.
+    const int packet = m_FrameSize / m_BytesPerFrame;
+    const int swing = pull + SDL_max(0, burst - packet);
+    return target + SDL_max(swing, kBacklogMs * m_SampleRate / 1000);
+}
+
 bool SdlAudioRenderer::submitAudio(int bytesWritten)
 {
     if (bytesWritten == 0) {
@@ -346,14 +405,14 @@ bool SdlAudioRenderer::submitAudio(int bytesWritten)
         // SDL used up everything we had while packets were still flowing
         m_Underruns++;
     }
-    else if (queued > m_QueueLimitFrames.load(std::memory_order_relaxed)) {
-        // A backlog, typically right after a network stall. Gliding it away would take too long.
-        m_PacketsDropped++;
-        m_LastPacketTime = now;
-        return true;
-    }
 
     m_LastPacketTime = now;
+    // The device can retain a backlog even across a gap in submissions.
+    // Gliding it away would take too long.
+    if (queued > m_QueueLimitFrames.load(std::memory_order_relaxed)) {
+        m_PacketsDropped++;
+        return true;
+    }
 
     const void* data = m_AudioBuffer;
     int bytes = bytesWritten;
@@ -480,8 +539,8 @@ void SdlAudioRenderer::driftMonitorLoop()
 
     // Per-second medians of the device pull size and the host burst size over the last
     // 10 minutes. Keep the largest typical sizes across changes in burst and pull cadence.
-    std::vector<int> pullHistory(kHistorySeconds, 0);
-    std::vector<int> burstHistory(kHistorySeconds, 0);
+    std::array<int, kHistorySeconds> pullHistory{};
+    std::array<int, kHistorySeconds> burstHistory{};
     int historyPos = 0;
     const int fallback = kFallbackPeriodMs * m_SampleRate / 1000;
     // Use SDL's period if there are too few pulls to measure. Neither
@@ -489,19 +548,18 @@ void SdlAudioRenderer::driftMonitorLoop()
     int pullFrames = m_ReportedPullFrames;
     int burstFrames = fallback;
 
-    std::vector<int> pulls;
-    pulls.reserve(1024);
-    double levelSum = 0.0;
-    Uint32 levelCount = 0;
-    int levelMin = INT_MAX;
-    int levelMax = 0;
-    int prevLevel = -1;
-    Uint32 prevSubmitted = 0;
+    PullWindow pulls;
+    double levelSum;
+    Uint32 levelCount;
+    int levelMin;
+    int levelMax;
 
     int marginFrames = m_InitialMarginFrames;
     Uint32 seenUnderruns = 0;
 
     Uint64 windowStart = SDL_GetPerformanceCounter();
+    bool learningPeriod = true;
+    int provisionalPull = m_ReportedPullFrames;
     Uint64 lastUnderrun = windowStart;
     Uint64 lastMarginChange = windowStart;
     Uint64 lastStats = windowStart;
@@ -519,10 +577,10 @@ void SdlAudioRenderer::driftMonitorLoop()
         levelCount = 0;
         levelMin = INT_MAX;
         levelMax = 0;
-        prevLevel = -1;
-        pulls.clear();
+        pulls.reset(now);
         windowStart = now;
     };
+    resetWindow(windowStart);
 
     while (!m_StopDriftMonitor) {
         SDL_Delay(1);
@@ -531,15 +589,14 @@ void SdlAudioRenderer::driftMonitorLoop()
         const Uint64 lastPacket = m_LastPacketTime;
         const Uint64 now = SDL_GetPerformanceCounter();
 
-        if (m_RestartWindow.exchange(false)) {
-            m_CorrectionPpm = 0.0f;
-            resetWindow(now);
-            continue;
-        }
-
         // The host stops sending during silence. Don't let the empty queue that leaves
         // behind count toward the average.
-        if (lastPacket == 0 || now - lastPacket > freq * kRestartGapMs / 1000) {
+        if (m_RestartWindow.exchange(false) || lastPacket == 0 ||
+            now - lastPacket > freq * kRestartGapMs / 1000) {
+            if (learningPeriod && provisionalPull != m_ReportedPullFrames) {
+                provisionalPull = m_ReportedPullFrames;
+                m_QueueLimitFrames = queueLimitFrames(m_TargetFrames, provisionalPull, burstFrames);
+            }
             m_CorrectionPpm = 0.0f;
             resetWindow(now);
             continue;
@@ -551,19 +608,23 @@ void SdlAudioRenderer::driftMonitorLoop()
         levelCount++;
         levelMin = SDL_min(levelMin, level);
         levelMax = SDL_max(levelMax, level);
-        // A device pull can coincide with a packet on every tick for minutes. Add
-        // back successful writes (including glides) to recover the actual pull.
         // Check for an unfinished write first, then for a completed write
         // since the initial counter read. The next clean sample spans both.
         if (!m_QueueWritePending && submitted == m_SubmittedFrames) {
-            if (prevLevel >= 0) {
-                const int pulled = prevLevel + (int)(submitted - prevSubmitted) - level;
-                if (pulled > 0) {
-                    pulls.push_back(pulled);
-                }
+            pulls.observe(now, level, submitted);
+        }
+
+        // SDL may underreport the period. Trimming the queue before the
+        // first full pull would also truncate the measurement. While learning,
+        // allow real-time growth between pulls, with one burst of headroom.
+        // Bound this allowance to half a window (two pulls per second).
+        if (learningPeriod && pulls.count < PullWindow::minSamples) {
+            const Uint64 elapsed = SDL_min(now - pulls.lastPullTime, freq / 2);
+            const int frames = (int)(elapsed * m_SampleRate / freq);
+            if (frames >= provisionalPull) {
+                provisionalPull = frames + fallback;
+                m_QueueLimitFrames = queueLimitFrames(m_TargetFrames, provisionalPull, burstFrames);
             }
-            prevSubmitted = submitted;
-            prevLevel = level;
         }
 
         if (now - windowStart < freq) {
@@ -571,13 +632,14 @@ void SdlAudioRenderer::driftMonitorLoop()
         }
 
         // Once a second: update the size estimates, the margin, the target and the correction
-        int pullMedian = 0;
-        // Three samples suffice to reject a single outlier. An 8192-frame
-        // period at 48 kHz yields only five or six pulls per window.
-        if (pulls.size() >= 3) {
-            std::nth_element(pulls.begin(), pulls.begin() + pulls.size() / 2, pulls.end());
-            pullMedian = pulls[pulls.size() / 2];
+        const int pullMedian = pulls.median();
+        if (learningPeriod && !pullMedian) {
+            // A long period may yield only two pulls in the first window.
+            // Keep the larger observation out of the median history.
+            const int largest = pulls.largest();
+            pullFrames = SDL_max(pullFrames, largest);
         }
+        learningPeriod = false;
         pullHistory[historyPos] = pullMedian;
         burstHistory[historyPos] = m_BurstFrames;
         historyPos = (historyPos + 1) % kHistorySeconds;
@@ -616,9 +678,7 @@ void SdlAudioRenderer::driftMonitorLoop()
         const int halfSwing = (pullFrames + burstFrames) / 2;
         const int target = halfSwing + marginFrames;
         m_TargetFrames = target;
-        // A peak can still include the startup fill while the controller
-        // glides toward the measured target. Don't trim it as a backlog.
-        m_QueueLimitFrames = target + SDL_max(halfSwing + fallback, kBacklogMs * m_SampleRate / 1000);
+        m_QueueLimitFrames = queueLimitFrames(target, pullFrames, burstFrames);
 
         const double average = levelSum / levelCount;
         const double correction = SDL_clamp(kGainPpmPerMs * (average - target) / framesPerMs,

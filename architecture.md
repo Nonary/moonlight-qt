@@ -2250,10 +2250,13 @@ The margin starts at `ML_AUDIO_MARGIN_MS` (default 5 ms, range 1–20 ms), grows
 on empty queues during streaming and decays after 15 minutes without one.
 The renderer compensates for clock drift by occasionally resampling a packet
 to one frame more or less. It normally drops packets when SDL exceeds the
-target by over 30 ms. For larger periods it allows enough room for the
-regular queue swing and startup fill, using SDL's reported period until
-it measures actual pulls. The monitor and submitter both treat gaps over
-100 ms as silence. Playback starts and resumes with silence up to the target.
+target by over 30 ms. For larger periods the limit accommodates a full
+device period and host burst after priming. During the first measurement
+window, the monitor allows for up to half a second between pulls if SDL
+underreports the period. This prevents drops from truncating the measurement.
+The monitor and submitter both treat gaps over 100 ms as silence. Playback
+starts and resumes with silence up to the target. The backlog limit still
+applies if the device retained audio during the gap.
 Once a minute it logs queue levels, rate correction and frame counts. These queue
 measurements exclude downstream device buffering and video scheduling.
 

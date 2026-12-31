@@ -22,6 +22,7 @@ struct Simulation {
     bool interleave = false;
     bool jitter = false;
     bool twoStalls = false;
+    bool silence = false;
     bool stopped = false;
     int pendingMs = 0;
     const char* margin = nullptr;
@@ -66,6 +67,11 @@ struct Simulation {
                 if (tick > (seconds - 60) * 1000) ++lateUnderruns;
             }
             queued = std::max(0, queued - pull);
+        }
+        // A silent host sends no packets and has no backlog when it resumes.
+        if (silence && tick > 30000 && tick <= 31200) {
+            if (tick == 30001) bursts += 1200 * 48 / burst;
+            return;
         }
         // Deliver late bursts and any waiting successors together, in order.
         for (;;) {
@@ -189,6 +195,12 @@ static void testQueueLimits(bool legacy) {
     sim.now += 101000;
     sim.queued = 0;
     check(audio.submitAudio(bytes) && sim.queued == prime + sim.packet, "silence restart");
+    // A stalled device can retain a backlog even across a gap in submissions.
+    if (!legacy) {
+        sim.now += 101000;
+        sim.queued = 55 * 48;
+        check(audio.submitAudio(bytes) && sim.queued == 55 * 48, "backlog on resume");
+    }
     sim.now += 5000;
     sim.queued = 55 * 48;
     check(audio.submitAudio(bytes), "backlog handling");
@@ -248,6 +260,24 @@ int main() {
         check(!sim.underruns && !sim.dropped && std::abs(sim.last - target) < 0.5,
               "regular device pulls must fit without backlog drops or margin growth");
     }
+
+    for (int pull : {4096, 16384}) {
+        sim = {};
+        sim.pull = pull;
+        sim.reportedPull = 720;
+        sim.ppm = 15;
+        sim.run("underreported period");
+        const double target = (pull + sim.burst) / 96.0 + 5;
+        check(!sim.underruns && !sim.dropped && std::abs(sim.last - target) < 0.5,
+              "startup must allow a full pull before learning its size");
+    }
+
+    sim = {};
+    sim.pull = 2880;
+    sim.silence = true;
+    sim.run("resume just after a device pull");
+    check(!sim.dropped && !sim.lateUnderruns && std::abs(sim.last - 40) < 0.5,
+          "the measured queue limit must accommodate the resume prime");
 
     sim = {};
     sim.packet = sim.burst = 2880;
