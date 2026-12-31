@@ -2242,12 +2242,37 @@ queue. See [AudioStream.c](moonlight-common-c/moonlight-common-c/src/AudioStream
 [sdlaud.cpp](app/streaming/audio/renderers/sdlaud.cpp).
 Audio packet duration controls its sample cadence, independent of video FPS.
 
-The SDL renderer requests at least 480 samples (10 ms) or three Opus frames,
-providing buffering for audio jitter. It uses pending-audio and device-queue
-limits (including 30 ms and 50 ms checks) rather than video timestamps to control
-backpressure. Audio startup intentionally discards an initial backlog of about
-500 ms; renderer reinitialization similarly prevents downtime becoming permanent
-queued audio latency. Muting can suppress audio processing without retiming VRR.
+The SDL renderer requests at least 480 samples (10 ms) or three Opus frames.
+It skips packets when pending audio exceeds 30 ms. By default a monitor samples
+the SDL queue every millisecond and compares each one-second average with half
+the sum of the measured device pull and host burst sizes plus a safety margin.
+The margin starts at `ML_AUDIO_MARGIN_MS` (default 5 ms, range 1–20 ms), grows
+on empty queues during streaming and decays after 15 minutes without one.
+The renderer compensates for clock drift by occasionally resampling a packet
+to one frame more or less. It normally drops packets when SDL exceeds the
+target by over 30 ms. For larger periods the limit accommodates a full
+device period and host burst after priming. During startup, observed bursts
+can raise the queue limit by allowing up to 30 ms beyond the first packet
+of a burst. Only measured medians enter the burst history and replace the
+10 ms fallback in the target. During the first measurement window, the
+monitor allows for up to half a second between pulls if SDL underreports
+the period. Sparse pull samples carry across consecutive windows
+until there are at least three for a median. If the device starts pulling
+larger blocks during playback, the monitor allows the queue to grow at the
+stream rate for up to the last observed pull interval, capped at half a
+second. This lets it measure a full pull after the old limit truncated one.
+The monitor and submitter both treat gaps over 100 ms as silence. Playback
+starts and resumes with silence up to the target. The backlog limit still
+applies if the device retained audio during the gap.
+Once a minute it logs queue levels, rate correction and frame counts. These queue
+measurements exclude downstream device buffering and video scheduling.
+
+Set `ML_AUDIO_DRIFT_CONTROL=0` to restore the legacy 50 ms SDL backpressure
+path. The renderer also uses that path if it cannot allocate the drift buffers
+or start the monitor thread. Audio startup intentionally
+discards an initial backlog of about 500 ms. Renderer reinitialization similarly
+prevents downtime becoming permanent queued audio latency. Muting can suppress
+audio processing without retiming VRR.
 
 Input goes from SDL handlers to common-library input APIs and a separate sender.
 The direct Steam Controller (2026) path bypasses SDL's gamepad button handler.
