@@ -130,7 +130,8 @@ void NvComputer::sortAppList()
     });
 }
 
-NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
+NvComputer::NvComputer(NvHTTP& http, QString serverInfo, quint64 requestSequence)
+    : serverInfoSequence(requestSequence)
 {
     this->serverCert = http.serverCert();
 
@@ -552,6 +553,20 @@ bool NvComputer::update(const NvComputer& that)
     return updateLocked(that);
 }
 
+bool NvComputer::invalidateServerInfoLocked(quint64 sequence, ServerInfoFailure failure)
+{
+    if (sequence < serverInfoSequence) return false;
+    serverInfoSequence = sequence;
+    const bool hadPeak = clientHdrPeakVersion != 0;
+    clientHdrPeakVersion = 0;
+    if (failure == ServerInfoFailure::Offline && state != CS_OFFLINE) {
+        qInfo() << name << "is now offline";
+        state = CS_OFFLINE;
+        return true;
+    }
+    return hadPeak;
+}
+
 bool NvComputer::updateLocked(const NvComputer& that)
 {
     bool changed = false;
@@ -579,6 +594,23 @@ bool NvComputer::updateLocked(const NvComputer& that)
         changed = true;                       \
     }
 
+    if (that.serverInfoSequence < serverInfoSequence) {
+        // Discovery may still be resolving addresses when a poll finishes.
+        // Keep newly learned routes for the next poll without rolling back
+        // the active endpoint, online state, running app or capabilities.
+        ASSIGN_IF_CHANGED_AND_NONNULL(manualAddress);
+        if (ipv6Address.isNull() || state == CS_OFFLINE) {
+            ASSIGN_IF_CHANGED_AND_NONNULL(ipv6Address);
+        }
+        if (localAddress.isNull() || state == CS_OFFLINE) {
+            ASSIGN_IF_CHANGED_AND_NONNULL(localAddress);
+        }
+        if (remoteAddress.isNull() || state == CS_OFFLINE) {
+            ASSIGN_IF_CHANGED_AND_NONNULL(remoteAddress);
+        }
+        return changed;
+    }
+    serverInfoSequence = that.serverInfoSequence;
     if (!hasCustomName) {
         // Only overwrite the name if it's not custom
         ASSIGN_IF_CHANGED(name);

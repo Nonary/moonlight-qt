@@ -381,6 +381,10 @@ top-level `uniqueid` matching the discovered host. The capability is cleared
 on host mismatch or offline transition and is never saved to settings.
 An interrupted monitor discards outstanding responses and timeouts under
 the host write lock so they cannot overwrite a replacement monitor's state.
+Discovery and polling share a request counter. A delayed discovery can
+still supply fallback addresses, but cannot replace a newer poll's active
+endpoint, running app or HDR capability. A late poll timeout likewise
+cannot take a newly rediscovered host offline.
 The GUI thread checks that the hidden SDL decoder probe and the Qt screen
 agree on a unique display origin, allowing for DPI-scaled dimensions. It
 rechecks both the capability and host support for the selected 10-bit

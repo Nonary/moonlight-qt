@@ -9,6 +9,10 @@ contains(CONFIG, tests) {
     SUBDIRS += powerActions powerActionView
     launchWarning.file = $$PWD/backend/launchwarning.pro
     SUBDIRS += launchWarning
+    linux {
+        serverInfo.file = $$PWD/backend/serverinfo.pro
+        SUBDIRS += serverInfo
+    }
     SUBDIRS += updates
     SUBDIRS += vrr hdr
 

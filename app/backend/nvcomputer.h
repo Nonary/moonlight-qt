@@ -49,7 +49,7 @@ public:
         return *this;
     }
 
-    explicit NvComputer(NvHTTP& http, QString serverInfo);
+    explicit NvComputer(NvHTTP& http, QString serverInfo, quint64 requestSequence);
 
     explicit NvComputer(QSettings& settings);
 
@@ -58,6 +58,11 @@ public:
 
     bool
     update(const NvComputer& that);
+
+    // Caller holds the host write lock. A mismatched address can be retried
+    // before the entire host is marked offline.
+    enum class ServerInfoFailure { IdentityMismatch, Offline };
+    bool invalidateServerInfoLocked(quint64 sequence, ServerInfoFailure failure);
 
     bool
     wake() const;
@@ -97,6 +102,9 @@ public:
     };
 
     // Ephemeral traits
+    // Order concurrent discovery and polling results by request, even when
+    // a newer result leaves all the visible fields unchanged.
+    quint64 serverInfoSequence = 0;
     ComputerState state;
     PairState pairState;
     NvAddress activeAddress;
