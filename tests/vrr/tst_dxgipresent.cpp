@@ -209,6 +209,7 @@ int main()
             return canQueue;
         };
         auto foreground = [] { return true; };
+        auto workPending = [](unsigned) { return false; };
         auto miss = [&] {
             const auto epoch = playback.epoch();
             check(playback.acquire(epoch, clock, timeout) == Status::Timeout,
@@ -222,7 +223,7 @@ int main()
         };
         auto stall = [&] {
             const auto start = now;
-            playback.recoverAfterTimeout(miss(), clock, timeout, foreground, queueReset);
+            playback.recoverAfterTimeout(miss(), clock, timeout, foreground, workPending, queueReset);
             return now - start;
         };
         check(stall() == AdmissionTimeoutUs, "startup must not extend the first admission wait");
@@ -232,7 +233,7 @@ int main()
         present(true);
         const auto isolated = miss();
         now += 60000000;
-        playback.recoverAfterTimeout(isolated, clock, signal, foreground, queueReset);
+        playback.recoverAfterTimeout(isolated, clock, signal, foreground, workPending, queueReset);
         const auto afterSignal = calls;
         present(true);
         check(!resets && calls == afterSignal,
@@ -240,19 +241,41 @@ int main()
 
         const auto background = miss();
         const auto beforeBackground = now;
-        playback.recoverAfterTimeout(background, clock, timeout, [] { return false; }, queueReset);
+        playback.recoverAfterTimeout(background, clock, timeout, [] { return false; }, workPending, queueReset);
         check(now == beforeBackground, "a covered window must not enter recovery");
         unsigned probes = 0;
         playback.recoverAfterTimeout(miss(), clock, timeout,
-            [&] { return ++probes < RecoveryTimeouts; }, queueReset);
+            [&] { return ++probes < RecoveryTimeouts; }, workPending, queueReset);
         check(probes == RecoveryTimeouts && !resets, "foreground loss must prevent a pending reset");
+
+        probes = 0;
+        uint64_t refocusedAt = 0;
+        playback.recoverAfterTimeout(miss(), clock, [&](unsigned ms) {
+            if (refocusedAt && now - refocusedAt >= (RecoveryTimeouts - 1) * AdmissionTimeoutUs)
+                return signal(ms);
+            return timeout(ms);
+        }, [&] { return ++probes != RecoveryTimeouts; }, [&](unsigned ms) {
+            now += ms * 1000;
+            refocusedAt = now;
+            return true;
+        }, queueReset);
+        const auto afterRefocus = calls;
+        present(true);
+        check(refocusedAt && !resets && calls == afterRefocus,
+              "refocus must grant a fresh foreground budget and retain a late signal");
+
+        const auto covered = miss();
+        const auto beforeInterrupt = calls;
+        playback.recoverAfterTimeout(covered, clock, timeout, [] { return false; },
+            [&](unsigned) { playback.interrupt(false); return true; }, queueReset);
+        check(!resets && calls == beforeInterrupt, "a window change must end an idle focus wait");
         const auto priorEpoch = miss();
         playback.interrupt(false);
-        playback.recoverAfterTimeout(priorEpoch, clock, timeout, foreground, queueReset);
+        playback.recoverAfterTimeout(priorEpoch, clock, timeout, foreground, workPending, queueReset);
         playback.recoverAfterTimeout(miss(), clock, [&](unsigned ms) {
             playback.interrupt(false);
             return signal(ms);
-        }, foreground, queueReset);
+        }, foreground, workPending, queueReset);
         const auto afterInterrupt = calls;
         present(true);
         check(!resets && calls == afterInterrupt,
@@ -271,7 +294,7 @@ int main()
 
         present(true);
         playback.recoverAfterTimeout(miss(), clock, [](unsigned) { return Wake::Failed; },
-            foreground, [&](Status cause) {
+            foreground, workPending, [&](Status cause) {
                 check(cause == Status::Failed, "a failed recovery wait must report native failure");
                 ++resets;
                 return true;
@@ -281,7 +304,7 @@ int main()
         playback.recoverAfterTimeout(miss(), clock, [&](unsigned ms) {
             playback.interrupt(true);
             return timeout(ms);
-        }, foreground, queueReset);
+        }, foreground, workPending, queueReset);
         check(resets == 4, "shutdown must interrupt recovery without a reset");
     }
     {

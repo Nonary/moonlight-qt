@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include "pacer/vrr/presentationtiming.h"
@@ -431,9 +432,12 @@ public:
     // resources. Called before joining the worker, and on window transitions.
     virtual void interruptFrameWait(bool /*stopping*/) {}
 
-    // Bounded, interruptible check for queue progress without another decode.
-    // The presenter must retain any permit it consumes for the next frame.
-    virtual void recoverFrameAdmission(uint64_t /*epoch*/) {}
+    // Check queue progress after releasing the source. Retain any consumed
+    // permit for the next frame. Between bounded checks the presenter may
+    // sleep on the worker's queue. The synchronous callback returns true
+    // only after an idle timeout. On false, yield to new work or interruption.
+    using WaitWhileIdle = std::function<bool(unsigned timeoutMs)>;
+    virtual void recoverFrameAdmission(uint64_t /*epoch*/, const WaitWhileIdle& /*waitWhileIdle*/) {}
 
     // Some backends select native protection per present; persistent Vulkan
     // Mailbox already provides it. Vulkan Immediate/FIFO return false and keep

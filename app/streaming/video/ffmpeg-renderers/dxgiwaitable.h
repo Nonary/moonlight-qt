@@ -11,6 +11,7 @@ constexpr unsigned MaximumFrameLatency = 2;
 constexpr uint64_t AdmissionTimeoutUs = 50000;
 // Count whole failed admissions, never time between source frames.
 constexpr unsigned RecoveryTimeouts = 1000000 / AdmissionTimeoutUs;
+constexpr unsigned ForegroundPollMs = 250;
 // VRR display: composition paces a below-refresh stream unless overridden,
 // as before fixed refresh shared the adaptive buffer.
 inline bool vrrCompositionRequested(int streamFps, int displayHz, const char* overrideValue)
@@ -55,19 +56,31 @@ public:
     // The first timeout dropped its source. Probe the same queue directly:
     // another decoded frame may never reach preparation. A signal belongs to
     // the next frame, even if a window change races the wake.
-    template<class Clock, class Wait, class Foreground, class QueueReset>
+    template<class Clock, class Wait, class Foreground, class WaitWhileIdle, class QueueReset>
     void recoverAfterTimeout(uint64_t expected, Clock clock, Wait wait,
-                             Foreground foreground, QueueReset queueReset)
+                             Foreground foreground, const WaitWhileIdle& waitWhileIdle,
+                             QueueReset queueReset)
     {
         if (!m_RecoveryArmed) return;
-        for (unsigned timeouts = 1; timeouts <= RecoveryTimeouts; ++timeouts) {
-            if (!foreground() || interrupted(expected)) return;
+        unsigned timeouts = 1;
+        while (!interrupted(expected)) {
+            // Focus changes alone do not wake the worker. While covered, let
+            // new frames take precedence and restart the full timeout budget
+            // on focus return even if the decoder has produced nothing.
+            if (!foreground()) {
+                if (!waitWhileIdle(ForegroundPollMs)) return;
+                timeouts = 0;
+                continue;
+            }
             if (timeouts == RecoveryTimeouts) {
-                if (queueReset(Status::Timeout)) m_RecoveryArmed = false;
+                if (!interrupted(expected) && queueReset(Status::Timeout)) m_RecoveryArmed = false;
                 return;
             }
             const auto status = acquire(expected, clock, wait);
-            if (status == Status::Timeout) continue;
+            if (status == Status::Timeout) {
+                ++timeouts;
+                continue;
+            }
             if (status == Status::Failed && !interrupted(expected) && queueReset(status)) {
                 m_RecoveryArmed = false;
             }

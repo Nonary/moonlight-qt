@@ -3062,11 +3062,12 @@ DxgiWaitable::Wake D3D11VARenderer::waitForDxgiPermit(unsigned timeoutMs)
         result == WAIT_TIMEOUT ? DxgiWaitable::Wake::Timeout : DxgiWaitable::Wake::Failed;
 }
 
-void D3D11VARenderer::recoverFrameAdmission(uint64_t epoch)
+void D3D11VARenderer::recoverFrameAdmission(uint64_t epoch, const WaitWhileIdle& waitWhileIdle)
 {
     m_DxgiAdmission.recoverAfterTimeout(epoch, [] { return LiGetMicroseconds(); },
         [this](unsigned ms) { return waitForDxgiPermit(ms); },
         [this] { return m_VrrWindowHandle && GetForegroundWindow() == m_VrrWindowHandle; },
+        waitWhileIdle,
         [this](DxgiWaitable::Status status) {
             if (status == DxgiWaitable::Status::Timeout) {
                 SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,

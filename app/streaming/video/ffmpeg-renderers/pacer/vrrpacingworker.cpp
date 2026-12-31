@@ -839,7 +839,15 @@ int VrrPacingWorker::run()
             else if (preparation.admissionTimeoutEpoch && !displayEpochInterrupted &&
                      !presentationSuspended() && !isStopping()) {
                 frame = {};
-                m_Presenter->recoverFrameAdmission(*preparation.admissionTimeoutEpoch);
+                m_Presenter->recoverFrameAdmission(*preparation.admissionTimeoutEpoch,
+                    [this, &reservedFrame](unsigned timeoutMs) {
+                        QMutexLocker lock(&m_FrameQueueLock);
+                        if (reservedFrame || !m_FrameQueue.empty() || isStopping() ||
+                                presentationSuspended() || m_PendingWindowStateFlags.load()) {
+                            return false;
+                        }
+                        return !m_FrameQueueNotEmpty.wait(&m_FrameQueueLock, timeoutMs);
+                    });
             }
             continue;
         }

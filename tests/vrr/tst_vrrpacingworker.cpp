@@ -643,12 +643,14 @@ void testAdmissionWaitInterruption()
     }
 }
 
-void testAdmissionTimeoutReleasesSource(bool stalled)
+enum class AdmissionScenario { Transient, Stalled, RegainFocus, BackgroundFrame };
+
+void testAdmissionTimeoutReleasesSource(AdmissionScenario scenario)
 {
     class Presenter : public FakeVrrFramePresenter {
     public:
-        explicit Presenter(bool stalled, TrackedFrameLifetime& skipped) :
-            stalled(stalled), skipped(skipped) {}
+        explicit Presenter(AdmissionScenario scenario, TrackedFrameLifetime& skipped) :
+            scenario(scenario), skipped(skipped) {}
 
         VrrPrepareResult prepareFrame(AVFrame* source, uint64_t boundary) override
         {
@@ -657,8 +659,8 @@ void testAdmissionTimeoutReleasesSource(bool stalled)
             const auto status = admission.acquire(epoch, [&] { return now; },
                 [&](unsigned ms) {
                     now += ms * 1000;
-                    // The sole signal after the timeout arrives during recovery.
-                    return attempts == 0 ? Wake::Signalled : Wake::Timeout;
+                    return attempts == 0 || (attempts == 2 && scenario == AdmissionScenario::BackgroundFrame) ?
+                        Wake::Signalled : Wake::Timeout;
                 });
             ++attempts;
             if (status == Status::Timeout) {
@@ -667,16 +669,21 @@ void testAdmissionTimeoutReleasesSource(bool stalled)
             return FakeVrrFramePresenter::prepareFrame(source, boundary);
         }
 
-        void recoverFrameAdmission(uint64_t epoch) override
+        void recoverFrameAdmission(uint64_t epoch, const WaitWhileIdle& waitWhileIdle) override
         {
             releasedBeforeRetry = skipped.releases == 1;
             admission.recoverAfterTimeout(epoch, [&] { return now; },
                 [&](unsigned ms) {
                     now += ms * 1000;
-                    return stalled ? DxgiWaitable::Wake::Timeout : DxgiWaitable::Wake::Signalled;
+                    return scenario == AdmissionScenario::Transient ?
+                        DxgiWaitable::Wake::Signalled : DxgiWaitable::Wake::Timeout;
                 },
-                [] { return true; },
-                [&](DxgiWaitable::Status) { ++resets; return true; });
+                [&] {
+                    if (foreground.load()) return true;
+                    backgroundObserved = true;
+                    return false;
+                },
+                waitWhileIdle, [&](DxgiWaitable::Status) { ++resets; return true; });
             checked = true;
         }
 
@@ -687,10 +694,12 @@ void testAdmissionTimeoutReleasesSource(bool stalled)
         }
 
         std::atomic<bool> checked{false};
+        std::atomic<bool> backgroundObserved{false};
+        std::atomic<bool> foreground{false};
         bool releasedBeforeRetry = false;
         unsigned resets = 0;
     private:
-        const bool stalled;
+        const AdmissionScenario scenario;
         TrackedFrameLifetime& skipped;
         DxgiWaitable::Admission admission;
         uint64_t now = 0;
@@ -699,7 +708,10 @@ void testAdmissionTimeoutReleasesSource(bool stalled)
 
     resetFakeClock();
     TrackedFrameLifetime first, skipped, next;
-    Presenter backend(stalled, skipped);
+    Presenter backend(scenario, skipped);
+    const bool background = scenario == AdmissionScenario::RegainFocus || scenario == AdmissionScenario::BackgroundFrame;
+    const bool stalled = scenario == AdmissionScenario::Stalled || scenario == AdmissionScenario::RegainFocus;
+    backend.foreground = !background;
     backend.setSourceFrameReusable(true);
     PacerTelemetry telemetry;
     {
@@ -710,8 +722,15 @@ void testAdmissionTimeoutReleasesSource(bool stalled)
         worker.submit(frame(2, skipped));
         expect(waitFor([&] { return skipped.releases == 1; }),
                "a frame skipped before rendering must release its decoder surface without a successor");
-        expect(waitFor([&] { return backend.checked.load(); }),
-               "a single timed-out frame must trigger a queue check without a successor");
+        if (background) {
+            expect(waitFor([&] { return backend.backgroundObserved.load(); }),
+                   "the worker must check foreground state after a timeout");
+            if (scenario == AdmissionScenario::RegainFocus) backend.foreground = true;
+        }
+        if (scenario != AdmissionScenario::BackgroundFrame) {
+            expect(waitFor([&] { return backend.checked.load(); }),
+                   "a single timed-out frame must trigger a queue check without a successor");
+        }
         expect(backend.cancelCount() == 0, "a skipped frame must not re-enter renderer cleanup");
         if (!stalled) {
             worker.submit(frame(3, next));
@@ -4956,8 +4975,10 @@ int main()
     runNamed("testQueueCapacityAndDrops(2, VrrLargestQueuedFrames)", [&] { testQueueCapacityAndDrops(2, VrrLargestQueuedFrames); });
     runNamed("testQueueCapacityAndDrops(0, VrrLargestQueuedFrames)", [&] { testQueueCapacityAndDrops(0, VrrLargestQueuedFrames); });
     runNamed("testAdmissionWaitInterruption()", [&] { testAdmissionWaitInterruption(); });
-    runNamed("testAdmissionTimeoutReleasesSource()", [] { testAdmissionTimeoutReleasesSource(false); });
-    runNamed("testAdmissionTimeoutReleasesSource(stalled)", [] { testAdmissionTimeoutReleasesSource(true); });
+    runNamed("testAdmissionTimeoutReleasesSource()", [] { testAdmissionTimeoutReleasesSource(AdmissionScenario::Transient); });
+    runNamed("testAdmissionTimeoutReleasesSource(stalled)", [] { testAdmissionTimeoutReleasesSource(AdmissionScenario::Stalled); });
+    runNamed("testAdmissionTimeoutReleasesSource(regainFocus)", [] { testAdmissionTimeoutReleasesSource(AdmissionScenario::RegainFocus); });
+    runNamed("testAdmissionTimeoutReleasesSource(backgroundFrame)", [] { testAdmissionTimeoutReleasesSource(AdmissionScenario::BackgroundFrame); });
     runNamed("testLatePreparedFramePresentsImmediately()", [&] { testLatePreparedFramePresentsImmediately(); });
     runNamed("testQueuedStaleFrameYieldsToFreshSuccessor()", [&] { testQueuedStaleFrameYieldsToFreshSuccessor(); });
     runNamed("testExpiredQueueSkipsBlockingDecode()", [&] { testExpiredQueueSkipsBlockingDecode(); });

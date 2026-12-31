@@ -54,7 +54,7 @@ public:
     void refreshDisplayedFrame(uint64_t priorId, uint64_t nextSlotUs, uint64_t periodUs) override;
     void clearScheduledPresentation() override;
     void interruptFrameWait(bool stopping) override { m_DxgiAdmission.interrupt(stopping); }
-    void recoverFrameAdmission(uint64_t epoch) override;
+    void recoverFrameAdmission(uint64_t epoch, const WaitWhileIdle& waitWhileIdle) override;
     virtual VrrFallbackReason checkSupport() const override;
     virtual uint64_t captureDecodeBoundary() override;
     uint64_t waitForDecode(AVFrame* frame, uint64_t decodeBoundary) override;
