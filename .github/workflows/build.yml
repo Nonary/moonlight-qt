@@ -5,9 +5,8 @@ permissions:
 
 on:
   push:
-  pull_request:
-    branches:
-      - master
+    branches: [master]
+    tags: ['**']
 
 concurrency:
   group: build-${{ github.ref }}

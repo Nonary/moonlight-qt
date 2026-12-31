@@ -9,6 +9,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <future>
+#include <sstream>
 #include <vector>
 
 static void require(bool condition, const char* message) {
@@ -169,11 +170,14 @@ static void testSpeakerQueueLifecycle() {
               backend.speakerQueue.front().generation == 2,
           "new slot generation clears old samples and rejects late generation "
           "packets");
-  for (uint32_t sequence = 1; sequence <= 9; ++sequence) {
+  for (uint32_t sequence = 1; sequence < 16; ++sequence) {
     backend.receiveSpeaker(backend.speakerOwnerToken, 2, sequence, uint64_t(sequence) * 240, 0,
                            samples.data(), 240);
   }
-  require(backend.speakerQueue.size() <= 8 && backend.queue.size() == 1,
+  require(backend.speakerQueue.size() == 16, "speaker queue absorbs sixteen packets");
+  backend.receiveSpeaker(backend.speakerOwnerToken, 2, 16, 16 * 240, 0, samples.data(), 240);
+  require(backend.speakerQueue.size() == 1 && backend.speakerQueue.front().sequence == 16 &&
+              backend.queue.size() == 1,
           "speaker overflow stays bounded and independent from actuator PCM");
   require(backend.speakerQueue.front().flags &
               ML_SPEAKER_PCM_FLAG_DISCONTINUITY,
@@ -185,6 +189,7 @@ static void testSpeakerQueueLifecycle() {
   first->ready = true;
   {
     std::lock_guard<std::mutex> lock(registryMutex);
+    adoptSlotOwner(5, *first);
     registry[5] = first;
   }
   DualSenseHaptics::receiveSpeaker(
@@ -197,11 +202,17 @@ static void testSpeakerQueueLifecycle() {
   reused->ready = true;
   {
     std::lock_guard<std::mutex> lock(registryMutex);
+    adoptSlotOwner(5, *reused);
     registry[5] = reused;
   }
+  require(DualSenseHaptics::speakerOwner(5) == oldOwner, "transport change retains the stream's slot binding");
+  DualSenseHaptics::receiveSpeaker(5, oldOwner, 9, 20, 480, 0, samples.data(), 240);
   DualSenseHaptics::receiveSpeaker(5, oldOwner, 10, 1, 240, 0, samples.data(), 240);
   require(reused->speakerQueue.empty(),
-          "reused client slot rejects a delayed prior generation");
+          "reconnected slot rejects older generations and already delivered packets");
+  DualSenseHaptics::receiveSpeaker(5, oldOwner, 10, 2, 480, 0, samples.data(), 240);
+  require(reused->speakerQueue.size() == 1 && reused->speakerQueue.front().sequence == 2,
+          "host can keep sending the original generation after a transport change");
   DualSenseHaptics::receiveSpeaker(
       5, reused->speakerOwnerToken, 11, 0, 0, ML_SPEAKER_PCM_FLAG_DISCONTINUITY, samples.data(), 240);
   require(reused->speakerQueue.size() == 1 &&
@@ -333,11 +344,14 @@ static void testSpeakerOwnerIdentity() {
   };
   DualSenseHaptics::resetSpeakerGenerationFloor();
   auto first = std::make_shared<TestBackend>();
+  adoptSlotOwner(7, *first);
   registry[7] = first;
   const auto retiredOwner = first->speakerOwnerToken.load();
   // No packet has ever arrived: the generation floor is still zero.
   DualSenseHaptics::detach(7);
+  DualSenseHaptics::resetSpeakerGenerationFloor();
   auto replacement = std::make_shared<TestBackend>();
+  adoptSlotOwner(7, *replacement);
   registry[7] = replacement;
   std::array<uint8_t, 960> samples{};
   DualSenseHaptics::receiveSpeaker(7, retiredOwner, 10, 0, 0,
@@ -346,7 +360,7 @@ static void testSpeakerOwnerIdentity() {
       ML_SPEAKER_PCM_FLAG_DISCONTINUITY, samples.data(), 240);
   require(replacement->speakerQueue.empty(), "unseen delayed and unknown owners fail closed before first delivery");
   const auto currentOwner = replacement->speakerOwnerToken.load();
-  require(currentOwner != retiredOwner, "slot reuse changes incarnation");
+  require(currentOwner != retiredOwner, "new stream rotates detached slot's owner");
   DualSenseHaptics::receiveSpeaker(7, currentOwner, 10, 0, 0,
       ML_SPEAKER_PCM_FLAG_DISCONTINUITY, samples.data(), 240);
   require(replacement->speakerQueue.size() == 1, "current owner first packet is accepted without quarantine");
@@ -506,7 +520,92 @@ void testUsbWorkerRouting() {
 }
 #endif
 
+static void testBluetoothBurst() {
+    const auto tick = Clock::now();
+    require(nextReportDeadline(tick, tick + 4 * period) == tick + period,
+            "a late wake preserves report cadence through four missed ticks");
+    require(nextReportDeadline(tick, tick + 5 * period) == tick + 6 * period,
+            "a longer stall resynchronizes without a report burst");
+    std::array<uint8_t, 960> pcm{}, older{};
+    for (unsigned i = 0; i < 240; ++i) {
+        MlHapticsWrite16(pcm.data() + i * 4, 12000);
+        MlHapticsWrite16(older.data() + i * 4 + 2, 12000);
+    }
+    {
+        Playback probe;
+        probe.converter = SDL_NewAudioStream(AUDIO_S16LSB, 2, 48000, AUDIO_S8, 2, SAXENSE_RATE);
+        require(probe.converter != nullptr, "priming resampler");
+        HapticsBuffer buffer{probe.converter};
+        Chunk chunk{};
+        chunk.frames = 240;
+        chunk.nonzero = true;
+        chunk.received = tick;
+        std::copy(pcm.begin(), pcm.end(), chunk.pcm.begin());
+        uint8_t samples[SAXENSE_PCM_BYTES]{};
+        for (unsigned i = 0; i < 12; ++i) require(buffer.put(chunk), "prebuffer input");
+        require(buffer.render(tick, samples) && !buffer.primed &&
+                std::all_of(samples, samples + sizeof(samples), [](uint8_t v) { return !v; }),
+                "60 ms of continuous input waits for six reports");
+        require(buffer.put(chunk) && buffer.render(tick, samples) && buffer.primed &&
+                std::any_of(samples, samples + sizeof(samples), [](uint8_t v) { return v != 0; }),
+                "65 ms of continuous input starts playback");
+    }
+    for (unsigned packets : {4u, 34u, 35u}) {
+        Reports recorded;
+        Playback playback;
+        playback.output = std::make_unique<RecordingOutput>(recorded);
+        playback.converter = SDL_NewAudioStream(AUDIO_S16LSB, 2, 48000, AUDIO_S8, 2, SAXENSE_RATE);
+        require(playback.converter != nullptr, "burst resampler");
+        // One delivery, followed by no more packets. The 170 ms burst fits
+        // sixteen reports, while one more packet should trim it to eight.
+        for (unsigned i = 0; i < packets; ++i)
+            playback.receive(i, packets == 35 && i < 10 ? older.data() : pcm.data(), 240);
+        playback.worker = std::thread([&] { playback.run(); });
+        const auto timeout = Clock::now() + std::chrono::seconds(1);
+        while (playback.playing() && Clock::now() < timeout)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        require(!playback.playing(), "burst drains and releases rumble");
+        unsigned rendered = 0;
+        uint8_t report[SAXENSE_REPORT_BYTES];
+        while (recorded.pop(report)) {
+            if (std::any_of(report + 13, report + 77, [](uint8_t v) { return v != 0; })) ++rendered;
+            for (unsigned i = 14; i < 77; i += 2)
+                require(report[i] == 0, "oldest right-channel samples are trimmed first");
+        }
+        if (packets == 4) require(rendered != 0, "short effect below priming threshold still plays");
+        if (packets == 34) require(rendered >= 15 && rendered <= 16, "170 ms burst survives ingress and idle timeout");
+        if (packets == 35) require(rendered == 8, "overflow trims the oldest excess to eight reports");
+    }
+}
+
 #if defined(__linux__) || defined(_WIN32)
+static void testBluetoothSpeakerHold() {
+    using namespace std::chrono_literals;
+    BluetoothSpeakerBuffer buffer;
+    BluetoothSpeakerBuffer::Samples samples;
+    const auto start = Clock::now();
+    SpeakerChunk chunk{};
+    chunk.frames = 240;
+    chunk.received = start;
+    MlSpeakerWrite16(chunk.pcm.data(), 12000);
+    buffer.put(chunk, start);
+    require(buffer.render(start, samples) && samples[0] == 0,
+            "speaker format starts with silence while priming");
+    require(buffer.render(start + 30ms, samples) && samples[0] == 12000,
+            "short speaker sounds play at the priming timeout");
+    require(buffer.render(start + 500ms, samples) && samples[0] == 0,
+            "speaker format stays active through silent gaps");
+    chunk.received = start + 1s;
+    buffer.put(chunk, chunk.received);
+    require(buffer.render(start + 1s, samples) && samples[0] == 0,
+            "an underrun restarts the priming timeout");
+    require(buffer.render(start + 1030ms, samples) && samples[0] == 12000,
+            "re-primed audio resumes in the same format");
+    require(buffer.render(start + 4s, samples) && samples[0] == 0 &&
+            !buffer.render(start + 4001ms, samples),
+            "speaker hold expires three seconds after the latest sound");
+}
+
 static void testBluetoothSpeakerAndHaptics() {
     {
         Playback probe;
@@ -538,6 +637,34 @@ static void testBluetoothSpeakerAndHaptics() {
         require(probe.speakerQueue.size() == 1 &&
                 (probe.speakerQueue.front().flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY),
                 "long silent sample gap reaches the pending prebuffer as a boundary");
+
+        std::array<uint8_t, 960> tone{};
+        MlSpeakerWrite16(tone.data(), 16000);
+        MlSpeakerWrite16(tone.data() + 2, uint16_t(-8000));
+        probe.receiveSpeaker(owner, 3, 0, 0, 0, tone.data(), 240);
+        probe.receiveSpeaker(owner, 3, 5, 1200, 0, silent.data(), 240);
+        uint64_t position = 240;
+        for (size_t i = 1; i + 1 < probe.speakerQueue.size(); ++i) {
+            const auto& fill = probe.speakerQueue[i];
+            require(fill.samplePosition == position && !fill.flags, "gap samples are contiguous");
+            for (unsigned f = 0; f < fill.frames; ++f, ++position) {
+                if (position % 240) continue;
+                const auto repeat = position / 240;
+                require(repeat <= 4 && MlSpeakerRead16(fill.pcm.data() + f * 4) == (16000 >> repeat) &&
+                        int16_t(MlSpeakerRead16(fill.pcm.data() + f * 4 + 2)) == -(8000 >> repeat),
+                        "each missing block halves both speaker channels");
+            }
+        }
+        require(position == 1200 && probe.speakerQueue.back().samplePosition == position,
+                "20 ms gap fills four missing blocks");
+        probe.receiveSpeaker(owner, 3, 6, 1680, ML_SPEAKER_PCM_FLAG_DISCONTINUITY, tone.data(), 240);
+        require(probe.speakerQueue.size() == 1, "explicit boundary overrides short-gap concealment");
+        probe.speakerQueue.clear();
+        probe.speakerMode = false;
+        probe.receiveSpeaker(owner, 3, 7, 1920, 0, silent.data(), 240);
+        probe.receiveSpeaker(owner, 3, 9, 2400, 0, tone.data(), 240);
+        require(probe.speakerQueue.size() == 1 && probe.speakerQueue.front().samplePosition == 2400,
+                "idle silence invalidates the previous concealment block");
     }
     struct MixedOutput final : DualSenseHidOutput {
         std::mutex mutex;
@@ -650,7 +777,17 @@ int main(int argc, char** argv) {
             return 0;
         }
         testAdmission();
+#ifdef HAVE_DUALSENSE_ALSA
+        std::istringstream bluetooth("DRIVER=playstation\nHID_ID=0005:0000054C:00000CE6\n");
+        std::istringstream usb("HID_ID=0003:0000054C:00000CE6\n");
+        std::istringstream malformed("HID_ID=00050:0000054C:00000CE6\n");
+        std::istringstream missing;
+        require(bluetoothHidId(bluetooth) && !bluetoothHidId(usb) && !bluetoothHidId(malformed) &&
+                !bluetoothHidId(missing), "only an exact Bluetooth HID bus overrides the SDL USB GUID");
+#endif
+        testBluetoothBurst();
 #if defined(__linux__) || defined(_WIN32)
+        testBluetoothSpeakerHold();
         testBluetoothSpeakerAndHaptics();
 #endif
 #if defined(_WIN32) || defined(HAVE_DUALSENSE_ALSA)
@@ -771,7 +908,7 @@ int main(int argc, char** argv) {
         { std::lock_guard<std::mutex> lock(playback->mutex); playback->stopped = false; }
         MlHapticsWrite16(wave.data(), 1);
         for (unsigned i = 0; i < 1000; ++i) DualSenseHaptics::receive(0, 164 + i, wave.data(), 240);
-        require(playback->queue.size() <= 8 && playback->queue.back().sequence == 1163, "bounded backlog");
+        require(playback->queue.size() == bluetoothQueueLimit && playback->queue.back().sequence == 1163, "bounded backlog");
         DualSenseHaptics::detach(0);
         DualSenseHaptics::receive(0, 1001, wave.data(), 240); // harmless after removal
         playback.reset();
