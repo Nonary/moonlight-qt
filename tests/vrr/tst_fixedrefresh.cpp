@@ -584,6 +584,50 @@ void testDxgiCutoffHold()
           next.targetUs, next.cutoffUs, next.plannedUs, next.shownUs);
 }
 
+void testDxgiLeadRecovery(int sourceHz, uint64_t phaseUs, uint64_t delayUs)
+{
+    // One delayed decode misses a refresh. The next source frame is too
+    // far away to replace it, but there is a free refresh between frames
+    // once the timing history allows the worker to shed the extra lead.
+    const Policy paced{"DXGI double refresh recovery", true, true, true};
+    std::vector<FrameResult> results;
+    const auto outcome = run(paced, 1, Queue::Fifo, phaseUs, [delayUs](size_t i, Rng&) {
+        return Input{i == 180 ? delayUs : 0};
+    }, 1800, 150, sourceHz, sourceHz * 2, &results);
+    const auto& late = results[180];
+    const auto& last = results.back();
+    check(late.submissionUs && late.submissionUs <= late.cutoffUs &&
+          std::llabs(int64_t(late.shownUs) - int64_t(late.plannedUs)) < 100,
+          paced.name, "make the first available refresh after a delayed decode",
+          "%d FPS, submitted %" PRIu64 ", cutoff %" PRIu64, sourceHz, late.submissionUs, late.cutoffUs);
+    check(outcome.events == 2 && outcome.dropped == 0 && last.shownUs == last.decodedUs + phaseUs,
+          paced.name, "recover the original phase with one long and one short interval and no drops",
+          "%d FPS, %.0f uneven intervals, %.0f drops, final delay %" PRIu64,
+          sourceHz, outcome.events, outcome.dropped, last.shownUs - last.decodedUs);
+}
+
+void testHighRefreshCutoff()
+{
+    // At 400 Hz the half-period limit puts the planning cutoff closer to
+    // the refresh than the default 2 ms prior, even without matched reports.
+    Vrr13::RefreshSlots slots;
+    Vrr13::RefreshSlots::Config config;
+    config.periodUs = 2500;
+    config.nominalRefreshHz = 400;
+    slots.configure(config);
+    for (size_t i = 0; i < Vrr13::RefreshSlots::GridSamplesRequired; ++i)
+        slots.observeRefresh(1000000 + i * config.periodUs);
+
+    const uint64_t ready = 1100000 - 2000;
+    const auto first = slots.plan(ready, ready, ready, 0, false, 10000);
+    const auto submitted = first.cutoffUs - config.guardUs;
+    const auto shown = slots.observeSubmission(true, submitted, ready, submitted);
+    const auto next = slots.plan(ready + 10000, ready + 10000, ready + 10000, 1, false, 10000);
+    check(shown == first.refreshUs && next.refreshUs == shown + 10000,
+          "100-on-400", "a submission before the planning cutoff must not slip the next frame",
+          "planned interval %" PRIu64, next.refreshUs - shown);
+}
+
 void testMatchedCutoffFeedback(bool missed)
 {
     Vrr13::RefreshSlots slots;
@@ -803,12 +847,19 @@ int main(int argc, char** argv)
         }},
         {"standing-lead", testConsecutiveHalfRefreshCadence},
         {"early-frame", [] { testConsecutiveFrames(true); }},
-        {"early-handoff", [] { testConsecutiveFrames(true, 600); }},
+        // The early frame waits for the preceding refresh plus the 250 us
+        // guard. A 6.2 ms handoff then leaves about 1.9 ms until scanout.
+        {"early-handoff", [] { testConsecutiveFrames(true, 6200); }},
         {"healthy-control", [] { testConsecutiveFrames(false); }},
         {"source-gap", [] { testReturnAfterSourceGap(); }},
         {"extended-source-gap", [] { testReturnAfterSourceGap(true); }},
         {"dxgi-source-gap", [] { testReturnAfterSourceGap(true, true); }},
         {"dxgi-cutoff-hold", testDxgiCutoffHold},
+        {"high-refresh-cutoff", testHighRefreshCutoff},
+        {"dxgi-lead-recovery", [] {
+            testDxgiLeadRecovery(30, 4300, 9000);
+            testDxgiLeadRecovery(60, 4000, 5000);
+        }},
         {"dxgi-60hz", [] { testLongIntegralCadence(60, 60, 9000, 60000, true); }},
         {"dxgi-discontinuity", [] {
             testDxgiRecurringDiscontinuity(false);

@@ -1352,8 +1352,9 @@ intermediate revisions (4–6).
   phase still governs whether the next frame is late. A source discontinuity
   starts a new phase. Without Frame Pacing the worker submits when ready.
 - The controller keeps a conservative estimate of the occupied refresh for
-  the hold. It estimates cadence from submission time using a tighter cutoff
-  and can correct it with a matched report for the latest submission. When
+  the hold. The cadence estimate uses a cutoff no earlier than the planning
+  cutoff, even when half a refresh is shorter than the 2 ms prior. A matched
+  report for the latest submission can correct both estimates. When
   the estimates differ, the next planned refresh must still follow the
   occupied refresh so the worker can submit before the planned cutoff.
   DXGI refresh references keep the slot times aligned with the learned grid
@@ -1362,12 +1363,14 @@ intermediate revisions (4–6).
 - A late frame lands on a later refresh. The frames after it then carry a whole
   refresh of standing lead. That lead is kept while frames that needed it, the
   handoff after any hold included, exceed half the timing target's allowance
-  over the score history; otherwise one frame is dropped for its successor,
-  which takes that refresh. A late frame whose successor can make its refresh
-  is likewise dropped instead of creating lead, as a mailbox would. No release
-  happens within two seconds of a frame that needed lead or before two seconds
-  of evidence, so a phase near a cutoff does not trade one refresh for
-  repeated misses.
+  over the score history. No release happens within two seconds of a frame
+  that needed lead or before two seconds of evidence.
+- When the fitted source interval rounds to one refresh, a ready successor
+  can replace the current frame to release lead or take a late frame's slot.
+  At slower rates, waiting for the successor can cost another refresh. The
+  worker submits a late frame at the first opportunity and releases sustained
+  lead by moving a subsequent frame one refresh earlier when that slot is
+  free and reachable.
 - The decision's original target is the planned refresh's cutoff, so HUD
   lateness means a frame missed its refresh. Its playout delay reports the
   standing lead, which also extends the stale-frame horizon.

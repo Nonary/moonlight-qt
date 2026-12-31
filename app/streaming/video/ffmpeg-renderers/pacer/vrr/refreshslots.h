@@ -22,8 +22,9 @@ namespace Vrr13 {
 // otherwise submitted as soon as it is ready. A late frame lands on a later
 // refresh, which is a whole refresh of standing lead for the frames that
 // follow. That lead is kept while the frames' own readiness shows that one
-// refresh earlier would miss more often than the timing target allows, and is
-// released by dropping one frame once it would not.
+// refresh earlier would miss more often than the timing target allows. When
+// lead is no longer needed, slower streams can use an earlier free refresh.
+// At one frame per refresh, a ready successor can replace the current frame.
 class RefreshSlots {
 public:
     static constexpr uint64_t DefaultCutoffLeadUs = 2000;
@@ -299,6 +300,7 @@ public:
             const uint64_t nextFree = m_LastShownUs + period;
             const uint64_t firstAvailable = std::max(nextFree, p.earliestRefreshUs);
             const bool singleRefreshCadence = sourcePeriodUs && sourcePeriodUs < period + period / 2;
+            const bool multiRefreshCadence = reconcileOccupancy && sourcePeriodUs && !singleRefreshCadence;
             p.holdUntilUs = m_LastShownUs + m_Config.guardUs;
             // Near the cutoff the cadence estimate can precede the occupied
             // slot by one refresh. Its successor must have a reachable
@@ -338,11 +340,21 @@ public:
             if (p.earliestRefreshUs <= cadence + period / 4) {
                 p.refreshUs = std::max(cadence, p.earliestRefreshUs);
                 p.standingUs = p.refreshUs - p.earliestRefreshUs;
-                // One refresh of lead nobody needs: drop this frame and let
-                // its successor take this refresh.
                 if (!unsettledSource && p.standingUs + period / 4 >= period && canRelease(nowUs)) {
-                    p.release = Release::Lead;
-                    p.replacementWaitUs = std::min<uint64_t>(p.standingUs + period / 4, 20000);
+                    if (multiRefreshCadence) {
+                        // The next frame can be several refreshes away. Shed
+                        // sustained lead into a free slot instead of waiting
+                        // for a replacement and missing this frame's cutoff.
+                        if (sequenceLead && p.refreshUs >= firstAvailable + period) {
+                            p.refreshUs -= period;
+                            p.standingUs -= period;
+                            p.holdUntilUs = p.refreshUs - period + m_Config.guardUs;
+                        }
+                    }
+                    else {
+                        p.release = Release::Lead;
+                        p.replacementWaitUs = std::min<uint64_t>(p.standingUs + period / 4, 20000);
+                    }
                 }
             }
             else {
@@ -357,7 +369,7 @@ public:
                     // survivor. The intervening refresh was left free.
                     p.leadZeroRefreshUs = lateCadence;
                 }
-                else if (canRelease(nowUs)) {
+                else if (!multiRefreshCadence && canRelease(nowUs)) {
                     p.release = Release::Late;
                     p.replacementWaitUs = std::min<uint64_t>(period, 20000);
                 }
@@ -390,7 +402,8 @@ public:
         }
         const uint64_t period = periodUs();
         const bool reconcileOccupancy = m_Config.cadencePolicy == CadencePolicy::ConfirmedOccupancy;
-        uint64_t shown = std::max(p.refreshUs, refreshForSubmission(submissionUs));
+        const uint64_t cutoffLead = cutoffLeadUs();
+        uint64_t shown = std::max(p.refreshUs, refreshAtOrAfter(submissionUs + cutoffLead));
         if (m_HaveShown) shown = std::max(shown, m_LastShownUs + period);
         const bool missed = shown > p.refreshUs + period / 2;
         if (missed) ++m_Stats.slips;
@@ -399,7 +412,7 @@ public:
         const uint64_t heldUntil = std::max(readyUs, p.holdUntilUs);
         const uint64_t handoffUs = submissionUs > heldUntil ? submissionUs - heldUntil : 0;
         const uint64_t unheldUs = readyUs ? readyUs + handoffUs : submissionUs;
-        const bool needed = unheldUs + m_Config.guardUs > p.leadZeroRefreshUs - cutoffLeadUs();
+        const bool needed = unheldUs + m_Config.guardUs > p.leadZeroRefreshUs - cutoffLead;
         record(atUs, missed, needed);
         m_LastShownUs = shown;
         m_LastShownSourceUs = p.sourceUs;
@@ -410,7 +423,10 @@ public:
             // the fractional steps from the submission's refresh, including
             // a slip only when it crosses the tighter occupancy cutoff.
             if (reconcileOccupancy) {
-                m_LastCadenceUs = refreshAtOrAfter(submissionUs + occupancyCutoffLeadUs());
+                // At high refresh rates the half-period planning limit can
+                // be shorter than even the reduced occupancy prior.
+                const auto occupancyLead = std::min(cutoffLead, occupancyCutoffLeadUs());
+                m_LastCadenceUs = refreshAtOrAfter(submissionUs + occupancyLead);
             }
             else {
                 m_LastCadenceUs = std::max(p.refreshUs, refreshAfter(submissionUs));
