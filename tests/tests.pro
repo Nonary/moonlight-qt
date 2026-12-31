@@ -13,6 +13,7 @@ contains(CONFIG, tests) {
     SUBDIRS += vrr
     SUBDIRS += haptics
     SUBDIRS += steamcontroller
+    SUBDIRS += steamdeckmotion
     SUBDIRS += pyrowave
     toleranceInput.file = $$PWD/input/tolerance.pro
     SUBDIRS += toleranceInput

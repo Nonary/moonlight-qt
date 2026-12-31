@@ -214,6 +214,8 @@ SOURCES += \
     streaming/input/steamcontroller/steamcontrollerlink.cpp \
     streaming/input/steamcontroller/steamcontrollerhost.cpp \
     streaming/input/steamcontroller/steamcontrollersdl.cpp \
+    streaming/input/steamdeck/steamdeckmotion.cpp \
+    streaming/input/steamdeck/steamdecksdl.cpp \
     streaming/input/input.cpp \
     streaming/input/keyboard.cpp \
     streaming/input/mouse.cpp \
@@ -251,6 +253,8 @@ HEADERS += \
     streaming/input/rumbleroute.h \
     streaming/input/steamcontroller/steamcontrollerhost.h \
     streaming/input/steamcontroller/steamcontrollersdl.h \
+    streaming/input/steamdeck/steamdeckmotion.h \
+    streaming/input/steamdeck/steamdecksdl.h \
     streaming/input/gamepadstickmerge.h \
     streaming/input/dualsensetriggers.h \
     ../third-party/saxense/packet.h \

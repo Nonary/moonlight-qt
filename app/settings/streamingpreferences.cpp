@@ -73,6 +73,10 @@
 #define SER_CAPTURESYSKEYS "capturesyskeys"
 #define SER_STEAMCONTROLLERDRIVER "steamcontrollerdriver"
 #define SER_STEAMCONTROLLERMOTION "steamcontrollermotion"
+#define SER_STEAMDECKKEEPIMUON "steamdeckkeepimuon"
+#define SER_STEAMDECKMOTION "steamdeckmotion"
+#define SER_STEAMDECKEXTRAS "steamdeckextras"
+#define SER_STEAMDECKHAPTICS "steamdeckhaptics"
 #define SER_STEAMCONTROLLERSPLITPADS "steamcontrollersplitpads"
 #define SER_STEAMCONTROLLERGRIPS "steamcontrollergrips"
 #define SER_STEAMCONTROLLERRUMBLEHOLD "steamcontrollerrumblehold"
@@ -264,6 +268,18 @@ void StreamingPreferences::reload()
                                                          static_cast<int>(CaptureSysKeysMode::CSK_OFF)).toInt());
     steamControllerDriver = settings.value(SER_STEAMCONTROLLERDRIVER, true).toBool();
     steamControllerMotion = settings.value(SER_STEAMCONTROLLERMOTION, true).toBool();
+    // Off by default: a Deck pad with motion makes Sunshine-family hosts pick a DualShock 4 or
+    // DualSense instead of an Xbox controller, which changes the button prompts in games.
+    steamDeckMotion = settings.value(SER_STEAMDECKMOTION, false).toBool();
+    // Off by default: the Steam Input layout keeps the Deck's gyro on with an always-on gyro binding;
+    // this is the fallback for when it does not.
+    steamDeckKeepImuOn = settings.value(SER_STEAMDECKKEEPIMUON, false).toBool();
+    // Off by default: the host gets a Steam Controller (or a touchpad pad), and the Deck's Steam
+    // Input layout must leave the grips and trackpads unbound for the shortcut.
+    steamDeckExtras = settings.value(SER_STEAMDECKEXTRAS, false).toBool();
+    // Off by default: the Deck then takes Steam's haptic reports from a Vibepollo host, rumble included,
+    // and Moonlight writes them to the Deck's controller. Needs the extras.
+    steamDeckHaptics = settings.value(SER_STEAMDECKHAPTICS, false).toBool();
     steamControllerSplitPads = settings.value(SER_STEAMCONTROLLERSPLITPADS, true).toBool();
     steamControllerGrips = static_cast<SteamControllerGrips>(settings.value(SER_STEAMCONTROLLERGRIPS,
                                                              static_cast<int>(SteamControllerGrips::SCG_PADDLES)).toInt());
@@ -530,6 +546,10 @@ void StreamingPreferences::save()
     settings.setValue(SER_KEEPAWAKE, keepAwake);
     settings.setValue(SER_STEAMCONTROLLERDRIVER, steamControllerDriver);
     settings.setValue(SER_STEAMCONTROLLERMOTION, steamControllerMotion);
+    settings.setValue(SER_STEAMDECKKEEPIMUON, steamDeckKeepImuOn);
+    settings.setValue(SER_STEAMDECKMOTION, steamDeckMotion);
+    settings.setValue(SER_STEAMDECKEXTRAS, steamDeckExtras);
+    settings.setValue(SER_STEAMDECKHAPTICS, steamDeckHaptics);
     settings.setValue(SER_STEAMCONTROLLERSPLITPADS, steamControllerSplitPads);
     settings.setValue(SER_STEAMCONTROLLERGRIPS, static_cast<int>(steamControllerGrips));
     settings.setValue(SER_STEAMCONTROLLERRUMBLEHOLD, steamControllerRumbleHold);
