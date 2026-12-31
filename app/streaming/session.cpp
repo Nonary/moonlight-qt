@@ -910,7 +910,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
     m_StreamConfig.height = m_RequestedVideo.resolution.height();
 
     int x, y, width, height;
-    getWindowDimensions(x, y, width, height);
+    const int selectedDisplay = getWindowDimensions(x, y, width, height);
 
     // Create a hidden window to use for decoder initialization tests
     SDL_Window* testWindow = StreamUtils::createTestWindow();
@@ -928,8 +928,20 @@ bool Session::initialize(QQuickWindow* qtWindow)
     // the wrong panel's refresh.
     SDL_SetWindowPosition(testWindow, x, y);
 
-    qInfo() << "Server GPU:" << m_Computer->gpuModel;
-    qInfo() << "Server GFE version:" << m_Computer->gfeVersion;
+    // A hidden window can stay on the primary display despite a move request.
+    // Keep presentation policy unchanged, but omit the peak if that happens.
+    m_HdrProbeScreen.clear();
+    m_HdrProbeDisplay = -1;
+    if (m_RequestedVideo.hdr && qtWindow && SDL_GetWindowDisplayIndex(testWindow) == selectedDisplay) {
+        m_HdrProbeScreen = qtWindow->screen();
+        m_HdrProbeDisplay = selectedDisplay;
+    }
+
+    // Keep codec checks and launch warnings consistent while polling continues.
+    // Never hold the live host lock across decoder probes or UI callbacks.
+    const auto host = m_Computer->snapshot();
+    qInfo() << "Server GPU:" << host.gpuModel;
+    qInfo() << "Server GFE version:" << host.gfeVersion;
 
     LiInitializeVideoCallbacks(&m_VideoCallbacks);
     m_VideoCallbacks.setup = drSetup;
@@ -1125,7 +1137,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
             // the number of reference frames, so we have to fixup the SPS
             // to allow decoding via VideoToolbox on macOS. Since we don't
             // have fixup code for HEVC, just avoid it if GFE is too old.
-            QVector<int> gfeVersion = NvHTTP::parseQuad(m_Computer->gfeVersion);
+            QVector<int> gfeVersion = NvHTTP::parseQuad(host.gfeVersion);
             if (gfeVersion.isEmpty() || // Very old versions don't have GfeVersion at all
                     gfeVersion[0] < 3 ||
                     (gfeVersion[0] == 3 && gfeVersion[1] < 11)) {
@@ -1242,7 +1254,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
     // Snapshot an alternative codec before force-AV1 validation removes it.
     // Match HDR/chroma and require hardware decoding at this stream size.
     m_HevcPacingAlternative = (m_SupportedVideoFormats & VIDEO_FORMAT_MASK_AV1) &&
-        m_Computer->maxLumaPixelsHEVC != 0 &&
+        host.maxLumaPixelsHEVC != 0 &&
         getDecoderAvailability(testWindow, m_Preferences->videoDecoderSelection,
             m_Preferences->enableYUV444 ?
                 (m_RequestedVideo.hdr ? VIDEO_FORMAT_H265_REXT10_444 : VIDEO_FORMAT_H265_REXT8_444) :
@@ -1251,7 +1263,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
 
     // Check for validation errors/warnings and emit
     // signals for them, if appropriate
-    bool ret = validateLaunch(testWindow);
+    bool ret = validateLaunch(testWindow, host);
 
     if (ret) {
         // Video format is now locked in
@@ -1281,24 +1293,20 @@ void Session::emitLaunchWarning(QString text)
     }
 }
 
-void Session::applyAutoPyroWaveBitrate(int packetSize)
+void Session::applyAutoPyroWaveBitrate(const NvComputer& host, int packetSize)
 {
     if (!m_Preferences->autoAdjustBitrate || m_RequestedVideo.bitrateOverridden) return;
-    pyrowave::bandwidth::transport_t transport;
-    {
-        QReadLocker lock(&m_Computer->lock);
-        transport = m_Computer->pyrowaveTransport;
-    }
+    auto transport = host.pyrowaveTransport;
     if (packetSize > 0) transport.packetsize = packetSize;
     m_StreamConfig.bitrate = PyroWaveCalibration::defaultWireKbps(
         m_StreamConfig.width, m_StreamConfig.height, m_StreamConfig.fps,
         m_Preferences->enableYUV444, m_RequestedVideo.hdr, transport);
 }
 
-bool Session::validateLaunch(SDL_Window* testWindow)
+bool Session::validateLaunch(SDL_Window* testWindow, const NvComputer& host)
 {
-    if (!m_Computer->isSupportedServerVersion) {
-        emit displayLaunchError(tr("The version of GeForce Experience on %1 is not supported by this build of Moonlight. You must update Moonlight to stream from %1.").arg(m_Computer->name));
+    if (!host.isSupportedServerVersion) {
+        emit displayLaunchError(tr("The version of GeForce Experience on %1 is not supported by this build of Moonlight. You must update Moonlight to stream from %1.").arg(host.name));
         return false;
     }
 
@@ -1338,7 +1346,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
     }
 
     if (m_SupportedVideoFormats & VIDEO_FORMAT_MASK_PYROWAVE) {
-        if (!(m_Computer->serverCodecModeSupport & SCM_PYROWAVE)) {
+        if (!(host.serverCodecModeSupport & SCM_PYROWAVE)) {
             emitLaunchWarning(tr("Your host PC doesn't support PyroWave. Using a standard video codec instead."));
             m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_PYROWAVE);
         }
@@ -1353,14 +1361,14 @@ bool Session::validateLaunch(SDL_Window* testWindow)
         }
         else {
             // Warn before launch using the configured packet size (LAN default if unset).
-            applyAutoPyroWaveBitrate(m_Preferences->packetSize);
-            const int hostLinkMbps = int(m_Computer->pyrowaveHostLinkMbps);
+            applyAutoPyroWaveBitrate(host, m_Preferences->packetSize);
+            const int hostLinkMbps = int(host.pyrowaveHostLinkMbps);
             if (hostLinkMbps > 0 && m_StreamConfig.bitrate > hostLinkMbps * 1000) {
                 emitLaunchWarning(tr("PyroWave is set to %1 Mbps, but the host's %2 Mbps wired link carries at most %3 Mbps including FEC and headers. Lower the bitrate or run calibration.")
                                   .arg(m_StreamConfig.bitrate / 1000).arg(hostLinkMbps).arg(hostLinkMbps));
             }
             const int clientLinkMbps = NetworkBuffers::routedWiredLinkMbps(
-                QHostAddress(m_Computer->activeAddress.address()));
+                QHostAddress(host.activeAddress.address()));
             if (clientLinkMbps > 0 && m_StreamConfig.bitrate > clientLinkMbps * 1000) {
                 emitLaunchWarning(tr("PyroWave is set to %1 Mbps, but this PC's %2 Mbps wired link carries at most %3 Mbps including FEC and headers. Lower the bitrate or run calibration.")
                                   .arg(m_StreamConfig.bitrate / 1000).arg(clientLinkMbps).arg(clientLinkMbps));
@@ -1375,7 +1383,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
     }
 
     if (m_SupportedVideoFormats & VIDEO_FORMAT_MASK_AV1) {
-        if (m_SupportedVideoFormats.maskByServerCodecModes(m_Computer->serverCodecModeSupport & SCM_MASK_AV1) == 0) {
+        if (m_SupportedVideoFormats.maskByServerCodecModes(host.serverCodecModeSupport & SCM_MASK_AV1) == 0) {
             if (m_Preferences->videoCodecConfig == StreamingPreferences::VCC_FORCE_AV1) {
                 emitLaunchWarning(tr("Your host software or GPU doesn't support encoding AV1."));
             }
@@ -1405,7 +1413,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
     }
 
     if (m_SupportedVideoFormats & VIDEO_FORMAT_MASK_H265) {
-        if (m_Computer->maxLumaPixelsHEVC == 0) {
+        if (host.maxLumaPixelsHEVC == 0) {
             if (m_Preferences->videoCodecConfig == StreamingPreferences::VCC_FORCE_HEVC) {
                 emitLaunchWarning(tr("Your host PC doesn't support encoding HEVC."));
             }
@@ -1447,7 +1455,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
             emitLaunchWarning(tr("Using software decoding due to your selection to force H.264 without GPU support. This may cause poor streaming performance."));
         }
         else {
-            if (m_Computer->maxLumaPixelsHEVC == 0 &&
+            if (host.maxLumaPixelsHEVC == 0 &&
                     getDecoderAvailability(testWindow,
                                            m_Preferences->videoDecoderSelection,
                                            VIDEO_FORMAT_H265,
@@ -1471,7 +1479,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
             emitLaunchWarning(tr("This PC's GPU doesn't support 10-bit HEVC or AV1 decoding for HDR streaming."));
         }
         // Check that the server GPU supports HDR
-        else if (m_SupportedVideoFormats.maskByServerCodecModes(m_Computer->serverCodecModeSupport & SCM_MASK_10BIT) == 0) {
+        else if (m_SupportedVideoFormats.maskByServerCodecModes(host.serverCodecModeSupport & SCM_MASK_10BIT) == 0) {
             emitLaunchWarning(tr("Your host PC doesn't support HDR streaming."));
             m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_10BIT);
         }
@@ -1479,7 +1487,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
             bool displayedHdrSoftwareDecodeWarning = false;
 
             // Check that the available HDR-capable codecs on the client and server are compatible
-            if (m_SupportedVideoFormats.maskByServerCodecModes(m_Computer->serverCodecModeSupport & SCM_AV1_MAIN10)) {
+            if (m_SupportedVideoFormats.maskByServerCodecModes(host.serverCodecModeSupport & SCM_AV1_MAIN10)) {
                 auto da = getDecoderAvailability(testWindow,
                                                  m_Preferences->videoDecoderSelection,
                                                  VIDEO_FORMAT_AV1_MAIN10,
@@ -1497,7 +1505,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
                     displayedHdrSoftwareDecodeWarning = true;
                 }
             }
-            if (m_SupportedVideoFormats.maskByServerCodecModes(m_Computer->serverCodecModeSupport & SCM_HEVC_MAIN10)) {
+            if (m_SupportedVideoFormats.maskByServerCodecModes(host.serverCodecModeSupport & SCM_HEVC_MAIN10)) {
                 auto da = getDecoderAvailability(testWindow,
                                                  m_Preferences->videoDecoderSelection,
                                                  VIDEO_FORMAT_H265_MAIN10,
@@ -1519,19 +1527,19 @@ bool Session::validateLaunch(SDL_Window* testWindow)
 
         // Check for compatibility between server and client codecs
         if ((m_SupportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) && // Ignore this check if we already failed one above
-            !(m_SupportedVideoFormats.maskByServerCodecModes(m_Computer->serverCodecModeSupport) & VIDEO_FORMAT_MASK_10BIT)) {
+            !(m_SupportedVideoFormats.maskByServerCodecModes(host.serverCodecModeSupport) & VIDEO_FORMAT_MASK_10BIT)) {
             emitLaunchWarning(tr("Your host PC and client PC don't support the same HDR video codecs."));
             m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_10BIT);
         }
     }
 
     if (m_Preferences->enableYUV444) {
-        if (!(m_Computer->serverCodecModeSupport & SCM_MASK_YUV444)) {
+        if (!(host.serverCodecModeSupport & SCM_MASK_YUV444)) {
             emitLaunchWarning(tr("Your host PC doesn't support YUV 4:4:4 streaming."));
             m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_YUV444);
         }
         else {
-            m_SupportedVideoFormats.removeByMask(~m_SupportedVideoFormats.maskByServerCodecModes(m_Computer->serverCodecModeSupport));
+            m_SupportedVideoFormats.removeByMask(~m_SupportedVideoFormats.maskByServerCodecModes(host.serverCodecModeSupport));
 
             if (!m_SupportedVideoFormats.isEmpty() &&
                 !(m_SupportedVideoFormats.front() & VIDEO_FORMAT_MASK_YUV444)) {
@@ -1564,7 +1572,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
 
     if (m_StreamConfig.width >= 3840) {
         // Only allow 4K on GFE 3.x+
-        if (m_Computer->gfeVersion.isEmpty() || m_Computer->gfeVersion.startsWith("2.")) {
+        if (host.gfeVersion.isEmpty() || host.gfeVersion.startsWith("2.")) {
             emitLaunchWarning(tr("GeForce Experience 3.0 or higher is required for 4K streaming."));
 
             m_StreamConfig.width = 1920;
@@ -1605,10 +1613,10 @@ bool Session::validateLaunch(SDL_Window* testWindow)
     //
     // However, if we aren't using Nvidia hosting software, don't assume anything about
     // encoding capabilities by using HEVC Main 10 support. It will likely be wrong.
-    if ((m_StreamConfig.width > 4096 || m_StreamConfig.height > 4096) && m_Computer->isNvidiaServerSoftware) {
+    if ((m_StreamConfig.width > 4096 || m_StreamConfig.height > 4096) && host.isNvidiaServerSoftware) {
         // Pascal added support for 8K HEVC encoding support. Maxwell 2 could encode HEVC but only up to 4K.
         // We can't directly identify Pascal, but we can look for HEVC Main10 which was added in the same generation.
-        if (m_Computer->maxLumaPixelsHEVC == 0 || !(m_Computer->serverCodecModeSupport & SCM_HEVC_MAIN10)) {
+        if (host.maxLumaPixelsHEVC == 0 || !(host.serverCodecModeSupport & SCM_HEVC_MAIN10)) {
             emit displayLaunchError(tr("Your host PC's GPU doesn't support streaming video resolutions over 4K."));
             return false;
         }
@@ -1721,7 +1729,6 @@ int Session::getWindowDimensions(int& x, int& y, int& width, int& height)
     // Create our window on the same display that Qt's UI
     // was being displayed on.
     else {
-        Q_ASSERT(m_QtWindow != nullptr);
         if (m_QtWindow != nullptr) {
             QScreen* screen = m_QtWindow->screen();
             if (screen != nullptr) {
@@ -2043,37 +2050,44 @@ void Session::notifyMouseEmulationMode(bool enabled)
 class AsyncConnectionStartThread : public QThread
 {
 public:
-    AsyncConnectionStartThread(Session* session) :
+    // The caller holds the host read lock while copying the launch state.
+    AsyncConnectionStartThread(Session* session, const NvComputer& host, const ClientHdrPeakReport& hdrReport) :
         QThread(nullptr),
-        m_Session(session)
+        m_Session(session),
+        m_Host(host),
+        m_HdrReport(hdrReport)
     {
         setObjectName("Async Conn Start");
     }
 
     void run() override
     {
-        m_Session->m_AsyncConnectionSuccess = m_Session->startConnectionAsync();
+        m_Session->m_AsyncConnectionSuccess = m_Session->startConnectionAsync(m_Host, m_HdrReport);
     }
 
     Session* m_Session;
+    const NvComputer m_Host;
+    const ClientHdrPeakReport m_HdrReport;
 };
 
 // Called in a non-main thread
-bool Session::startConnectionAsync()
+bool Session::startConnectionAsync(const NvComputer& host, const ClientHdrPeakReport& hdrReport)
 {
     m_HostLaunchWarning.clear();
-    // The UI should have ensured the old game was already quit
-    // if we decide to stream a different game.
-    Q_ASSERT(m_Computer->currentGameId == 0 ||
-             m_Computer->currentGameId == m_App.id);
+    // Another app may have started since the UI checked the running game.
+    // A resume would connect to that app using the selected game's settings.
+    if (host.currentGameId != 0 && host.currentGameId != m_App.id) {
+        emit displayLaunchError(tr("A different app is now running on the host. Select the app again to continue."));
+        return false;
+    }
 
     bool enableGameOptimizations;
-    if (m_Computer->isNvidiaServerSoftware) {
+    if (host.isNvidiaServerSoftware) {
         // GFE will set all settings to 720p60 if it doesn't recognize
         // the chosen resolution. Avoid that by disabling SOPS when it
         // is not streaming a supported resolution.
         enableGameOptimizations = false;
-        for (const NvDisplayMode &mode : std::as_const(m_Computer->displayModes)) {
+        for (const NvDisplayMode &mode : host.displayModes) {
             if (mode.width == m_StreamConfig.width &&
                     mode.height == m_StreamConfig.height) {
                 SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
@@ -2094,9 +2108,9 @@ bool Session::startConnectionAsync()
     LaunchWarning::Warning launchWarning;
 
     try {
-        NvHTTP http(m_Computer);
-        http.startApp(m_Computer->currentGameId != 0 ? "resume" : "launch",
-                      m_Computer->isNvidiaServerSoftware,
+        NvHTTP http(&host);
+        http.startApp(host.currentGameId != 0 ? "resume" : "launch",
+                      host.isNvidiaServerSoftware,
                       m_App.id, &m_StreamConfig,
                       enableGameOptimizations,
                       m_Preferences->playAudioOnHost,
@@ -2104,6 +2118,7 @@ bool Session::startConnectionAsync()
                       m_InputHandler->getAttachedPlayStationGamepadMask(),
                       !m_Preferences->multiController,
                       m_PresentationSettings.hostAdaptiveHint,
+                      hdrReport,
                       rtspSessionUrl,
                       launchWarning);
     } catch (const GfeHttpResponseException& e) {
@@ -2114,18 +2129,18 @@ bool Session::startConnectionAsync()
         return false;
     }
 
-    QByteArray hostnameStr = m_Computer->activeAddress.address().toUtf8();
-    QByteArray siAppVersion = m_Computer->appVersion.toUtf8();
+    QByteArray hostnameStr = host.activeAddress.address().toUtf8();
+    QByteArray siAppVersion = host.appVersion.toUtf8();
 
     SERVER_INFORMATION hostInfo;
     hostInfo.address = hostnameStr.data();
     hostInfo.serverInfoAppVersion = siAppVersion.data();
-    hostInfo.serverCodecModeSupport = m_Computer->serverCodecModeSupport;
+    hostInfo.serverCodecModeSupport = host.serverCodecModeSupport;
 
     // Older GFE versions didn't have this field
     QByteArray siGfeVersion;
-    if (!m_Computer->gfeVersion.isEmpty()) {
-        siGfeVersion = m_Computer->gfeVersion.toUtf8();
+    if (!host.gfeVersion.isEmpty()) {
+        siGfeVersion = host.gfeVersion.toUtf8();
     }
     if (!siGfeVersion.isEmpty()) {
         hostInfo.serverInfoGfeVersion = siGfeVersion.data();
@@ -2153,7 +2168,7 @@ bool Session::startConnectionAsync()
 
         // getActiveAddressReachability() does network I/O, so we only attempt to check
         // reachability if we've already contacted the PC successfully.
-        switch (m_Computer->getActiveAddressReachability()) {
+        switch (host.getActiveAddressReachability()) {
         case NvComputer::RI_LAN:
             // This address is on-link, so treat it as a local address
             // even if it's not in RFC 1918 space or it's an IPv6 address.
@@ -2221,9 +2236,9 @@ bool Session::startConnectionAsync()
 
     if (m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_PYROWAVE) {
         // Route selection above may have reduced the packet size since preflight.
-        applyAutoPyroWaveBitrate(m_StreamConfig.streamingRemotely == STREAM_CFG_AUTO ? 1024 : m_StreamConfig.packetSize);
+        applyAutoPyroWaveBitrate(host, m_StreamConfig.streamingRemotely == STREAM_CFG_AUTO ? 1024 : m_StreamConfig.packetSize);
         m_StreamConfig.pyrowaveLinkMbps = NetworkBuffers::routedWiredLinkMbps(
-            QHostAddress(m_Computer->activeAddress.address()));
+            QHostAddress(host.activeAddress.address()));
         // Calibration's loss-free frame pace. Hosts without support ignore it.
         m_StreamConfig.pyrowavePaceMbps = (std::max)(0, m_Preferences->pyroWavePaceMbps);
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "PyroWave pacing hints: link %d Mbps, calibrated pace %d Mbps",
@@ -2345,8 +2360,38 @@ void Session::start()
     // NB: m_InputHandler must be initialize before starting the connection.
     m_InputHandler = new SdlInputHandler(*m_Preferences, m_StreamConfig.width, m_StreamConfig.height);
 
+    ClientHdrPeakReport hdrReport;
+    AsyncConnectionStartThread* thread;
+    {
+        QReadLocker lock(&m_Computer->lock);
+        // Validation chose one format. A later poll may advertise a different
+        // set of 10-bit codecs while still supporting peak reports.
+        const int hdrFormat = m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT;
+        const auto canReport = [this, hdrFormat]() {
+            const int hostHdrModes = m_Computer->serverCodecModeSupport & SCM_MASK_10BIT;
+            return m_Computer->state == NvComputer::CS_ONLINE &&
+                   m_Computer->clientHdrPeakVersion == ClientHdrPeak::kVersion &&
+                   (m_SupportedVideoFormats.maskByServerCodecModes(hostHdrModes) & hdrFormat);
+        };
+        const auto probeStillSelected = [this]() {
+            return m_HdrProbeScreen && m_QtWindow && m_QtWindow->screen() == m_HdrProbeScreen.data();
+        };
+        if (m_RequestedVideo.hdr && hdrFormat && canReport() && probeStillSelected()) {
+            lock.unlock();
+            const auto peak = ClientHdrPeak::collect(m_HdrProbeScreen.data(), m_HdrProbeDisplay);
+            lock.relock();
+            // Polling can change the capability or endpoint during display I/O.
+            if (canReport() && probeStillSelected()) hdrReport = {m_Computer->clientHdrPeakVersion, peak};
+        }
+        thread = new AsyncConnectionStartThread(this, *m_Computer, hdrReport);
+    }
+    if (hdrReport.peak.calibratedNits || hdrReport.peak.edidNits) {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "HDR display peak report: calibrated=%d nits, EDID=%d nits",
+                    hdrReport.peak.calibratedNits, hdrReport.peak.edidNits);
+    }
+
     // Kick off the async connection thread then return to the caller to pump the event loop
-    auto thread = new AsyncConnectionStartThread(this);
     QObject::connect(thread, &QThread::finished, this, &Session::exec);
     QObject::connect(thread, &QThread::finished, thread, &QThread::deleteLater);
     thread->start();

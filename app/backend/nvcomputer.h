@@ -27,6 +27,9 @@ class NvComputer
 private:
     void sortAppList();
 
+    // Caller holds this host's write lock and has stable access to that.
+    bool updateLocked(const NvComputer& that);
+
     bool updateAppList(QVector<NvApp> newAppList);
 
     bool pendingQuit;
@@ -40,7 +43,13 @@ public:
     // Caller is responsible for synchronizing read access to the other host
     NvComputer& operator=(const NvComputer &) = default;
 
-    explicit NvComputer(NvHTTP& http, QString serverInfo);
+    NvComputer snapshot() const
+    {
+        QReadLocker guard(&lock);
+        return *this;
+    }
+
+    explicit NvComputer(NvHTTP& http, QString serverInfo, quint64 requestSequence);
 
     explicit NvComputer(QSettings& settings);
 
@@ -49,6 +58,11 @@ public:
 
     bool
     update(const NvComputer& that);
+
+    // Caller holds the host write lock. A mismatched address can be retried
+    // before the entire host is marked offline.
+    enum class ServerInfoFailure { IdentityMismatch, Offline };
+    bool invalidateServerInfoLocked(quint64 sequence, ServerInfoFailure failure);
 
     bool
     wake() const;
@@ -88,6 +102,9 @@ public:
     };
 
     // Ephemeral traits
+    // Order concurrent discovery and polling results by request, even when
+    // a newer result leaves all the visible fields unchanged.
+    quint64 serverInfoSequence = 0;
     ComputerState state;
     PairState pairState;
     NvAddress activeAddress;
@@ -98,6 +115,9 @@ public:
     QVector<NvDisplayMode> displayModes;
     int maxLumaPixelsHEVC;
     int serverCodecModeSupport;
+    // Ephemeral host capability. This is intentionally not serialized: it is
+    // re-read from serverinfo so stale hosts cannot enable the launch field.
+    int clientHdrPeakVersion = 0;
     // Optional paired-host /serverinfo extension; zero means unknown.
     pyrowave::bandwidth::transport_t pyrowaveTransport;
     uint32_t pyrowaveHostLinkMbps = 0;

@@ -1,6 +1,7 @@
 #include "nvcomputer.h"
 #include "pyrowaveudpprobe.h"
 #include "poweractions.h"
+#include "clienthdrpeak.h"
 #include <Limelight.h>
 
 #include <QDebug>
@@ -45,7 +46,7 @@ NvHTTP::NvHTTP(NvAddress address, uint16_t httpsPort, QSslCertificate serverCert
     m_Nam->setProxy(noProxy);
 }
 
-NvHTTP::NvHTTP(NvComputer* computer, QNetworkAccessManager* nam) :
+NvHTTP::NvHTTP(const NvComputer* computer, QNetworkAccessManager* nam) :
     NvHTTP(computer->activeAddress, computer->activeHttpsPort, computer->serverCert, !computer->isNvidiaServerSoftware, nam)
 {
 }
@@ -351,6 +352,7 @@ NvHTTP::startApp(QString verb,
                  int playStationGamepadMask,
                  bool persistGameControllersOnDisconnect,
                  bool clientVrrRequested,
+                 const ClientHdrPeakReport& clientHdrPeak,
                  QString& rtspSessionUrl,
                  LaunchWarning::Warning& launchWarning)
 {
@@ -374,9 +376,7 @@ NvHTTP::startApp(QString verb,
                                    "&additionalStates=1&sops="+QString::number(sops ? 1 : 0)+
                                    "&rikey="+QByteArray(streamConfig->remoteInputAesKey, sizeof(streamConfig->remoteInputAesKey)).toHex()+
                                    "&rikeyid="+QString::number(riKeyId)+
-                                   ((streamConfig->supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) ?
-                                       "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0" :
-                                        "")+
+                                   clientHdrPeak.launchHdrArgs(verb, (streamConfig->supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) != 0)+
                                    "&localAudioPlayMode="+QString::number(localAudio ? 1 : 0)+
                                    "&surroundAudioInfo="+QString::number(SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(streamConfig->audioConfiguration))+
                                    "&remoteControllersBitmap="+QString::number(gamepadMask)+

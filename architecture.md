@@ -272,7 +272,11 @@ and the window-mode setting shows it as locked.
 GUI launches snapshot resolution, frame rate, bitrate, and HDR for the selected
 host and game. Each unset field inherits its global preference. CLI launches
 snapshot the preferences supplied by the command line. `m_StreamConfig.fps`
-receives the resolved frame rate. For automatic PyroWave bitrate, the settings
+receives the resolved frame rate. Decoder validation and launch warnings use
+one copy of host capabilities taken under the host read lock. If the
+connection worker's fresh snapshot shows a different running app, the
+client cancels the launch to avoid resuming it with the selected game's
+settings. For automatic PyroWave bitrate, the settings
 screen estimates total bandwidth using the default LAN transport. Launch uses the
 host's advertised critical FEC and packet-size estimate. A manual bitrate,
 calibration result, or per-game bitrate override supplies the wire budget directly.
@@ -369,6 +373,31 @@ Renderer setup receives that negotiated format before video streaming starts.
 For Amaterasu, the launch-scoped DESCRIBE must offer a compatible PyroWave
 bitstream even when the host advertises PyroWave in `/serverinfo`. A missing
 or incompatible offer leaves the standard codec negotiation available.
+
+For a 10-bit HDR launch or resume, the client can also report the peak
+luminance of the launch display in integer nits. The host must advertise
+`ClientHdrPeakVersion=1` in its current `/serverinfo` alongside a single
+top-level `uniqueid` matching the discovered host. The capability is cleared
+on host mismatch or offline transition and is never saved to settings.
+An interrupted monitor discards outstanding responses and timeouts under
+the host write lock so they cannot overwrite a replacement monitor's state.
+Discovery and polling share a request counter. A delayed discovery can
+still supply fallback addresses, but cannot replace a newer poll's active
+endpoint, running app or HDR capability. A late poll timeout likewise
+cannot take a newly rediscovered host offline.
+The GUI thread checks that the hidden SDL decoder probe and the Qt screen
+agree on a unique display origin, allowing for DPI-scaled dimensions. It
+rechecks both the capability and host support for the selected 10-bit
+format after display I/O and copies the report and host state under one
+read lock. The connection worker uses this snapshot for the launch or
+resume request, its destination and the PyroWave transport parameters
+used to recalculate automatic bitrate after route selection.
+
+Windows reports `clientHdrPeakCalibrated` from the WCS Extended default
+profile's MHC2 tag and independently reports `clientHdrPeakEdid` from DXGI.
+Linux reports `clientHdrPeakEdid` from the HDR static metadata of one
+matching connected DRM connector. Missing or invalid values are omitted.
+The report does not affect codec or presentation selection.
 
 Packet size is aligned down to a 16-byte multiple for FEC. Connection setup
 also applies route-dependent packet-size limits. These are transport decisions,

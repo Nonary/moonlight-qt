@@ -19,8 +19,9 @@ HEADERS += \
     $$PWD/../../app/streaming/video/ffmpeg-renderers/pacer/vrr/prediction.h \
     $$PWD/../../app/streaming/video/ffmpeg-renderers/pacer/vrr/smoothnessfeedback.h
 
-win32:contains(QT_ARCH, x86_64) {
-    INCLUDEPATH += $$PWD/../../libs/windows/include/x64
+win32 {
+    include(../windows-libs.pri)
+    LIBS += -lavutil
 }
 
 macx:!disable-prebuilts {

@@ -3,6 +3,7 @@
 #include "identitymanager.h"
 #include "nvapp.h"
 #include "nvaddress.h"
+#include "clienthdrpeak.h"
 #include "launchwarning.h"
 #include "streaming/video/pyrowave/pyrowavelinkpolicy.h"
 #include "streaming/video/pyrowave/pyrowavebandwidth.h"
@@ -116,7 +117,7 @@ public:
 
     explicit NvHTTP(NvAddress address, uint16_t httpsPort, QSslCertificate serverCert, bool useTrueUid, QNetworkAccessManager* nam = nullptr);
 
-    explicit NvHTTP(NvComputer* computer, QNetworkAccessManager* nam = nullptr);
+    explicit NvHTTP(const NvComputer* computer, QNetworkAccessManager* nam = nullptr);
 
     static
     int
@@ -192,6 +193,7 @@ public:
              int playStationGamepadMask,
              bool persistGameControllersOnDisconnect,
              bool clientVrrRequested,
+             const ClientHdrPeakReport& clientHdrPeak,
              QString& rtspSessionUrl,
              LaunchWarning::Warning& launchWarning);
 

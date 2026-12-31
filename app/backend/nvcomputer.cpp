@@ -60,6 +60,7 @@ NvComputer::NvComputer(QSettings& settings)
     this->appVersion = nullptr;
     this->maxLumaPixelsHEVC = 0;
     this->serverCodecModeSupport = 0;
+    this->clientHdrPeakVersion = 0;
     this->pendingQuit = false;
     this->gpuModel = nullptr;
     this->isSupportedServerVersion = true;
@@ -129,7 +130,8 @@ void NvComputer::sortAppList()
     });
 }
 
-NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
+NvComputer::NvComputer(NvHTTP& http, QString serverInfo, quint64 requestSequence)
+    : serverInfoSequence(requestSequence)
 {
     this->serverCert = http.serverCert();
 
@@ -165,6 +167,8 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
 #endif
 
     NvHTTP::readPyroWaveTransport(serverInfo, pyrowaveTransport);
+
+    this->clientHdrPeakVersion = ClientHdrPeak::versionFromServerInfo(serverInfo, uuid);
     bool validLink = false;
     const auto hostLink = NvHTTP::getXmlString(serverInfo, "PyroWaveHostLinkMbps").toUInt(&validLink);
     this->pyrowaveHostLinkMbps = validLink && hostLink <= 400000 ? hostLink : 0;
@@ -543,11 +547,29 @@ QVector<NvAddress> NvComputer::uniqueAddresses() const
 
 bool NvComputer::update(const NvComputer& that)
 {
-    bool changed = false;
-
     // Lock us for write and them for read
     QWriteLocker thisLock(&this->lock);
     QReadLocker thatLock(&that.lock);
+    return updateLocked(that);
+}
+
+bool NvComputer::invalidateServerInfoLocked(quint64 sequence, ServerInfoFailure failure)
+{
+    if (sequence < serverInfoSequence) return false;
+    serverInfoSequence = sequence;
+    const bool hadPeak = clientHdrPeakVersion != 0;
+    clientHdrPeakVersion = 0;
+    if (failure == ServerInfoFailure::Offline && state != CS_OFFLINE) {
+        qInfo() << name << "is now offline";
+        state = CS_OFFLINE;
+        return true;
+    }
+    return hadPeak;
+}
+
+bool NvComputer::updateLocked(const NvComputer& that)
+{
+    bool changed = false;
 
     // UUID may not change or we're talking to a new PC
     Q_ASSERT(this->uuid == that.uuid);
@@ -572,6 +594,23 @@ bool NvComputer::update(const NvComputer& that)
         changed = true;                       \
     }
 
+    if (that.serverInfoSequence < serverInfoSequence) {
+        // Discovery may still be resolving addresses when a poll finishes.
+        // Keep newly learned routes for the next poll without rolling back
+        // the active endpoint, online state, running app or capabilities.
+        ASSIGN_IF_CHANGED_AND_NONNULL(manualAddress);
+        if (ipv6Address.isNull() || state == CS_OFFLINE) {
+            ASSIGN_IF_CHANGED_AND_NONNULL(ipv6Address);
+        }
+        if (localAddress.isNull() || state == CS_OFFLINE) {
+            ASSIGN_IF_CHANGED_AND_NONNULL(localAddress);
+        }
+        if (remoteAddress.isNull() || state == CS_OFFLINE) {
+            ASSIGN_IF_CHANGED_AND_NONNULL(remoteAddress);
+        }
+        return changed;
+    }
+    serverInfoSequence = that.serverInfoSequence;
     if (!hasCustomName) {
         // Only overwrite the name if it's not custom
         ASSIGN_IF_CHANGED(name);
@@ -587,6 +626,7 @@ bool NvComputer::update(const NvComputer& that)
     ASSIGN_IF_CHANGED(serverCodecModeSupport);
     ASSIGN_IF_CHANGED(pyrowaveTransport.critical_fec_percentage);
     ASSIGN_IF_CHANGED(pyrowaveTransport.min_parity_shards);
+    ASSIGN_IF_CHANGED(clientHdrPeakVersion);
     ASSIGN_IF_CHANGED(pyrowaveHostLinkMbps);
     ASSIGN_IF_CHANGED(pyrowaveCalibrationSupported);
     ASSIGN_IF_CHANGED(pyrowaveCompressionVersion);
@@ -604,7 +644,11 @@ bool NvComputer::update(const NvComputer& that)
     ASSIGN_IF_CHANGED(isNvidiaServerSoftware);
     ASSIGN_IF_CHANGED(maxLumaPixelsHEVC);
     ASSIGN_IF_CHANGED(gpuModel);
-    ASSIGN_IF_CHANGED_AND_NONNULL(serverCert);
+    // Discovery only echoes the pin used to start the request. A late
+    // response must not replace a newer pin published by pairing.
+    if (serverCert.isNull()) {
+        ASSIGN_IF_CHANGED_AND_NONNULL(serverCert);
+    }
     ASSIGN_IF_CHANGED_AND_NONEMPTY(displayModes);
 
     if (!that.appList.isEmpty()) {

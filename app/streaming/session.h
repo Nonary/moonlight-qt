@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QPointer>
 #include <QSemaphore>
 #include <QQuickWindow>
 
@@ -9,6 +10,7 @@
 #include <Limelight.h>
 #include <opus_multistream.h>
 #include "settings/streamingpreferences.h"
+#include "backend/clienthdrpeak.h"
 #include "input/input.h"
 #include "video/decoder.h"
 #include "audio/renderers/renderer.h"
@@ -177,10 +179,10 @@ signals:
 private:
     void exec();
 
-    bool startConnectionAsync();
+    bool startConnectionAsync(const NvComputer& host, const ClientHdrPeakReport& hdrReport);
 
-    bool validateLaunch(SDL_Window* testWindow);
-    void applyAutoPyroWaveBitrate(int packetSize);
+    bool validateLaunch(SDL_Window* testWindow, const NvComputer& host);
+    void applyAutoPyroWaveBitrate(const NvComputer& host, int packetSize);
 
     void emitLaunchWarning(QString text);
 
@@ -335,7 +337,7 @@ private:
     bool m_AudioDisabled;
     bool m_AudioMuted;
     Uint32 m_FullScreenFlag;
-    QQuickWindow* m_QtWindow;
+    QPointer<QQuickWindow> m_QtWindow;
     bool m_UnexpectedTermination;
     SdlInputHandler* m_InputHandler;
     int m_MouseEmulationRefCount;
@@ -343,6 +345,9 @@ private:
     QStringList m_LaunchWarnings;
     QString m_HostLaunchWarning;
     bool m_ShouldExit;
+
+    QPointer<QScreen> m_HdrProbeScreen;
+    int m_HdrProbeDisplay = -1;
 
     bool m_AsyncConnectionSuccess;
     int m_PortTestResults;
