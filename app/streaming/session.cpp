@@ -1290,13 +1290,13 @@ void Session::emitLaunchWarning(QString text)
     }
 }
 
-void Session::applyAutoPyroWaveBitrate(int packetSize)
+void Session::applyAutoPyroWaveBitrate(const NvComputer& host, int packetSize)
 {
     if (!m_Preferences->autoAdjustBitrate || m_RequestedVideo.bitrateOverridden) return;
     pyrowave::bandwidth::transport_t transport;
     {
-        QReadLocker lock(&m_Computer->lock);
-        transport = m_Computer->pyrowaveTransport;
+        QReadLocker lock(&host.lock);
+        transport = host.pyrowaveTransport;
     }
     if (packetSize > 0) transport.packetsize = packetSize;
     m_StreamConfig.bitrate = PyroWaveCalibration::defaultWireKbps(
@@ -1362,7 +1362,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
         }
         else {
             // Warn before launch using the configured packet size (LAN default if unset).
-            applyAutoPyroWaveBitrate(m_Preferences->packetSize);
+            applyAutoPyroWaveBitrate(*m_Computer, m_Preferences->packetSize);
             const int hostLinkMbps = int(m_Computer->pyrowaveHostLinkMbps);
             if (hostLinkMbps > 0 && m_StreamConfig.bitrate > hostLinkMbps * 1000) {
                 emitLaunchWarning(tr("PyroWave is set to %1 Mbps, but the host's %2 Mbps wired link carries at most %3 Mbps including FEC and headers. Lower the bitrate or run calibration.")
@@ -2236,7 +2236,7 @@ bool Session::startConnectionAsync(const NvComputer& host, const ClientHdrPeakRe
 
     if (m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_PYROWAVE) {
         // Route selection above may have reduced the packet size since preflight.
-        applyAutoPyroWaveBitrate(m_StreamConfig.streamingRemotely == STREAM_CFG_AUTO ? 1024 : m_StreamConfig.packetSize);
+        applyAutoPyroWaveBitrate(host, m_StreamConfig.streamingRemotely == STREAM_CFG_AUTO ? 1024 : m_StreamConfig.packetSize);
         m_StreamConfig.pyrowaveLinkMbps = NetworkBuffers::routedWiredLinkMbps(
             QHostAddress(host.activeAddress.address()));
         // Calibration's loss-free frame pace. Hosts without support ignore it.
@@ -2364,12 +2364,16 @@ void Session::start()
     AsyncConnectionStartThread* thread;
     {
         QReadLocker lock(&m_Computer->lock);
-        const auto canReport = [this]() {
+        // Validation chose one format. A later poll may advertise a different
+        // set of 10-bit codecs while still supporting peak reports.
+        const int hdrFormat = m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT;
+        const auto canReport = [this, hdrFormat]() {
+            const int hostHdrModes = m_Computer->serverCodecModeSupport & SCM_MASK_10BIT;
             return m_Computer->state == NvComputer::CS_ONLINE &&
-                   m_Computer->clientHdrPeakVersion == ClientHdrPeak::kVersion;
+                   m_Computer->clientHdrPeakVersion == ClientHdrPeak::kVersion &&
+                   (m_SupportedVideoFormats.maskByServerCodecModes(hostHdrModes) & hdrFormat);
         };
-        if (canReport() && m_RequestedVideo.hdr &&
-                (m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) &&
+        if (m_RequestedVideo.hdr && hdrFormat && canReport() &&
                 m_HdrProbeScreen && m_QtWindow && m_QtWindow->screen() == m_HdrProbeScreen.data()) {
             lock.unlock();
             const auto peak = ClientHdrPeak::collect(m_HdrProbeScreen.data(), m_HdrProbeDisplay);

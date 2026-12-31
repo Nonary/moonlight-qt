@@ -182,7 +182,7 @@ private:
     bool startConnectionAsync(const NvComputer& host, const ClientHdrPeakReport& hdrReport);
 
     bool validateLaunch(SDL_Window* testWindow);
-    void applyAutoPyroWaveBitrate(int packetSize);
+    void applyAutoPyroWaveBitrate(const NvComputer& host, int packetSize);
 
     void emitLaunchWarning(QString text);
 

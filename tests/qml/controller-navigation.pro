@@ -9,8 +9,9 @@ macx:!disable-prebuilts {
     LIBS += -L$$PWD/../../libs/mac/lib -lSDL2
 } else:win32 {
     DEFINES += SDL_MAIN_HANDLED
-    INCLUDEPATH += $$PWD/../../libs/windows/include/x64 $$PWD/../../libs/windows/include/x64/SDL2
-    LIBS += -L$$PWD/../../libs/windows/lib/x64 -lSDL2 -luser32
+    include(../windows-libs.pri)
+    INCLUDEPATH += $$WINDOWS_TEST_INCLUDE/SDL2
+    LIBS += -lSDL2 -luser32
 } else {
     CONFIG += link_pkgconfig
     PKGCONFIG += sdl2

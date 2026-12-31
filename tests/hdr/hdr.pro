@@ -10,10 +10,9 @@ SOURCES += \
 
 INCLUDEPATH += $$PWD/../../app
 win32 {
-    HDR_ARCH = $$QT_ARCH
-    contains(QT_ARCH, x86_64): HDR_ARCH = x64
-    INCLUDEPATH += $$PWD/../../libs/windows/include/$$HDR_ARCH $$PWD/../../libs/windows/include/$$HDR_ARCH/SDL2
-    LIBS += -L$$PWD/../../libs/windows/lib/$$HDR_ARCH -lSDL2 dxgi.lib user32.lib
+    include(../windows-libs.pri)
+    INCLUDEPATH += $$WINDOWS_TEST_INCLUDE/SDL2
+    LIBS += -lSDL2 dxgi.lib user32.lib
     DEFINES += SDL_MAIN_HANDLED
 } else:linux {
     CONFIG += link_pkgconfig

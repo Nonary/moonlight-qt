@@ -377,9 +377,11 @@ top-level `uniqueid` matching the discovered host. The capability is cleared
 on host mismatch or offline transition and is never saved to settings.
 The GUI thread checks that the hidden SDL decoder probe and the Qt screen
 agree on a unique display origin, allowing for DPI-scaled dimensions. It
-rechecks the capability after display I/O and copies the report and host
-state under one read lock. The connection worker uses this snapshot for
-the launch or resume request and its destination.
+rechecks both the capability and host support for the selected 10-bit
+format after display I/O and copies the report and host state under one
+read lock. The connection worker uses this snapshot for the launch or
+resume request, its destination and the PyroWave transport parameters
+used to recalculate automatic bitrate after route selection.
 
 Windows reports `clientHdrPeakCalibrated` from the WCS Extended default
 profile's MHC2 tag and independently reports `clientHdrPeakEdid` from DXGI.

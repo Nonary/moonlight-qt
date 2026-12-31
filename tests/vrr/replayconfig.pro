@@ -20,10 +20,8 @@ HEADERS += \
     $$PWD/../../app/streaming/video/ffmpeg-renderers/pacer/vrr/smoothnessfeedback.h
 
 win32 {
-    VRR_ARCH = $$QT_ARCH
-    contains(QT_ARCH, x86_64): VRR_ARCH = x64
-    INCLUDEPATH += $$PWD/../../libs/windows/include/$$VRR_ARCH
-    LIBS += -L$$PWD/../../libs/windows/lib/$$VRR_ARCH -lavutil
+    include(../windows-libs.pri)
+    LIBS += -lavutil
 }
 
 macx:!disable-prebuilts {
