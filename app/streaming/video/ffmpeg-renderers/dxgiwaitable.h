@@ -9,6 +9,8 @@
 namespace DxgiWaitable {
 constexpr unsigned MaximumFrameLatency = 2;
 constexpr uint64_t AdmissionTimeoutUs = 50000;
+// Count whole failed admissions, never time between source frames.
+constexpr unsigned RecoveryTimeouts = 1000000 / AdmissionTimeoutUs;
 // VRR display: composition paces a below-refresh stream unless overridden,
 // as before fixed refresh shared the adaptive buffer.
 inline bool vrrCompositionRequested(int streamFps, int displayHz, const char* overrideValue)
@@ -44,7 +46,30 @@ public:
         if (stopping) m_Stopping.store(true);
         m_Epoch.fetch_add(1);
     }
-    void presented() { m_Held = false; }
+    void presented(bool accepted)
+    {
+        m_Held = false;
+        if (accepted) m_RecoveryArmed = true;
+    }
+
+    // Only recover an established stream. A covered window can legitimately
+    // stop draining, and a new chain must not reset itself in a startup loop.
+    template<class QueueReset>
+    void recoverAfterTimeout(uint64_t expected, bool foreground, QueueReset queueReset)
+    {
+        if (m_TimeoutEpoch != expected) {
+            m_TimeoutEpoch = expected;
+            m_Timeouts = 0;
+        }
+        if (!foreground || interrupted(expected) || !m_RecoveryArmed) {
+            m_Timeouts = 0;
+            return;
+        }
+        if (++m_Timeouts == RecoveryTimeouts) {
+            m_Timeouts = 0;
+            if (queueReset()) m_RecoveryArmed = false;
+        }
+    }
 
     template<class Clock, class Wait>
     Status acquire(uint64_t expected, Clock&& clock, Wait&& wait)
@@ -55,21 +80,28 @@ public:
             if (interrupted(expected)) return Status::Interrupted;
             if (m_Held) return Status::Admitted;
             const auto now = clock();
-            if (now < start || now - start >= AdmissionTimeoutUs) return Status::Timeout;
+            if (now < start || now - start >= AdmissionTimeoutUs) break;
             const auto wake = wait(1); // Never hold presentation/decode locks here.
-            if (wake == Wake::Failed) return Status::Failed;
+            if (wake == Wake::Failed) {
+                m_Timeouts = 0;
+                return Status::Failed;
+            }
             if (wake == Wake::Signalled) {
                 // Retain an acquired permit if this attempt is cancelled before
                 // Present. Waiting again could strand an auto-reset signal.
                 m_Held = true;
+                m_Timeouts = 0;
                 return interrupted(expected) ? Status::Interrupted : Status::Admitted;
             }
         }
-        return Status::Timeout;
+        return interrupted(expected) ? Status::Interrupted : Status::Timeout;
     }
 private:
     std::atomic<uint64_t> m_Epoch{0};
     std::atomic<bool> m_Stopping{false};
     bool m_Held = false;
+    bool m_RecoveryArmed = false;
+    uint64_t m_TimeoutEpoch = 0;
+    unsigned m_Timeouts = 0;
 };
 }

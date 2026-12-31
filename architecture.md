@@ -1601,6 +1601,15 @@ Only active DXGI playback acquires its queue permit. Composition submits the
 ready image for the controller's deadline, then the worker holds the next
 dequeue until that deadline. This permits one future target at a time without
 adding a refresh to the current frame.
+
+If waitable DXGI admission times out after 50 ms, the worker drops the frame
+without entering renderer cancellation or retaining the unused decoder surface.
+After a successful Present, 20 consecutive foreground admission timeouts in one
+window epoch request a renderer reset through SDL. A new permit, a background
+timeout or a window transition breaks the count. A queued reset disarms
+recovery until another successful Present. Gaps between source frames do not
+count as failed admissions.
+
 System-relative presentation time is QPC scaled to 100 ns with the actual QPC
 frequency, a conversion documented in Microsoft's [Composition Swapchain timing guidance](https://learn.microsoft.com/en-us/windows/win32/comp_swapchain/comp-swapchain-examples#present-queue-and-timing).
 The presenter uses the same reference clock to interpret independent-flip

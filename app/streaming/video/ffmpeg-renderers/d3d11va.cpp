@@ -2633,11 +2633,11 @@ void D3D11VARenderer::populateVrrGpuReadyFeedback(
     feedback.gpuReadyTimeUs = m_VrrGpuReadyTimeUs;
 }
 
-void D3D11VARenderer::queueRenderDeviceReset()
+bool D3D11VARenderer::queueRenderDeviceReset()
 {
     SDL_Event event = {};
     event.type = SDL_RENDER_DEVICE_RESET;
-    SDL_PushEvent(&event);
+    return SDL_PushEvent(&event) == 1;
 }
 
 bool D3D11VARenderer::prepareFrameForPresent(AVFrame* frame, uint64_t decodeBoundary,
@@ -3005,7 +3005,7 @@ HRESULT D3D11VARenderer::presentPreparedFrame(
     }
     const uint64_t submissionUs = capture ? LiGetMicroseconds() : 0;
     const HRESULT result = parameters.present(*m_SwapChain.Get());
-    m_DxgiAdmission.presented();
+    m_DxgiAdmission.presented(result == S_OK);
     if (capture && result == S_OK) {
         capture->nativeBackendValid = capture->presented = capture->submissionTimeValid = true;
         capture->nativeBackend = VrrNativePresentationBackend::Dxgi;
@@ -3092,8 +3092,18 @@ VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame, uint64_t decodeBo
                         "DXGI queue admission timed out; skipping frame without rendering");
                     m_DxgiWaitWarningUs = now;
                 }
+                m_DxgiAdmission.recoverAfterTimeout(admissionEpoch,
+                    m_VrrWindowHandle && GetForegroundWindow() == m_VrrWindowHandle,
+                    [this] {
+                        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                            "DXGI queue admission timed out %u times in the foreground, requesting renderer reset",
+                            DxgiWaitable::RecoveryTimeouts);
+                        return queueRenderDeviceReset();
+                    });
             }
-            return result;
+            // Calling cancelFrame() here would take the presentation and
+            // shared decode locks and touch the context without an image.
+            return VrrPrepareResult::skippedBeforeRendering();
         }
     }
 
@@ -3101,12 +3111,12 @@ VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame, uint64_t decodeBo
     // on a shared device). With separate devices, renderVideo() takes FFmpeg's
     // lock only around its own decode-context fence calls.
     lockPresentation();
-    m_VrrPresentationLocked = true;
-
     if (m_DxgiWaitableActive && m_DxgiAdmission.interrupted(admissionEpoch)) {
-        releasePreparedVrrFrame();
-        return result;
+        // A transition raced the signal. Keep the permit for the next frame.
+        unlockPresentation();
+        return VrrPrepareResult::skippedBeforeRendering();
     }
+    m_VrrPresentationLocked = true;
 
     // Display-state changes share this lock with preparation through Present.
     // Check eligibility only after taking it so a UI callback cannot replace

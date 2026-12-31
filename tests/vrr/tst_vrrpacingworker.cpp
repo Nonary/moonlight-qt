@@ -3,6 +3,7 @@
 #include "../../app/streaming/video/ffmpeg-renderers/pacer/vrr/vrrframedroppolicy.h"
 #include "../../app/streaming/video/ffmpeg-renderers/pacer/vrrpacingworker.h"
 #include "../../app/streaming/video/ffmpeg-renderers/d3d11presentpolicy.h"
+#include "../../app/streaming/video/ffmpeg-renderers/dxgiwaitable.h"
 #include "vrrtestfakes.h"
 
 #include <SDL.h>
@@ -640,6 +641,58 @@ void testAdmissionWaitInterruption()
                "shutdown must interrupt native admission before joining the worker");
         expect(lifetime.releases == 1, "interrupted admission must release its decoded frame exactly once");
     }
+}
+
+void testAdmissionTimeoutReleasesSource()
+{
+    class Presenter : public FakeVrrFramePresenter {
+    public:
+        VrrPrepareResult prepareFrame(AVFrame* source, uint64_t boundary) override
+        {
+            using namespace DxgiWaitable;
+            const auto status = admission.acquire(admission.epoch(), [&] { return now; },
+                [&](unsigned ms) {
+                    now += ms * 1000;
+                    return attempts == 1 ? Wake::Timeout : Wake::Signalled;
+                });
+            ++attempts;
+            if (status == Status::Timeout) {
+                return VrrPrepareResult::skippedBeforeRendering();
+            }
+            return FakeVrrFramePresenter::prepareFrame(source, boundary);
+        }
+
+        VrrPresentFeedback presentAdaptive(const VrrPresentRequest& request) override
+        {
+            admission.presented(true);
+            return FakeVrrFramePresenter::presentAdaptive(request);
+        }
+
+    private:
+        DxgiWaitable::Admission admission;
+        uint64_t now = 0;
+        unsigned attempts = 0;
+    } backend;
+
+    resetFakeClock();
+    backend.setSourceFrameReusable(true);
+    PacerTelemetry telemetry;
+    TrackedFrameLifetime first, skipped, next;
+    {
+        VrrPacingWorker worker(&backend, enabledConfig(), &telemetry);
+        expect(worker.start(), "worker must start for admission timeout recovery");
+        worker.submit(frame(1, first));
+        expect(backend.waitForPresentCount(1), "playback must start before the timeout");
+        worker.submit(frame(2, skipped));
+        expect(waitFor([&] { return skipped.releases == 1; }),
+               "a frame skipped before rendering must release its decoder surface without a successor");
+        expect(backend.cancelCount() == 0, "a skipped frame must not re-enter renderer cleanup");
+        worker.submit(frame(3, next));
+        expect(backend.waitForPresentCount(2) && backend.presentedFrames() == std::vector<int>{1, 3},
+               "the next admitted frame must resume presentation");
+    }
+    expect(first.releases == 1 && skipped.releases == 1 && next.releases == 1,
+           "admission recovery must release every surface exactly once");
 }
 
 void testLatePreparedFramePresentsImmediately()
@@ -4865,6 +4918,7 @@ int main()
     runNamed("testQueueCapacityAndDrops(2, VrrLargestQueuedFrames)", [&] { testQueueCapacityAndDrops(2, VrrLargestQueuedFrames); });
     runNamed("testQueueCapacityAndDrops(0, VrrLargestQueuedFrames)", [&] { testQueueCapacityAndDrops(0, VrrLargestQueuedFrames); });
     runNamed("testAdmissionWaitInterruption()", [&] { testAdmissionWaitInterruption(); });
+    runNamed("testAdmissionTimeoutReleasesSource()", testAdmissionTimeoutReleasesSource);
     runNamed("testLatePreparedFramePresentsImmediately()", [&] { testLatePreparedFramePresentsImmediately(); });
     runNamed("testQueuedStaleFrameYieldsToFreshSuccessor()", [&] { testQueuedStaleFrameYieldsToFreshSuccessor(); });
     runNamed("testExpiredQueueSkipsBlockingDecode()", [&] { testExpiredQueueSkipsBlockingDecode(); });

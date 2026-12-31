@@ -136,7 +136,7 @@ private:
         bool prioritizeOutputCompatibility);
     bool retirePreparedVrrFrameForMutation();
     void releasePreparedVrrFrame();
-    void queueRenderDeviceReset();
+    bool queueRenderDeviceReset();
     void renderOverlay(Overlay::OverlayType type);
     bool createOverlayVertexBuffer(Overlay::OverlayType type, int width, int height, Microsoft::WRL::ComPtr<ID3D11Buffer>& newVertexBuffer);
     void bindColorConversion(bool frameChanged, AVFrame* frame);

@@ -364,6 +364,15 @@ struct VrrPresentRequest {
 };
 
 struct VrrPrepareResult {
+    // No image was acquired and no rendering commands reference the source.
+    static VrrPrepareResult skippedBeforeRendering()
+    {
+        VrrPrepareResult result;
+        result.feedback.cancelled = true;
+        result.sourceFrameReusable = true;
+        return result;
+    }
+
     bool prepared = false;
     // True only when all backend GPU reads from the decoder-owned AVFrame
     // completed before prepareFrame() returned. The worker may then release

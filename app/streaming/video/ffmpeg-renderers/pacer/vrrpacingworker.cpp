@@ -831,7 +831,11 @@ int VrrPacingWorker::run()
                        preparation.prepared ? TraceDisposition::Interrupted :
                                               TraceDisposition::PreparationFailed);
             noteDrop();
-            deferFrame(std::move(frame), feedback.presented);
+            // An admission miss has no pending GPU reads. Let its source go
+            // out of scope even if the decoder needs it to produce a successor.
+            if (preparation.prepared || !preparation.sourceFrameReusable) {
+                deferFrame(std::move(frame), feedback.presented);
+            }
             continue;
         }
 

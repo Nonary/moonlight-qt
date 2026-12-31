@@ -173,7 +173,7 @@ int main()
         admission.interrupt(false);
         check(admission.acquire(admission.epoch(), clock, signal) == Status::Admitted && calls == 1,
               "cancellation/resize before Present retains the consumed permit");
-        admission.presented();
+        admission.presented(true);
         check(admission.acquire(admission.epoch(), clock, timeout) == Status::Timeout && now == 51000,
               "queue saturation is bounded and must not admit rendering");
         auto oldEpoch = admission.epoch();
@@ -182,7 +182,7 @@ int main()
               }) == Status::Interrupted, "a signal racing resize must not admit stale rendering");
         check(admission.acquire(admission.epoch(), clock, signal) == Status::Admitted && calls == 51,
               "a signal consumed during interruption is retained for the next frame");
-        admission.presented();
+        admission.presented(true);
         check(admission.acquire(admission.epoch(), clock, [](unsigned) { return Wake::Failed; }) == Status::Failed,
               "native wait failure must not admit rendering");
         admission.interrupt(true);
@@ -193,6 +193,57 @@ int main()
         check(stalled.acquire(0, [] { return uint64_t{1}; }, [&](unsigned) {
                   ++stalledCalls; return Wake::Timeout;
               }) == Status::Timeout && stalledCalls == 50, "a stalled clock still has a finite wait bound");
+        Admission interrupted;
+        unsigned slices = 0;
+        check(interrupted.acquire(0, clock, [&](unsigned ms) {
+                  if (++slices == 50) interrupted.interrupt(false);
+                  return timeout(ms);
+              }) == Status::Interrupted, "a window change on the final slice supersedes timeout recovery");
+
+        Admission playback;
+        unsigned resets = 0;
+        bool canQueue = true;
+        auto queueReset = [&] { ++resets; return canQueue; };
+        auto miss = [&](unsigned count, bool foreground = true) {
+            while (count--) {
+                const auto epoch = playback.epoch();
+                check(playback.acquire(epoch, clock, timeout) == Status::Timeout,
+                      "a timeout must never bypass queue admission");
+                playback.recoverAfterTimeout(epoch, foreground, queueReset);
+            }
+        };
+        auto present = [&](bool accepted) {
+            check(playback.acquire(playback.epoch(), clock, signal) == Status::Admitted,
+                  "a fresh signal must allow playback to resume");
+            playback.presented(accepted);
+        };
+        miss(RecoveryTimeouts);
+        present(false);
+        miss(RecoveryTimeouts);
+        check(!resets, "startup and non-display results cannot arm a reset loop");
+        present(true);
+        miss(1);
+        now += 60000000;
+        miss(1);
+        check(!resets, "isolated timeouts and source silence must not reset a stream");
+        present(true);
+        miss(RecoveryTimeouts - 1);
+        miss(1, false);
+        miss(RecoveryTimeouts - 1);
+        const auto priorEpoch = playback.epoch();
+        playback.interrupt(false);
+        playback.recoverAfterTimeout(priorEpoch, true, queueReset);
+        miss(RecoveryTimeouts - 1);
+        check(!resets, "a signal, foreground loss or display change must break the timeout streak");
+        miss(1);
+        miss(RecoveryTimeouts);
+        check(resets == 1, "sustained foreground timeouts must queue exactly one reset");
+        present(true);
+        canQueue = false;
+        miss(RecoveryTimeouts);
+        canQueue = true;
+        miss(RecoveryTimeouts);
+        check(resets == 3, "a failed event push must allow a bounded retry after playback resumes");
     }
     {
         D3D11PresentPolicy::PreparedCompletion prepared;
