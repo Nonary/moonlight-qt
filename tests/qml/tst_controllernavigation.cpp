@@ -113,6 +113,10 @@ class ControllerNavigationTest : public QObject {
         auto* menu = action ? action->property("menu").value<QObject*>() : nullptr;
         return menu && menu->property("opened").toBool() ? menu : nullptr;
     }
+    static QPoint menuPosition(const QObject* menu) {
+        // Match the logical pixels used by QTest after fractional display scaling.
+        return QPointF(menu->property("x").toReal(), menu->property("y").toReal()).toPoint();
+    }
     void button(Uint32 type, Uint8 button, Sint32 controller = 1) {
         SDL_Event event {};
         event.type = type;
@@ -1122,7 +1126,11 @@ private slots:
             break;
         case OptionsInput::Footer: {
             auto* hint = visualItem(root->contentItem(), "footerHint_options");
-            QVERIFY(hint && hint->isVisible());
+            auto* back = visualItem(root->contentItem(), "footerHint_back");
+            QVERIFY(hint && back);
+            // On Qt 6.2 the footer can become visible before its layout settles.
+            QTRY_VERIFY(hint->isVisible() && !hint->boundingRect().isEmpty());
+            QTRY_VERIFY(!hint->mapRectToItem(back, hint->boundingRect()).intersects(back->boundingRect()));
             QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
                               hint->mapToScene(hint->boundingRect().center()).toPoint());
             break;
@@ -1154,10 +1162,8 @@ private slots:
         auto* menu = focusedOpenMenu(root);
         QCOMPARE(loader->property("item").value<QObject*>(), menu);
         QCOMPARE(menu->property("initiator").value<QQuickItem*>(), host);
-        if (input == OptionsInput::LongPress) {
-            QCOMPARE(menu->property("x").toReal(), offset.x());
-            QCOMPARE(menu->property("y").toReal(), offset.y());
-        }
+        if (input == OptionsInput::LongPress)
+            QCOMPARE(menuPosition(menu), offset);
         QCOMPARE(menu->property("width").toReal(), 280 * scale);
         auto* content = menu->property("contentItem").value<QQuickItem*>();
         QVERIFY(content);
@@ -1198,16 +1204,14 @@ private slots:
         QTRY_VERIFY(focusedOpenMenu(root));
         QPointer<QObject> menu = focusedOpenMenu(root);
         QCOMPARE(menu->property("initiator").value<QQuickItem*>(), host);
-        QCOMPARE(menu->property("x").toReal(), offset.x());
-        QCOMPARE(menu->property("y").toReal(), offset.y());
+        QCOMPARE(menuPosition(menu), offset);
 
         QTest::keyClick(root, Qt::Key_Escape);
         QTRY_VERIFY(menu && !menu->property("visible").toBool());
         QTRY_VERIFY(host->hasActiveFocus());
         QTest::keyClick(root, Qt::Key_Menu);
         QTRY_VERIFY(menu && focusedOpenMenu(root) == menu);
-        QCOMPARE(menu->property("x").toReal(), 0);
-        QCOMPARE(menu->property("y").toReal(), 0);
+        QCOMPARE(menuPosition(menu), QPoint(0, 0));
     }
     void pcOptionsRemainReachableAfterHostReset_data() {
         QTest::addColumn<bool>("dismiss");
