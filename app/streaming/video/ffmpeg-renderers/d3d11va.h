@@ -14,6 +14,7 @@
 #include <d3dkmthk.h>
 #include <dxgi1_6.h>
 
+#include <atomic>
 #include <memory>
 #include <thread>
 
@@ -54,6 +55,7 @@ public:
     void refreshDisplayedFrame(uint64_t priorId, uint64_t nextSlotUs, uint64_t periodUs) override;
     void clearScheduledPresentation() override;
     void interruptFrameWait(bool stopping) override { m_DxgiAdmission.interrupt(stopping); }
+    void recoverFrameAdmission(uint64_t epoch, const WaitWhileIdle& waitWhileIdle) override;
     virtual VrrFallbackReason checkSupport() const override;
     virtual uint64_t captureDecodeBoundary() override;
     uint64_t waitForDecode(AVFrame* frame, uint64_t decodeBoundary) override;
@@ -91,6 +93,8 @@ private:
     void unlockPresentation();
 
     bool setupRenderingResources();
+    bool isWindowForeground() const;
+    DxgiWaitable::Wake waitForDxgiPermit(unsigned timeoutMs);
     bool m_CompositionRequested = false;
     bool m_CompositionQueueBeforeReady = false;
     bool m_CompositionOverlapRenderSetup = false;
@@ -136,7 +140,8 @@ private:
         bool prioritizeOutputCompatibility);
     bool retirePreparedVrrFrameForMutation();
     void releasePreparedVrrFrame();
-    void queueRenderDeviceReset();
+    void handleDecodeFenceFailure();
+    bool queueRenderDeviceReset();
     void renderOverlay(Overlay::OverlayType type);
     bool createOverlayVertexBuffer(Overlay::OverlayType type, int width, int height, Microsoft::WRL::ComPtr<ID3D11Buffer>& newVertexBuffer);
     void bindColorConversion(bool frameChanged, AVFrame* frame);
@@ -213,7 +218,8 @@ private:
 
     SupportedFenceType m_FenceType;
     Microsoft::WRL::ComPtr<ID3D11Fence> m_DecodeD2RFence, m_RenderD2RFence;
-    UINT64 m_D2RFenceValue;
+    // Failure diagnostics sample this while the decoder submits new work.
+    std::atomic<UINT64> m_D2RFenceValue{0};
     Microsoft::WRL::ComPtr<ID3D11Fence> m_DecodeR2DFence, m_RenderR2DFence;
     UINT64 m_R2DFenceValue;
     // FFmpeg's D3D11VA lock for the decode device's immediate context.

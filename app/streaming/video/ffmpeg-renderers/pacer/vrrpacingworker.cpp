@@ -11,6 +11,7 @@
 #include "vrr/judderclock.h"
 
 #include <Limelight.h>
+#include <QDeadlineTimer>
 #include <QFileInfo>
 
 extern "C" {
@@ -831,7 +832,29 @@ int VrrPacingWorker::run()
                        preparation.prepared ? TraceDisposition::Interrupted :
                                               TraceDisposition::PreparationFailed);
             noteDrop();
-            deferFrame(std::move(frame), feedback.presented);
+            // Admission misses and completed GPU reads need no successor
+            // to release the source, even if a window change cancelled it.
+            if (!preparation.sourceFrameReusable) {
+                deferFrame(std::move(frame), feedback.presented);
+            }
+            else if (preparation.admissionTimeoutEpoch && !displayEpochInterrupted &&
+                     !presentationSuspended() && !isStopping()) {
+                frame = {};
+                m_Presenter->recoverFrameAdmission(*preparation.admissionTimeoutEpoch,
+                    [this, &reservedFrame](unsigned timeoutMs) {
+                        QMutexLocker lock(&m_FrameQueueLock);
+                        const QDeadlineTimer deadline(timeoutMs);
+                        // submit() signals after unlocking. A delayed wake can
+                        // belong to the very frame we just dropped.
+                        while (!reservedFrame && m_FrameQueue.empty() && !isStopping() &&
+                               !presentationSuspended() && !m_PendingWindowStateFlags.load()) {
+                            const auto remainingMs = deadline.remainingTime();
+                            if (remainingMs <= 0) return true;
+                            m_FrameQueueNotEmpty.wait(&m_FrameQueueLock, static_cast<unsigned long>(remainingMs));
+                        }
+                        return false;
+                    });
+            }
             continue;
         }
 

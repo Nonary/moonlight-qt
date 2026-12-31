@@ -3,6 +3,7 @@
 #include "../../app/streaming/video/ffmpeg-renderers/pacer/vrr/vrrframedroppolicy.h"
 #include "../../app/streaming/video/ffmpeg-renderers/pacer/vrrpacingworker.h"
 #include "../../app/streaming/video/ffmpeg-renderers/d3d11presentpolicy.h"
+#include "../../app/streaming/video/ffmpeg-renderers/dxgiwaitable.h"
 #include "vrrtestfakes.h"
 
 #include <SDL.h>
@@ -640,6 +641,107 @@ void testAdmissionWaitInterruption()
                "shutdown must interrupt native admission before joining the worker");
         expect(lifetime.releases == 1, "interrupted admission must release its decoded frame exactly once");
     }
+}
+
+enum class AdmissionScenario { Transient, Stalled, RegainFocus, BackgroundFrame };
+
+void testAdmissionTimeoutReleasesSource(AdmissionScenario scenario)
+{
+    class Presenter : public FakeVrrFramePresenter {
+    public:
+        explicit Presenter(AdmissionScenario scenario, TrackedFrameLifetime& skipped) :
+            scenario(scenario), skipped(skipped) {}
+
+        VrrPrepareResult prepareFrame(AVFrame* source, uint64_t boundary) override
+        {
+            using namespace DxgiWaitable;
+            const auto epoch = admission.epoch();
+            const auto status = admission.acquire(epoch, [&] { return now; },
+                [&](unsigned ms) {
+                    now += ms * 1000;
+                    return attempts == 0 || (attempts == 2 && scenario == AdmissionScenario::BackgroundFrame) ?
+                        Wake::Signalled : Wake::Timeout;
+                }, foreground.load());
+            ++attempts;
+            if (status == Status::Timeout) {
+                return VrrPrepareResult::skippedBeforeRendering(epoch);
+            }
+            return FakeVrrFramePresenter::prepareFrame(source, boundary);
+        }
+
+        void recoverFrameAdmission(uint64_t epoch, const WaitWhileIdle& waitWhileIdle) override
+        {
+            releasedBeforeRetry = skipped.releases == 1;
+            admission.recoverAfterTimeout(epoch, [&] { return now; },
+                [&](unsigned ms) {
+                    now += ms * 1000;
+                    return scenario == AdmissionScenario::Transient ?
+                        DxgiWaitable::Wake::Signalled : DxgiWaitable::Wake::Timeout;
+                },
+                [&] {
+                    if (foreground.load()) return true;
+                    backgroundObserved = true;
+                    return false;
+                },
+                waitWhileIdle, [&](DxgiWaitable::Status) { ++resets; return true; });
+            checked = true;
+        }
+
+        VrrPresentFeedback presentAdaptive(const VrrPresentRequest& request) override
+        {
+            admission.presented(true);
+            return FakeVrrFramePresenter::presentAdaptive(request);
+        }
+
+        std::atomic<bool> checked{false};
+        std::atomic<bool> backgroundObserved{false};
+        std::atomic<bool> foreground{false};
+        bool releasedBeforeRetry = false;
+        unsigned resets = 0;
+    private:
+        const AdmissionScenario scenario;
+        TrackedFrameLifetime& skipped;
+        DxgiWaitable::Admission admission;
+        uint64_t now = 0;
+        unsigned attempts = 0;
+    };
+
+    resetFakeClock();
+    TrackedFrameLifetime first, skipped, next;
+    Presenter backend(scenario, skipped);
+    const bool background = scenario == AdmissionScenario::RegainFocus || scenario == AdmissionScenario::BackgroundFrame;
+    const bool stalled = scenario == AdmissionScenario::Stalled || scenario == AdmissionScenario::RegainFocus;
+    backend.foreground = !background;
+    backend.setSourceFrameReusable(true);
+    PacerTelemetry telemetry;
+    {
+        VrrPacingWorker worker(&backend, enabledConfig(), &telemetry);
+        expect(worker.start(), "worker must start for admission timeout recovery");
+        worker.submit(frame(1, first));
+        expect(backend.waitForPresentCount(1), "playback must start before the timeout");
+        worker.submit(frame(2, skipped));
+        expect(waitFor([&] { return skipped.releases == 1; }),
+               "a frame skipped before rendering must release its decoder surface without a successor");
+        if (background) {
+            expect(waitFor([&] { return backend.backgroundObserved.load(); }),
+                   "the worker must check foreground state after a timeout");
+            if (scenario == AdmissionScenario::RegainFocus) backend.foreground = true;
+        }
+        if (scenario != AdmissionScenario::BackgroundFrame) {
+            expect(waitFor([&] { return backend.checked.load(); }),
+                   "a single timed-out frame must trigger a queue check without a successor");
+        }
+        expect(backend.cancelCount() == 0, "a skipped frame must not re-enter renderer cleanup");
+        if (!stalled) {
+            worker.submit(frame(3, next));
+            expect(backend.waitForPresentCount(2) && backend.presentedFrames() == std::vector<int>{1, 3},
+                   "the next admitted frame must resume presentation");
+        }
+    }
+    expect(backend.releasedBeforeRetry, "recovery must wait without holding the skipped source");
+    expect(backend.resets == unsigned(stalled), "only sustained saturation must reset without another decode");
+    expect(first.releases == 1 && skipped.releases == 1 && next.releases == int(!stalled),
+           "admission recovery must release every surface exactly once");
 }
 
 void testLatePreparedFramePresentsImmediately()
@@ -2080,10 +2182,11 @@ void testTelemetrySnapshotsRemainCumulative()
            "legacy fallback frames must not dilute the separate VRR cost breakdown");
 }
 
-void testSuspendDiscardAndFreshFrame()
+void testSuspendDiscardAndFreshFrame(bool reusable)
 {
     resetFakeClock();
     FakeVrrFramePresenter backend;
+    backend.setSourceFrameReusable(reusable);
     backend.blockPreparation();
     PacerTelemetry telemetry;
     TrackedFrameLifetime first;
@@ -2113,6 +2216,13 @@ void testSuspendDiscardAndFreshFrame()
                "worker must suspend the presenter on its own thread");
         expect(backend.presentCount() == 0,
                "a suspended active frame must not be presented");
+        if (reusable) {
+            expect(waitFor([&] { return first.releases == 1; }),
+                   "a cancelled GPU-complete source must be reusable before restore");
+        }
+        else {
+            expect(first.releases == 0, "an unverified source must remain deferred after cancellation");
+        }
 
         WINDOW_STATE_CHANGE_INFO restored {};
         restored.stateChangeFlags = WINDOW_STATE_CHANGE_RESTORED;
@@ -4865,6 +4975,10 @@ int main()
     runNamed("testQueueCapacityAndDrops(2, VrrLargestQueuedFrames)", [&] { testQueueCapacityAndDrops(2, VrrLargestQueuedFrames); });
     runNamed("testQueueCapacityAndDrops(0, VrrLargestQueuedFrames)", [&] { testQueueCapacityAndDrops(0, VrrLargestQueuedFrames); });
     runNamed("testAdmissionWaitInterruption()", [&] { testAdmissionWaitInterruption(); });
+    runNamed("testAdmissionTimeoutReleasesSource()", [] { testAdmissionTimeoutReleasesSource(AdmissionScenario::Transient); });
+    runNamed("testAdmissionTimeoutReleasesSource(stalled)", [] { testAdmissionTimeoutReleasesSource(AdmissionScenario::Stalled); });
+    runNamed("testAdmissionTimeoutReleasesSource(regainFocus)", [] { testAdmissionTimeoutReleasesSource(AdmissionScenario::RegainFocus); });
+    runNamed("testAdmissionTimeoutReleasesSource(backgroundFrame)", [] { testAdmissionTimeoutReleasesSource(AdmissionScenario::BackgroundFrame); });
     runNamed("testLatePreparedFramePresentsImmediately()", [&] { testLatePreparedFramePresentsImmediately(); });
     runNamed("testQueuedStaleFrameYieldsToFreshSuccessor()", [&] { testQueuedStaleFrameYieldsToFreshSuccessor(); });
     runNamed("testExpiredQueueSkipsBlockingDecode()", [&] { testExpiredQueueSkipsBlockingDecode(); });
@@ -4888,7 +5002,8 @@ int main()
         testSoftwareSmoothingFollowsNativeCadenceOwnership();
     });
     runNamed("testTelemetrySnapshotsRemainCumulative()", [&] { testTelemetrySnapshotsRemainCumulative(); });
-    runNamed("testSuspendDiscardAndFreshFrame()", [&] { testSuspendDiscardAndFreshFrame(); });
+    runNamed("testSuspendDiscardAndFreshFrame()", [] { testSuspendDiscardAndFreshFrame(false); });
+    runNamed("testSuspendDiscardAndFreshFrame(reusable)", [] { testSuspendDiscardAndFreshFrame(true); });
     runNamed("testCancelledPreparedFenceTrace()", [&] { testCancelledPreparedFenceTrace(); });
     runNamed("testDeferredSurfaceLifetime()", [&] { testDeferredSurfaceLifetime(); });
     runNamed("testReusableSurfaceReleasedWithoutSuccessor()", [&] { testReusableSurfaceReleasedWithoutSuccessor(); });

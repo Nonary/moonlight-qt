@@ -1328,7 +1328,7 @@ uint64_t D3D11VARenderer::captureDecodeBoundary()
     // commands. Preserve that exact GPU boundary so rendering this frame does
     // not accidentally wait for every newer decode already in flight.
     lockContext(this);
-    const UINT64 fenceValue = m_D2RFenceValue++;
+    const UINT64 fenceValue = m_D2RFenceValue.fetch_add(1, std::memory_order_relaxed);
     const HRESULT hr = m_DecodeDeviceContext->Signal(
         m_DecodeD2RFence.Get(), fenceValue);
     if (SUCCEEDED(hr)) {
@@ -1355,6 +1355,18 @@ uint64_t D3D11VARenderer::waitForDecode(AVFrame* frame, uint64_t decodeBoundary)
     return observeDecodeReadiness(frame, decodeBoundary).waitUs;
 }
 
+void D3D11VARenderer::handleDecodeFenceFailure()
+{
+    // Decode observation runs outside the render locks. Publish both
+    // eligibility fields together with respect to a concurrent display
+    // refresh, without taking FFmpeg's immediate-context lock.
+    SDL_LockMutex(m_PresentationLock);
+    m_VrrPresentReadyAvailable = false;
+    m_VrrFallbackReason = VrrFallbackReason::AdaptivePresentationUnavailable;
+    SDL_UnlockMutex(m_PresentationLock);
+    queueRenderDeviceReset();
+}
+
 VrrDecodeReadiness D3D11VARenderer::observeDecodeReadiness(AVFrame* frame, uint64_t decodeBoundary)
 {
     if (auto* pyroWaveRef = PyroWaveFrameRef::fromFrame(frame)) {
@@ -1372,9 +1384,7 @@ VrrDecodeReadiness D3D11VARenderer::observeDecodeReadiness(AVFrame* frame, uint6
             "D3D11 VRR decode-ready fence reported device removal (target=%llu device=%x)",
             static_cast<unsigned long long>(decodeBoundary),
             m_DecodeDevice->GetDeviceRemovedReason());
-        m_VrrPresentReadyAvailable = false;
-        m_VrrFallbackReason = VrrFallbackReason::AdaptivePresentationUnavailable;
-        queueRenderDeviceReset();
+        handleDecodeFenceFailure();
         return {0, false, true};
     }
     if (completed >= decodeBoundary) {
@@ -1423,9 +1433,7 @@ VrrDecodeReadiness D3D11VARenderer::observeDecodeReadiness(AVFrame* frame, uint6
             static_cast<unsigned long long>(result.elapsedUs), result.waitCalls,
             eventResult, static_cast<unsigned long>(lastEventResult),
             m_RenderDevice->GetDeviceRemovedReason());
-        m_VrrPresentReadyAvailable = false;
-        m_VrrFallbackReason = VrrFallbackReason::AdaptivePresentationUnavailable;
-        queueRenderDeviceReset();
+        handleDecodeFenceFailure();
         return {0, false, true}; // Failure must never advertise GPU readiness.
     }
     // The decode finished during this wait. A wake on the fence's event is
@@ -1570,9 +1578,7 @@ VrrDecodeReadiness D3D11VARenderer::waitForPyroWaveDecode(const PyroWaveFrameRef
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "PyroWave decode fence reported device removal (target=%llu)",
                      static_cast<unsigned long long>(target));
-        m_VrrPresentReadyAvailable = false;
-        m_VrrFallbackReason = VrrFallbackReason::AdaptivePresentationUnavailable;
-        queueRenderDeviceReset();
+        handleDecodeFenceFailure();
         return {0, false, true};
     }
     if (completed >= target) {
@@ -1599,9 +1605,7 @@ VrrDecodeReadiness D3D11VARenderer::waitForPyroWaveDecode(const PyroWaveFrameRef
                      static_cast<unsigned long long>(result.completedValue),
                      D3D11FenceWait::stopReasonName(result.stopReason),
                      static_cast<unsigned long long>(result.elapsedUs));
-        m_VrrPresentReadyAvailable = false;
-        m_VrrFallbackReason = VrrFallbackReason::AdaptivePresentationUnavailable;
-        queueRenderDeviceReset();
+        handleDecodeFenceFailure();
         return {0, false, true}; // Failure must never advertise GPU readiness.
     }
     return {LiGetMicroseconds() - startUs, true, true};
@@ -1654,7 +1658,7 @@ bool D3D11VARenderer::renderVideo(AVFrame* frame, uint64_t decodeBoundary)
             // conservative render-time signal. Only these decode-context calls
             // need FFmpeg's lock; separate-device presentation never holds it.
             lockContext(this);
-            const UINT64 fenceValue = m_D2RFenceValue++;
+            const UINT64 fenceValue = m_D2RFenceValue.fetch_add(1, std::memory_order_relaxed);
             const HRESULT signalResult = m_DecodeDeviceContext->Signal(
                 m_DecodeD2RFence.Get(), fenceValue);
             bool synchronized = false;
@@ -1914,6 +1918,15 @@ bool D3D11VARenderer::createOverlayVertexBuffer(Overlay::OverlayType type, int w
 bool D3D11VARenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO stateInfo)
 {
     interruptFrameWait(false);
+
+    // A running worker cannot switch to buffered presentation in place.
+    // If the refreshed output no longer supports its presenter, let Session
+    // recreate it. Otherwise every prepare would reject the retained permit.
+    const auto refreshPresenter = [this] {
+        refreshVrrDisplayState();
+        return !m_DecoderParams.enableVrr || checkSupport() == VrrFallbackReason::NoFallback;
+    };
+
     if (stateInfo->stateChangeFlags & WINDOW_STATE_CHANGE_DISPLAY) {
         if (m_CompositionPresenter.active()) {
             // Recreate the manager for the new output. Its statistics identity
@@ -1944,27 +1957,21 @@ bool D3D11VARenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO stateInfo)
         // A same-GPU display move keeps this renderer alive. Serialize the
         // refreshed swapchain eligibility with VRR preparation and Present.
         lockPresentation();
-        if (!retirePreparedVrrFrameForMutation()) {
-            unlockPresentation();
-            return false;
-        }
-        refreshVrrDisplayState();
+        const bool handled = retirePreparedVrrFrameForMutation() && refreshPresenter();
         unlockPresentation();
+        if (!handled) return false;
 
         // We've handled this state change
         stateInfo->stateChangeFlags &= ~WINDOW_STATE_CHANGE_DISPLAY;
     }
 
     if (stateInfo->stateChangeFlags & WINDOW_STATE_CHANGE_SIZE) {
-        // Resize our swapchain and reconstruct size-dependent resources
-
-        DXGI_SWAP_CHAIN_DESC1 swapchainDesc;
-        m_SwapChain->GetDesc1(&swapchainDesc);
-
-        // Exclude concurrent rendering and presentation
+        // ResizeBuffers must preserve the chain's creation flags, including
+        // the frame latency waitable object. Never guess them on query failure.
         lockPresentation();
-
-        if (!retirePreparedVrrFrameForMutation()) {
+        DXGI_SWAP_CHAIN_DESC1 swapchainDesc = {};
+        if (!retirePreparedVrrFrameForMutation() ||
+                m_SwapChain->GetDesc1(&swapchainDesc) != S_OK) {
             unlockPresentation();
             return false;
         }
@@ -2021,9 +2028,9 @@ bool D3D11VARenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO stateInfo)
         // DisplayConfig signal and D3DKMT source after ResizeBuffers so a
         // trace cannot silently carry the old active/total geometry into the
         // new mode.
-        refreshVrrDisplayState();
-
+        const bool handled = refreshPresenter();
         unlockPresentation();
+        if (!handled) return false;
 
         // We've handled this state change
         stateInfo->stateChangeFlags &= ~WINDOW_STATE_CHANGE_SIZE;
@@ -2633,11 +2640,11 @@ void D3D11VARenderer::populateVrrGpuReadyFeedback(
     feedback.gpuReadyTimeUs = m_VrrGpuReadyTimeUs;
 }
 
-void D3D11VARenderer::queueRenderDeviceReset()
+bool D3D11VARenderer::queueRenderDeviceReset()
 {
     SDL_Event event = {};
     event.type = SDL_RENDER_DEVICE_RESET;
-    SDL_PushEvent(&event);
+    return SDL_PushEvent(&event) == 1;
 }
 
 bool D3D11VARenderer::prepareFrameForPresent(AVFrame* frame, uint64_t decodeBoundary,
@@ -2962,7 +2969,7 @@ bool D3D11VARenderer::finishVrrPresentReady(
                 "D3D11 VRR fence snapshot: d2r_decode=%llu d2r_render=%llu d2r_next_signal=%llu r2d_render=%llu r2d_decode=%llu r2d_next_signal=%llu",
                 static_cast<unsigned long long>(m_DecodeD2RFence->GetCompletedValue()),
                 static_cast<unsigned long long>(m_RenderD2RFence->GetCompletedValue()),
-                static_cast<unsigned long long>(m_D2RFenceValue),
+                static_cast<unsigned long long>(m_D2RFenceValue.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(m_RenderR2DFence->GetCompletedValue()),
                 static_cast<unsigned long long>(m_DecodeR2DFence->GetCompletedValue()),
                 static_cast<unsigned long long>(m_R2DFenceValue));
@@ -3005,7 +3012,7 @@ HRESULT D3D11VARenderer::presentPreparedFrame(
     }
     const uint64_t submissionUs = capture ? LiGetMicroseconds() : 0;
     const HRESULT result = parameters.present(*m_SwapChain.Get());
-    m_DxgiAdmission.presented();
+    m_DxgiAdmission.presented(result == S_OK);
     if (capture && result == S_OK) {
         capture->nativeBackendValid = capture->presented = capture->submissionTimeValid = true;
         capture->nativeBackend = VrrNativePresentationBackend::Dxgi;
@@ -3052,6 +3059,38 @@ VrrFallbackReason D3D11VARenderer::checkSupport() const
         VrrFallbackReason::InitializationFailed;
 }
 
+bool D3D11VARenderer::isWindowForeground() const
+{
+    return m_VrrWindowHandle && GetForegroundWindow() == m_VrrWindowHandle;
+}
+
+DxgiWaitable::Wake D3D11VARenderer::waitForDxgiPermit(unsigned timeoutMs)
+{
+    const auto result = WaitForSingleObjectEx(m_DxgiFrameLatencyHandle.Get(), timeoutMs, FALSE);
+    return result == WAIT_OBJECT_0 ? DxgiWaitable::Wake::Signalled :
+        result == WAIT_TIMEOUT ? DxgiWaitable::Wake::Timeout : DxgiWaitable::Wake::Failed;
+}
+
+void D3D11VARenderer::recoverFrameAdmission(uint64_t epoch, const WaitWhileIdle& waitWhileIdle)
+{
+    m_DxgiAdmission.recoverAfterTimeout(epoch, [] { return LiGetMicroseconds(); },
+        [this](unsigned ms) { return waitForDxgiPermit(ms); },
+        [this] { return isWindowForeground(); },
+        waitWhileIdle,
+        [this](DxgiWaitable::Status status) {
+            if (status == DxgiWaitable::Status::Timeout) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "DXGI queue admission timed out %u times in the foreground, requesting renderer reset",
+                    DxgiWaitable::RecoveryTimeouts);
+            }
+            else {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "DXGI queue wait failed during recovery, requesting renderer reset");
+            }
+            return queueRenderDeviceReset();
+        });
+}
+
 VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame,
                                                uint64_t decodeBoundary)
 {
@@ -3078,11 +3117,8 @@ VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame, uint64_t decodeBo
     const auto admissionEpoch = m_DxgiAdmission.epoch();
     if (m_DxgiWaitableActive) {
         const auto admitted = m_DxgiAdmission.acquire(admissionEpoch,
-            [] { return LiGetMicroseconds(); }, [this](unsigned timeoutMs) {
-                const auto result = WaitForSingleObjectEx(m_DxgiFrameLatencyHandle.Get(), timeoutMs, FALSE);
-                return result == WAIT_OBJECT_0 ? DxgiWaitable::Wake::Signalled :
-                    result == WAIT_TIMEOUT ? DxgiWaitable::Wake::Timeout : DxgiWaitable::Wake::Failed;
-            });
+            [] { return LiGetMicroseconds(); }, [this](unsigned ms) { return waitForDxgiPermit(ms); },
+            isWindowForeground());
         if (admitted != DxgiWaitable::Status::Admitted) {
             if (admitted == DxgiWaitable::Status::Failed) queueRenderDeviceReset();
             if (admitted == DxgiWaitable::Status::Timeout) {
@@ -3092,8 +3128,11 @@ VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame, uint64_t decodeBo
                         "DXGI queue admission timed out; skipping frame without rendering");
                     m_DxgiWaitWarningUs = now;
                 }
+                return VrrPrepareResult::skippedBeforeRendering(admissionEpoch);
             }
-            return result;
+            // Calling cancelFrame() here would take the presentation and
+            // shared decode locks and touch the context without an image.
+            return VrrPrepareResult::skippedBeforeRendering();
         }
     }
 
@@ -3101,12 +3140,12 @@ VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame, uint64_t decodeBo
     // on a shared device). With separate devices, renderVideo() takes FFmpeg's
     // lock only around its own decode-context fence calls.
     lockPresentation();
-    m_VrrPresentationLocked = true;
-
     if (m_DxgiWaitableActive && m_DxgiAdmission.interrupted(admissionEpoch)) {
-        releasePreparedVrrFrame();
-        return result;
+        // A transition raced the signal. Keep the permit for the next frame.
+        unlockPresentation();
+        return VrrPrepareResult::skippedBeforeRendering();
     }
+    m_VrrPresentationLocked = true;
 
     // Display-state changes share this lock with preparation through Present.
     // Check eligibility only after taking it so a UI callback cannot replace
@@ -3374,9 +3413,7 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
     feedback.nativeWindowFlags = m_VrrWindowFlags;
     feedback.nativePresentReadyAvailable =
         m_VrrPresentReadyAvailable;
-    feedback.nativeForegroundWindow =
-        m_VrrWindowHandle != nullptr &&
-        GetForegroundWindow() == m_VrrWindowHandle;
+    feedback.nativeForegroundWindow = isWindowForeground();
     feedback.nativeVrrFallbackReason = m_VrrFallbackReason;
     feedback.nativeDesktopMonitorCount = m_VrrDesktopMonitorCount;
     const WindowsVblankVirtualization::Snapshot
@@ -3682,11 +3719,11 @@ VrrPresentFeedback D3D11VARenderer::cancelFrame()
     const bool completionFailed = m_VrrFramePrepared &&
         !finishVrrPresentReady(false);
     populateVrrGpuReadyFeedback(feedback);
-    releasePreparedVrrFrame();
     if (completionFailed) {
         m_VrrFallbackReason = VrrFallbackReason::AdaptivePresentationUnavailable;
-        queueRenderDeviceReset();
     }
+    releasePreparedVrrFrame();
+    if (completionFailed) queueRenderDeviceReset();
     feedback.cancelled = true;
     return feedback;
 }

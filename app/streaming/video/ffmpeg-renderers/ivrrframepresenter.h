@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include "pacer/vrr/presentationtiming.h"
 #include "pacer/vrr/scheduledhandoff.h"
 
@@ -364,12 +366,24 @@ struct VrrPresentRequest {
 };
 
 struct VrrPrepareResult {
+    // No image was acquired and no rendering commands reference the source.
+    static VrrPrepareResult skippedBeforeRendering(std::optional<uint64_t> timeoutEpoch = {})
+    {
+        VrrPrepareResult result;
+        result.feedback.cancelled = true;
+        result.sourceFrameReusable = true;
+        result.admissionTimeoutEpoch = timeoutEpoch;
+        return result;
+    }
+
     bool prepared = false;
     // True only when all backend GPU reads from the decoder-owned AVFrame
     // completed before prepareFrame() returned. The worker may then release
     // that frame before waiting for the presentation target, avoiding decoder
     // surface-pool backpressure while the prepared swap-chain image is held.
     bool sourceFrameReusable = false;
+    // Retry a timed-out queue wait only after returning the unused source.
+    std::optional<uint64_t> admissionTimeoutEpoch;
     // Some acquired images (notably Vulkan swapchain frames) can only be
     // abandoned by submitting them. The worker owns any required wait.
     bool cancellationMaySubmit = false;
@@ -417,6 +431,13 @@ public:
     // Thread-safe interruption only: do not acquire rendering locks or release
     // resources. Called before joining the worker, and on window transitions.
     virtual void interruptFrameWait(bool /*stopping*/) {}
+
+    // Check queue progress after releasing the source. Retain any consumed
+    // permit for the next frame. Between bounded checks the presenter may
+    // sleep on the worker's queue. The synchronous callback returns true
+    // only after an idle timeout. On false, yield to new work or interruption.
+    using WaitWhileIdle = std::function<bool(unsigned timeoutMs)>;
+    virtual void recoverFrameAdmission(uint64_t /*epoch*/, const WaitWhileIdle& /*waitWhileIdle*/) {}
 
     // Some backends select native protection per present; persistent Vulkan
     // Mailbox already provides it. Vulkan Immediate/FIFO return false and keep

@@ -764,6 +764,9 @@ Cancellation is backend-specific: some presenters may need a native submission
 to release an acquired image. The worker accounts for that feedback and any
 required spacing instead of assuming cancellation has no timing effect.
 D3D11 cancellation unbinds its render target and does not use Present to cancel.
+If the worker is interrupted during preparation, cancellation still runs for a
+prepared image. A source already reported reusable can return to the decoder
+before restore. Other sources keep the normal deferred lifetime.
 
 Shutdown sets stop state, wakes and joins the worker, discards remaining queued
 frames, closes the trace, and conditionally saves calibration. The final
@@ -1423,6 +1426,11 @@ FFmpeg's lock; `renderVideo()` and `captureDecodeBoundary()` take it only
 around decode-context `Signal`/`Wait`/`Flush`. Lock order is presentation, then
 context.
 
+Decode-fence observation takes neither lock while waiting. On failure it
+publishes the readiness and fallback state under the presentation mutex so
+a concurrent display refresh sees a consistent result. Failure diagnostics
+sample the decoder's next fence value atomically without blocking submission.
+
 Preparation binds and clears the backbuffer, renders video and overlays, and sets
 colorspace/HDR state. Direct decoder texture binding follows stock Moonlight on
 Intel and on separate decode/render devices. AMD/NVIDIA single-device sessions
@@ -1601,6 +1609,33 @@ Only active DXGI playback acquires its queue permit. Composition submits the
 ready image for the controller's deadline, then the worker holds the next
 dequeue until that deadline. This permits one future target at a time without
 adding a refresh to the current frame.
+
+If waitable DXGI admission times out after 50 ms, the worker drops the frame
+without entering renderer cancellation or retaining the unused decoder surface.
+Once a Present has succeeded, the worker checks the same waitable object again
+after releasing the source, before dequeuing another frame. These interruptible
+waits hold neither the presentation lock nor the decoder context lock. A signal
+reserves the permit for the next frame. A window change or shutdown ends the
+check. While the window is in the background, the worker stops probing DXGI
+and waits on the frame queue. New work takes precedence. Focus changes alone
+do not wake that queue, so an idle worker checks focus every 250 ms and starts
+a fresh timeout count when focus returns. After 20 consecutive foreground
+timeouts in one window epoch (including the original wait only if the window
+was in the foreground both at its start and when recovery began),
+the worker requests a renderer reset through SDL even if no further decoder
+output arrives. A queued reset disarms recovery until another successful
+Present. If SDL rejects the event, an idle worker waits 250 ms and checks
+admission again with a fresh timeout budget. Pending frames and window or
+shutdown notifications take priority during this wait. A late wake for an
+already consumed frame leaves the idle check active. Source silence alone
+cannot trigger a reset.
+
+After an in-place resize or display move, D3D11 checks the running presenter's
+support again under the presentation lock. A failed swapchain descriptor query
+or loss of native support returns the window event to Session for renderer
+recreation and an IDR request. This also covers a worker retaining an admitted
+permit, which would otherwise skip the wait and repeatedly reject preparation.
+
 System-relative presentation time is QPC scaled to 100 ns with the actual QPC
 frequency, a conversion documented in Microsoft's [Composition Swapchain timing guidance](https://learn.microsoft.com/en-us/windows/win32/comp_swapchain/comp-swapchain-examples#present-queue-and-timing).
 The presenter uses the same reference clock to interpret independent-flip
