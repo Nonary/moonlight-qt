@@ -5,8 +5,8 @@
 // submission anywhere inside one refresh window therefore reaches the screen
 // at the same instant: the compositor absorbs it. Crossing a cutoff costs a
 // whole refresh. These scenarios drive the production controller through that
-// display, feed back its presentation reports the way the Vulkan presenter
-// does, and compare what reaches the screen with the source cadence.
+// display, feed back Vulkan presentation reports or DXGI refresh references,
+// and compare what reaches the screen with the source cadence.
 //
 // The comparison policy is the unified buffer as it ran on fixed refresh
 // before RefreshSlots: the VRR controller with a synchronized presenter.
@@ -73,6 +73,15 @@ public:
 
     uint64_t refreshUs(uint64_t index) const { return m_PhaseUs + uint64_t(std::llround(double(index) * m_PeriodUs)); }
 
+    uint64_t lastRefreshUs(uint64_t nowUs) const
+    {
+        // A cutoff can already have passed for a refresh still in the future.
+        if (!m_Next) return 0;
+        const auto last = refreshUs(m_Next - 1);
+        if (last <= nowUs) return last;
+        return m_Next > 1 ? refreshUs(m_Next - 2) : 0;
+    }
+
     void advance(uint64_t toUs)
     {
         // Each refresh latches what was submitted before its cutoff.
@@ -134,6 +143,7 @@ struct Policy {
     const char* name;
     bool fixedRefresh;
     bool framePacing;
+    bool dxgi = false;
 };
 
 template<class MakeInput>
@@ -205,7 +215,15 @@ Outcome run(const Policy& policy, int latencyMode, Queue queue, uint64_t phaseUs
         observation.ready = ready;
         observation.deadline = d.originalScanoutUs;
         observation.observed = submitUs;
-        if (const auto report = display.poll(submitUs)) {
+        if (policy.dxgi) {
+            // SyncQPCTime anchors the grid independently of the present ID.
+            observation.dxgi = true;
+            observation.sampleTime = display.lastRefreshUs(submitUs);
+            observation.sampleValid = observation.sampleTime != 0;
+            observation.timeKind = Vrr13::PresentationTimeKind::RefreshReference;
+            observation.uncertainty = 50;
+        }
+        else if (const auto report = display.poll(submitUs)) {
             observation.sampleValid = true;
             observation.sampleId = report->id;
             observation.sampleTime = report->displayUs;
@@ -449,7 +467,7 @@ void testConsecutiveFrames(bool early, uint64_t handoffUs = 0)
             input.handoffUs = handoffUs;
         }
         return input;
-    }, 192, 175, 60, 120, &results);
+    }, 192, 175, 60, 120, &results, 10000);
     check(outcome.events == 0 && outcome.dropped == 0 && !results[181].replacementRequested,
           paced.name, "preserve two-refresh intervals and submit frame 181 without waiting for a replacement",
           "%.0f uneven intervals, %.0f drops, replacement %d",
@@ -476,9 +494,10 @@ void testFractionalCadence(int sourceHz, int displayHz, uint64_t phaseUs)
     check(outcome.dropped == 0 && maxResidenceUs < periodUs, paced.name,
           "present all frames without accumulating a source interval of worker residence",
           "%.0f drops, max residence %" PRIu64 " us", outcome.dropped, maxResidenceUs);
-    const auto elapsed = results[359].shownUs - results[59].shownUs;
-    check(std::llabs(int64_t(elapsed) - int64_t(300000000 / sourceHz)) <= 1000000 / displayHz,
-          paced.name, "keep the average incoming rate across 300 frames", "%" PRIu64 " us", elapsed);
+    const auto elapsed = int64_t(results[359].shownUs) - int64_t(results[59].shownUs);
+    check(results[59].shownUs && results[359].shownUs &&
+          std::llabs(elapsed - 300000000 / sourceHz) <= 1000000 / displayHz,
+          paced.name, "keep the average incoming rate across 300 frames", "%" PRId64 " us", elapsed);
 }
 
 void testReadinessOnFractionalCadence(uint64_t phaseUs)
@@ -577,9 +596,9 @@ void testMatchedCutoffFeedback(bool missed)
           "missed %d, hold %" PRIu64 ", planned %" PRIu64, int(missed), next.holdUntilUs, next.refreshUs);
 }
 
-void testLongIntegralCadence(int sourceHz, int displayHz, uint64_t phaseUs, size_t frames)
+void testLongIntegralCadence(int sourceHz, int displayHz, uint64_t phaseUs, size_t frames, bool dxgi = false)
 {
-    const Policy paced{"long exact-ratio FIFO", true, true};
+    const Policy paced{"long exact-ratio FIFO", true, true, dxgi};
     std::vector<FrameResult> results;
     const auto outcome = run(paced, 1, Queue::Fifo, phaseUs, [](size_t, Rng&) { return Input{}; },
                              frames, 0, sourceHz, displayHz, &results);
@@ -587,7 +606,7 @@ void testLongIntegralCadence(int sourceHz, int displayHz, uint64_t phaseUs, size
         return frame.replacementRequested;
     });
     check(outcome.events == 0 && outcome.dropped == 0 && replacements == 0,
-          paced.name, "keep the exact refresh ratio without drift or release after 105 seconds",
+          paced.name, "keep the exact refresh ratio without drift or release",
           "%d on %d Hz, %.0f uneven intervals, %.0f drops, %td replacement requests",
           sourceHz, displayHz, outcome.events, outcome.dropped, replacements);
 }
@@ -612,12 +631,36 @@ void testTimestampDeparture(uint32_t extraRtpTicks)
           outcome.dropped, outlier.targetUs, outlier.submissionUs, returned.decodedUs);
 }
 
-void testReturnAfterSourceGap(bool twoEarly = false)
+void testDxgiVariableCadence(size_t halfCycle, uint32_t stepTicks)
 {
-    const Policy paced{"60-on-60/source-gap", true, true};
+    // The host alternates slower and faster runs, averaging exactly 60 FPS.
+    // Move decode completion with the RTP clock so delivery adds no jitter.
+    const Policy paced{"60-on-60/DXGI variable source", true, true, true};
+    std::vector<FrameResult> results;
+    const auto outcome = run(paced, 1, Queue::Fifo, 9000, [=](size_t i, Rng&) {
+        const auto phase = i % (2 * halfCycle);
+        Input input;
+        input.extraRtpTicks = uint32_t(std::min(phase, 2 * halfCycle - phase)) * stepTicks;
+        input.readyDelayUs = input.extraRtpTicks * 100 / 9;
+        return input;
+    }, 1800, 60, 60, 60, &results);
+    uint64_t maxResidenceUs = 0;
+    for (const auto& frame : results) {
+        if (frame.submissionUs)
+            maxResidenceUs = std::max(maxResidenceUs, frame.submissionUs - frame.decodedUs);
+    }
+    check(outcome.dropped == 0 && maxResidenceUs < 33334, paced.name,
+          "stay within the worker's two-frame age allowance across repeated source cycles",
+          "half-cycle %zu, %.0f drops, max residence %" PRIu64 " us",
+          halfCycle, outcome.dropped, maxResidenceUs);
+}
+
+void testReturnAfterSourceGap(bool twoEarly = false, bool dxgi = false)
+{
+    const Policy paced{"60-on-60/source-gap", true, true, dxgi};
     std::vector<FrameResult> results;
     const size_t normalFrame = twoEarly ? 182 : 181;
-    const uint64_t decodeLatencyUs = twoEarly ? 40000 : kBaseLatencyUs;
+    const uint64_t decodeLatencyUs = 40000;
     const auto outcome = run(paced, 1, Queue::Fifo, 9000, [twoEarly, normalFrame](size_t i, Rng&) {
         Input input;
         input.omitted = i == 179;
@@ -719,6 +762,12 @@ int main(int argc, char** argv)
         {"healthy-control", [] { testConsecutiveFrames(false); }},
         {"source-gap", [] { testReturnAfterSourceGap(); }},
         {"extended-source-gap", [] { testReturnAfterSourceGap(true); }},
+        {"dxgi-source-gap", [] { testReturnAfterSourceGap(true, true); }},
+        {"dxgi-60hz", [] { testLongIntegralCadence(60, 60, 9000, 60000, true); }},
+        {"dxgi-variable", [] {
+            testDxgiVariableCadence(1, 900);
+            testDxgiVariableCadence(4, 450);
+        }},
         {"fractional", [] { testFractionalCadence(60, 100, 8000); }},
         {"fractional-phase", [] { testFractionalCadence(60, 100, 3000); }},
         {"integer-control", [] { testFractionalCadence(50, 100, 8000); }},

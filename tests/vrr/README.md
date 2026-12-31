@@ -329,6 +329,13 @@ dropped frame. Contracts: Frame Pacing never spends latency without removing
 disturbances, stays within the profile's allowance, and absorbed timing costs
 neither score nor a refresh. It also checks grid learning from refresh reports.
 
+The DXGI cases use a refresh clock independent of present IDs. Run
+`tst_fixedrefresh dxgi-60hz` for 60,000 steady frames, `dxgi-source-gap`
+for recovery after a skipped frame, and `dxgi-variable` for alternating
+source intervals averaging 60 FPS. These simulations measure controller
+decisions and modeled FIFO delivery. The worker's queue capacity and stale
+frame checks are exercised separately by `tst_vrrpacingworker`.
+
 ## Capture and exact replay
 
 The worker writes schema-6 captures as compressed `.vrrtrace` files or CSV.

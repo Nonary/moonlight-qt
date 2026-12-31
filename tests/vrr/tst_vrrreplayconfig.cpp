@@ -131,6 +131,7 @@ void VrrReplayConfigTest::fixedRefreshPolicyRoundTrip()
     QVERIFY2(applyVrrReplayControllerSnapshot(historical, restored, error), qPrintable(error));
     QCOMPARE(restored.fixedRefreshSlots, uint64_t(6));
     QVERIFY(!applyVrrReplayControllerSnapshot({{"fixed_refresh_slots", 8}}, restored, error));
+    QVERIFY2(error.contains("0..7"), qPrintable(error));
 }
 
 void VrrReplayConfigTest::initialCalibrationPolicyRoundTrip()

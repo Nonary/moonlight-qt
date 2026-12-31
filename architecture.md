@@ -1334,15 +1334,26 @@ refresh and the longest that missed one with the previous refresh empty;
 reports are matched to their present IDs, and the prior is 2 ms. Until the grid
 is valid the frame is handed over as soon as it is ready and not scored.
 
-Worker-paced presenters (`fixed_refresh_slots` 1 or 3: Mailbox, Gamescope FIFO,
-DXGI flip, buffered FIFO) receive a refresh plan:
+Worker-paced presenters (including DXGI flip, Mailbox and buffered FIFO)
+receive a refresh plan. Live sessions use `fixed_refresh_slots` 7 with Frame
+Pacing and 3 without it. Replay retains the original policy (1) and its
+intermediate revisions (4–6).
 
 - The frame's earliest refresh is the first whose cutoff follows its expected
   readiness. Rendering starts immediately; nothing is retimed within a refresh.
-- With Frame Pacing (1), consecutive source frames keep consecutive refreshes
-  (the source interval rounded to refreshes). A frame waits only until its
-  predecessor's refresh, so a mailbox never replaces it and a FIFO never queues
-  two. Without Frame Pacing (3) the frame goes to the compositor when ready.
+- With Frame Pacing, consecutive frames carry the rounding error across
+  source intervals. This preserves fractional rates and lets a short interval
+  offset a longer one. Submission waits for the refresh before the intended
+  slot and for the previous frame's occupied refresh to pass. After skipped
+  frames, the survivor can take the first available slot. The original source
+  phase still governs whether the next frame is late. A source discontinuity
+  starts a new phase. Without Frame Pacing the worker submits when ready.
+- The controller keeps a conservative estimate of the occupied refresh for
+  the hold. It estimates cadence from submission time using a tighter cutoff
+  and can correct it with a matched report for the latest submission.
+  DXGI refresh references keep the slot times aligned with the learned grid
+  even when the nominal period rounds to a whole number of microseconds.
+  They supply no per-frame cutoff evidence.
 - A late frame lands on a later refresh. The frames after it then carry a whole
   refresh of standing lead. That lead is kept while frames that needed it, the
   handoff after any hold included, exceed half the timing target's allowance

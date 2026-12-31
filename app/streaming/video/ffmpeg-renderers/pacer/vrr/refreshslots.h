@@ -165,6 +165,15 @@ public:
         }
         m_PhaseUs = uint64_t(int64_t(m_PhaseUs) + std::max<int64_t>(steps, 0) * period + residual / 4);
         m_GridSamples = std::min<size_t>(m_GridSamples + 1, 1u << 20);
+        if (m_HaveShown && m_Config.framePacing && m_Config.cadencePolicy == CadencePolicy::ConfirmedOccupancy) {
+            // These are slot identities on the learned grid. Repeatedly adding
+            // the rounded 16667 us period would push the FIFO hold a full
+            // refresh late every 50000 frames at 60 Hz. A DXGI clock reference
+            // refines the grid even when it cannot identify a displayed frame.
+            m_LastShownUs = nearestRefresh(m_LastShownUs);
+            m_LastCadenceUs = nearestRefresh(m_LastCadenceUs);
+            if (m_LastSkippedCadenceUs) m_LastSkippedCadenceUs = nearestRefresh(m_LastSkippedCadenceUs);
+        }
     }
 
     // A frame's submission and the refresh it was reported on.
@@ -192,9 +201,7 @@ public:
                 submittedUs == m_LastCadenceSubmissionUs &&
                 (refreshes == 0 || missedCutoff)) {
             // Only the latest submission can still anchor the next plan.
-            const uint64_t shown = refreshAtOrAfter(displayUs - std::min(displayUs, period / 2));
-            m_LastShownUs = shown;
-            m_LastCadenceUs = keepSlotTime(m_LastCadenceUs, shown, period);
+            m_LastShownUs = m_LastCadenceUs = nearestRefresh(displayUs);
         }
     }
 
@@ -248,6 +255,8 @@ public:
             const bool reconcileOccupancy = m_Config.cadencePolicy == CadencePolicy::ConfirmedOccupancy;
             const bool trackPhase = reconcileOccupancy || m_Config.cadencePolicy == CadencePolicy::TrackSourcePhase;
             const bool unsettledSource = trackPhase && sourceDiscontinuity;
+            const bool skipped = m_LastShownFrameNumber >= 0 &&
+                int64_t(frameNumber) - m_LastShownFrameNumber > 1 + int(m_ReleasePending);
             const uint64_t sourceDeltaUs = sourceUs > m_LastShownSourceUs ? sourceUs - m_LastShownSourceUs : 0;
             uint64_t steps = 1;
             if (trackPhase && !unsettledSource) {
@@ -261,7 +270,18 @@ public:
                     1000000 + (int64_t(period) - int64_t(m_Config.periodUs)) * rate : int64_t(period);
                 const int64_t movement = int64_t(sourceDeltaUs) * scale + m_CadenceRemainder;
                 steps = std::max<int64_t>(1, (movement + cadencePeriod / 2) / cadencePeriod);
-                p.cadenceRemainder = std::max(-cadencePeriod / 2, movement - int64_t(steps) * cadencePeriod);
+                // Short intervals still occupy at least one slot. Keep the
+                // full error across consecutive frames so a compensating
+                // long interval doesn't add another slot on every cycle.
+                p.cadenceRemainder = movement - int64_t(steps) * cadencePeriod;
+                if (!reconcileOccupancy || skipped)
+                    p.cadenceRemainder = std::max(-cadencePeriod / 2, p.cadenceRemainder);
+                else if (steps == 1 && p.cadenceRemainder > 0 &&
+                         p.earliestRefreshUs > m_LastCadenceUs + period + period / 4) {
+                    // Readiness already crossed the slot boundary that the
+                    // fractional interval was approaching. Count it once.
+                    p.cadenceRemainder -= cadencePeriod;
+                }
             }
             else if (!trackPhase) {
                 steps = std::max<uint64_t>(1, (sourceDeltaUs + period / 2) / period);
@@ -278,8 +298,6 @@ public:
                 cadence = std::min(cadence, std::max(m_LastShownUs + period, p.earliestRefreshUs));
             }
             else if (trackPhase || m_Config.cadencePolicy == CadencePolicy::SkippedFrames) {
-                const bool skipped = m_LastShownFrameNumber >= 0 &&
-                    int64_t(frameNumber) - m_LastShownFrameNumber > 1 + int(m_ReleasePending);
                 if (skipped) {
                     // Bound occupancy for a survivor, retaining source phase
                     // for lateness decisions until it catches up.
@@ -374,8 +392,7 @@ public:
             // the fractional steps from the submission's refresh, including
             // a slip only when it crosses the tighter occupancy cutoff.
             if (reconcileOccupancy) {
-                const uint64_t occupied = refreshAtOrAfter(submissionUs + occupancyCutoffLeadUs());
-                m_LastCadenceUs = keepSlotTime(p.refreshUs, occupied, period);
+                m_LastCadenceUs = refreshAtOrAfter(submissionUs + occupancyCutoffLeadUs());
             }
             else {
                 m_LastCadenceUs = std::max(p.refreshUs, refreshAfter(submissionUs));
@@ -420,9 +437,9 @@ private:
     struct Counts { uint64_t frames = 0, missed = 0, needed = 0; };
     struct Bucket { uint64_t tick = 0; Counts counts; };
 
-    static uint64_t keepSlotTime(uint64_t planned, uint64_t occupied, uint64_t period)
+    uint64_t nearestRefresh(uint64_t timeUs) const
     {
-        return std::max(planned, occupied) - std::min(planned, occupied) <= period / 4 ? planned : occupied;
+        return refreshAtOrAfter(timeUs - std::min(timeUs, periodUs() / 2));
     }
 
     void cutoffBounds(uint64_t& made, uint64_t& missed) const
