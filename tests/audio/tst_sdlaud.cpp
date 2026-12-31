@@ -276,6 +276,17 @@ int main() {
               "startup must allow a full pull before learning its size");
     }
 
+    for (int burst : {960, 1440}) {
+        sim = {};
+        sim.burst = burst;
+        sim.pull = 1024;
+        sim.reportedPull = 720;
+        sim.run("large host bursts during startup");
+        const double target = (sim.pull + burst) / 96.0 + 5;
+        check(!sim.dropped && !sim.underruns && std::abs(sim.last - target) < 0.5,
+              "regular bursts must fit before the first burst median is available");
+    }
+
     sim = {};
     sim.pull = 24000;
     sim.reportedPull = 32768;

@@ -181,6 +181,7 @@ SdlAudioRenderer::SdlAudioRenderer()
       m_LastPacketTime(0),
       m_QueueWritePending(false),
       m_SubmittedFrames(0),
+      m_StartupBurstFrames(0),
       m_BurstFrames(0),
       m_RestartWindow(false),
       m_Underruns(0),
@@ -507,6 +508,12 @@ void SdlAudioRenderer::trackBurst(int frames, bool sameBurst, Uint64 now)
         m_CurrentBurstFrames = frames;
     }
 
+    // Let the monitor size the queue before the next burst arrives. Bound
+    // this early estimate to one packet plus the pending-audio allowance.
+    if (!m_BurstFrames && m_CurrentBurstFrames > m_StartupBurstFrames) {
+        m_StartupBurstFrames = SDL_min(m_CurrentBurstFrames, frames + kBacklogMs * m_SampleRate / 1000);
+    }
+
     // Publish the median burst size once a second
     if (now - m_BurstWindowStart >= SDL_GetPerformanceFrequency()) {
         if (m_BurstSampleCount >= 10) {
@@ -568,6 +575,7 @@ void SdlAudioRenderer::driftMonitorLoop()
     Uint64 windowStart = SDL_GetPerformanceCounter();
     bool learningPeriod = true;
     int provisionalPull = m_ReportedPullFrames;
+    int provisionalBurst = fallback;
     Uint64 lastUnderrun = windowStart;
     Uint64 lastMarginChange = windowStart;
     Uint64 lastStats = windowStart;
@@ -601,8 +609,9 @@ void SdlAudioRenderer::driftMonitorLoop()
         // behind count toward the average.
         if (m_RestartWindow.exchange(false) || lastPacket == 0 ||
             now - lastPacket > freq * kRestartGapMs / 1000) {
-            if (provisionalPull != pullFrames) {
+            if (provisionalPull != pullFrames || provisionalBurst != burstFrames) {
                 provisionalPull = pullFrames;
+                provisionalBurst = burstFrames;
                 m_QueueLimitFrames = queueLimitFrames(m_TargetFrames, provisionalPull, burstFrames);
             }
             m_CorrectionPpm = 0.0f;
@@ -623,6 +632,16 @@ void SdlAudioRenderer::driftMonitorLoop()
             pulls.observe(now, level, submitted);
         }
 
+        // The first burst can exceed the 10 ms fallback. Use it only for
+        // queue headroom, never for the target or the median history.
+        if (learningPeriod) {
+            const int startupBurst = m_StartupBurstFrames;
+            if (startupBurst > provisionalBurst) {
+                provisionalBurst = startupBurst;
+                m_QueueLimitFrames = queueLimitFrames(m_TargetFrames, provisionalPull, provisionalBurst);
+            }
+        }
+
         // Allow real-time growth while learning an underreported period.
         // If the device later switches to larger pulls, the old cap can
         // truncate every measurement. Allow up to the last observed interval
@@ -636,7 +655,7 @@ void SdlAudioRenderer::driftMonitorLoop()
             const int frames = (int)(elapsed * m_SampleRate / freq);
             if (frames >= provisionalPull) {
                 provisionalPull = frames + fallback;
-                m_QueueLimitFrames = queueLimitFrames(m_TargetFrames, provisionalPull, burstFrames);
+                m_QueueLimitFrames = queueLimitFrames(m_TargetFrames, provisionalPull, provisionalBurst);
             }
         }
 
@@ -663,6 +682,7 @@ void SdlAudioRenderer::driftMonitorLoop()
         }
         if (maxBurst > 0) {
             burstFrames = maxBurst;
+            provisionalBurst = burstFrames;
         }
 
         const Uint32 underruns = m_Underruns;
@@ -692,7 +712,7 @@ void SdlAudioRenderer::driftMonitorLoop()
         const int target = halfSwing + marginFrames;
         m_TargetFrames = target;
         provisionalPull = pullFrames;
-        m_QueueLimitFrames = queueLimitFrames(target, pullFrames, burstFrames);
+        m_QueueLimitFrames = queueLimitFrames(target, pullFrames, provisionalBurst);
 
         const double average = levelSum / levelCount;
         const double correction = SDL_clamp(kGainPpmPerMs * (average - target) / framesPerMs,

@@ -51,6 +51,7 @@ private:
     std::atomic<Uint64> m_LastPacketTime;
     std::atomic<bool> m_QueueWritePending;
     std::atomic<Uint32> m_SubmittedFrames;
+    std::atomic<int> m_StartupBurstFrames;
     std::atomic<int> m_BurstFrames;
     std::atomic<bool> m_RestartWindow;
     std::atomic<Uint32> m_Underruns;
