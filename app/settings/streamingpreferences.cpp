@@ -80,6 +80,9 @@
 #define SER_STEAMCONTROLLERHAPTICBOOST "steamcontrollerhapticboost"
 #define SER_STEAMCONTROLLERHAPTICPULSESCALE "steamcontrollerhapticpulsescale"
 #define SER_STEAMCONTROLLERHAPTICMASTERGAIN "steamcontrollerhapticmastergain"
+#define SER_DUALSENSEHAPTICSGAIN "dualsensehapticsgain"
+#define SER_DUALSENSESPEAKERVOLUME "dualsensespeakervolume"
+#define SER_DUALSENSETRIGGERSTRENGTH "dualsensetriggerstrength"
 #define SER_KEEPAWAKE "keepawake"
 #define SER_LANGUAGE "language"
 #define SER_RENDERER "renderer"
@@ -272,6 +275,11 @@ void StreamingPreferences::reload()
     steamControllerHapticBoost = qBound(0, settings.value(SER_STEAMCONTROLLERHAPTICBOOST, 0).toInt(), 30);
     steamControllerHapticPulseScale = qBound(100, settings.value(SER_STEAMCONTROLLERHAPTICPULSESCALE, 100).toInt(), 400);
     steamControllerHapticMasterGain = qBound(0, settings.value(SER_STEAMCONTROLLERHAPTICMASTERGAIN, 0).toInt(), 24);
+    dualSenseHapticsGainPercent = settings.value(SER_DUALSENSEHAPTICSGAIN, 100).toInt();
+    if (dualSenseHapticsGainPercent < 0) dualSenseHapticsGainPercent = 100;
+    else if (dualSenseHapticsGainPercent != 0) dualSenseHapticsGainPercent = qBound(50, dualSenseHapticsGainPercent, 400);
+    dualSenseSpeakerPercent = qBound(0, settings.value(SER_DUALSENSESPEAKERVOLUME, 100).toInt(), 100);
+    dualSenseTriggerStrengthPercent = qBound(0, settings.value(SER_DUALSENSETRIGGERSTRENGTH, 100).toInt(), 150);
     audioConfig = static_cast<AudioConfig>(settings.value(SER_AUDIOCFG,
                                                   static_cast<int>(AudioConfig::AC_STEREO)).toInt());
     videoCodecConfig = static_cast<VideoCodecConfig>(settings.value(SER_VIDEOCFG,
@@ -537,6 +545,9 @@ void StreamingPreferences::save()
     settings.setValue(SER_STEAMCONTROLLERHAPTICBOOST, steamControllerHapticBoost);
     settings.setValue(SER_STEAMCONTROLLERHAPTICPULSESCALE, steamControllerHapticPulseScale);
     settings.setValue(SER_STEAMCONTROLLERHAPTICMASTERGAIN, steamControllerHapticMasterGain);
+    settings.setValue(SER_DUALSENSEHAPTICSGAIN, dualSenseHapticsGainPercent);
+    settings.setValue(SER_DUALSENSESPEAKERVOLUME, dualSenseSpeakerPercent);
+    settings.setValue(SER_DUALSENSETRIGGERSTRENGTH, dualSenseTriggerStrengthPercent);
 }
 
 void StreamingPreferences::setDiagnosticsStatus(const QString& message)

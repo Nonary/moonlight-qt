@@ -488,6 +488,25 @@ int SdlGamepadKeyNavigation::getConnectedGamepads()
     return count;
 }
 
+bool SdlGamepadKeyNavigation::dualSenseConnected() const
+{
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+    // Same source as connectedGamepads(): the controllers opened by this class.
+    for (SDL_GameController* gc : m_Gamepads) {
+        if (SDL_GameControllerGetType(gc) ==
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+                SDL_CONTROLLER_TYPE_PS5
+#else
+                -1
+#endif
+        ) {
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
 QString SdlGamepadKeyNavigation::familyForControllerType(int type)
 {
     QString family = "xbox"; // Unknown and older SDL devices use ABXY prompts.

@@ -18,6 +18,7 @@ class SdlGamepadKeyNavigation : public QObject
     Q_PROPERTY(int connectedGamepads READ connectedGamepads NOTIFY navigationStateChanged)
     Q_PROPERTY(QString inputMethod READ inputMethod NOTIFY navigationStateChanged)
     Q_PROPERTY(QString controllerFamily READ controllerFamily NOTIFY navigationStateChanged)
+    Q_PROPERTY(bool dualSenseConnected READ dualSenseConnected NOTIFY navigationStateChanged)
 
 public:
     SdlGamepadKeyNavigation(StreamingPreferences* prefs);
@@ -27,6 +28,7 @@ public:
     int connectedGamepads() const { return m_Gamepads.size(); }
     QString inputMethod() const { return m_InputMethod; }
     QString controllerFamily() const { return m_ControllerFamily; }
+    bool dualSenseConnected() const;
     Q_INVOKABLE bool currentUiNavMode() const { return m_UiNavMode; }
     Q_INVOKABLE void enable();
 

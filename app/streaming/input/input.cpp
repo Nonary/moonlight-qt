@@ -3,6 +3,7 @@
 #include "streaming/session.h"
 #include "settings/mappingmanager.h"
 #include "streaming/input/dualsensehaptics.h"
+#include "dualsenseuserlevels.h"
 #include "streaming/input/steamcontroller/steamcontrollerhost.h"
 #include "path.h"
 #include "utils.h"
@@ -248,6 +249,8 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     m_SteamHost = nullptr;
     m_SteamController = nullptr;
     SDL_zero(m_SteamLinkGeneration);
+    DualSenseUserLevels::set(prefs.dualSenseHapticsGainPercent, prefs.dualSenseSpeakerPercent,
+                             prefs.dualSenseTriggerStrengthPercent);
     if (prefs.steamControllerDriver) {
         SteamControllerConfig config;
         config.motion = prefs.steamControllerMotion;

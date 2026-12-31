@@ -251,6 +251,9 @@ public:
     Q_PROPERTY(int steamControllerHapticBoost MEMBER steamControllerHapticBoost NOTIFY steamControllerChanged)
     Q_PROPERTY(int steamControllerHapticPulseScale MEMBER steamControllerHapticPulseScale NOTIFY steamControllerChanged)
     Q_PROPERTY(int steamControllerHapticMasterGain MEMBER steamControllerHapticMasterGain NOTIFY steamControllerChanged)
+    Q_PROPERTY(int dualSenseHapticsGainPercent MEMBER dualSenseHapticsGainPercent NOTIFY dualSenseLevelsChanged)
+    Q_PROPERTY(int dualSenseSpeakerPercent MEMBER dualSenseSpeakerPercent NOTIFY dualSenseLevelsChanged)
+    Q_PROPERTY(int dualSenseTriggerStrengthPercent MEMBER dualSenseTriggerStrengthPercent NOTIFY dualSenseLevelsChanged)
     Q_PROPERTY(Language language MEMBER language NOTIFY languageChanged);
 
     Q_INVOKABLE bool retranslate();
@@ -335,6 +338,10 @@ public:
     int steamControllerHapticBoost;       // dB added to Steam's 0x82 tick/click gain byte (0, 6, 12, 20)
     int steamControllerHapticPulseScale;  // percent of the 0x81 pulse on-time (100, 150, 200, 300)
     int steamControllerHapticMasterGain;  // dB written as setting 76 in the link settings (0 = not written, 6, 12)
+    // DualSense (PS5) levels: applied at the next stream
+    int dualSenseHapticsGainPercent;      // 0 = haptics off, else 50..400
+    int dualSenseSpeakerPercent;          // 0..100
+    int dualSenseTriggerStrengthPercent;  // 0..150
 
 private:
     VrrTimingOptions m_VrrTimingOptions = VrrTimingOptions::preset(1);
@@ -388,6 +395,7 @@ signals:
     void swapFaceButtonsChanged();
     void captureSysKeysModeChanged();
     void steamControllerChanged();
+    void dualSenseLevelsChanged();
     void keepAwakeChanged();
     void languageChanged();
     void rendererSelectionChanged();
