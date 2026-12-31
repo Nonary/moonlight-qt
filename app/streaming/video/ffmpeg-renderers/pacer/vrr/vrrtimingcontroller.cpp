@@ -427,8 +427,8 @@ VrrTimingParameters vrrTimingParametersForSession(
         parameters.playoutSmoothingResetSlewUs = 0;
     }
     if (fixedRefresh) {
-        parameters.fixedRefreshSlots = nativeScheduledPresentation ? 2 :
-            sessionConfig.smoothFrameTiming ? 1 : 3;
+        parameters.fixedRefreshSlots = nativeScheduledPresentation ? VrrFixedRefreshNative :
+            sessionConfig.smoothFrameTiming ? VrrFixedRefreshPaced : VrrFixedRefreshImmediate;
         // Replacement sheds phase measured against sub-refresh targets. The
         // refresh plan releases whole refreshes of lead itself.
         parameters.playoutCeilingPhaseReplacement = 0;
@@ -494,10 +494,11 @@ void VrrTimingController::reset()
 void VrrTimingController::configureRefreshSlots()
 {
     Vrr13::RefreshSlots::Config refreshConfig;
-    refreshConfig.periodUs = m_Parameters.fixedRefreshSlots != 0 ? m_DisplayPeriodUs : 0;
+    refreshConfig.periodUs = m_Parameters.fixedRefreshSlots != VrrFixedRefreshOff ? m_DisplayPeriodUs : 0;
+    refreshConfig.nominalRefreshHz = m_Config.displayRefreshHz;
     refreshConfig.targetPerMillion = m_Parameters.playoutOnTimeTargetPerMillion;
     refreshConfig.windowUs = std::max<uint64_t>(m_Parameters.playoutReadinessWindowUs, 1000000);
-    refreshConfig.framePacing = m_Parameters.fixedRefreshSlots == 1;
+    refreshConfig.cadencePolicy = m_Parameters.fixedRefreshCadencePolicy();
     m_RefreshSlots.configure(refreshConfig);
 }
 
@@ -1835,9 +1836,10 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
             cadence.frameDelta == 1 ? cadence.intervalUs : 0;
         if (m_Parameters.fixedRefreshWorkerPaced()) {
             // The frame goes to the compositor as soon as it is ready, held
-            // only until its predecessor's refresh with Frame Pacing. Its
+            // until the preceding refresh with Frame Pacing. Its
             // deadline is the cutoff of the refresh it is planned on.
-            const auto plan = m_RefreshSlots.plan(readyTargetUs, decision.sourceTimeUs, nowUs);
+            const auto plan = m_RefreshSlots.plan(readyTargetUs, decision.sourceTimeUs, nowUs,
+                                                 frame.frameNumber(), cadence.phaseDiscontinuity, m_SourcePeriodUs);
             decision.trajectory.resyncRecommended = plan.valid &&
                 plan.release != Vrr13::RefreshSlots::Release::None;
             decision.replacementWaitUs = 0;

@@ -1334,24 +1334,47 @@ refresh and the longest that missed one with the previous refresh empty;
 reports are matched to their present IDs, and the prior is 2 ms. Until the grid
 is valid the frame is handed over as soon as it is ready and not scored.
 
-Worker-paced presenters (`fixed_refresh_slots` 1 or 3: Mailbox, Gamescope FIFO,
-DXGI flip, buffered FIFO) receive a refresh plan:
+Worker-paced presenters (including DXGI flip, Mailbox and buffered FIFO)
+receive a refresh plan. Live sessions use `fixed_refresh_slots` 7 with Frame
+Pacing and 3 without it. Replay retains the original policy (1) and its
+intermediate revisions (4–6).
 
 - The frame's earliest refresh is the first whose cutoff follows its expected
   readiness. Rendering starts immediately; nothing is retimed within a refresh.
-- With Frame Pacing (1), consecutive source frames keep consecutive refreshes
-  (the source interval rounded to refreshes). A frame waits only until its
-  predecessor's refresh, so a mailbox never replaces it and a FIFO never queues
-  two. Without Frame Pacing (3) the frame goes to the compositor when ready.
+- With Frame Pacing, consecutive frames carry the rounding error across
+  source intervals. This preserves fractional rates and lets a short interval
+  offset a longer one. When the fitted source interval rounds to one refresh,
+  a long interval can use an earlier free slot if the frame is ready.
+  This prevents repeated phase resets from adding a refresh each cycle.
+  For slower cadences submission waits for the refresh before the intended
+  slot. Both paths wait for the previous occupied refresh to pass. After skipped
+  frames, the survivor can take the first available slot. The original source
+  phase still governs whether the next frame is late. A source discontinuity
+  starts a new phase. Without Frame Pacing the worker submits when ready.
+- The controller keeps a conservative estimate of the occupied refresh for
+  the hold. The cadence estimate uses a cutoff no earlier than the planning
+  cutoff, even when half a refresh is shorter than the 2 ms prior. A matched
+  report for the latest submission can correct both estimates. When
+  the estimates differ, the next planned refresh must still follow the
+  occupied refresh so the worker can submit before the planned cutoff.
+  DXGI refresh references keep the slot times aligned with the learned grid
+  even when the nominal period rounds to a whole number of microseconds.
+  They supply no per-frame cutoff evidence.
 - A late frame lands on a later refresh. The frames after it then carry a whole
   refresh of standing lead. That lead is kept while frames that needed it, the
   handoff after any hold included, exceed half the timing target's allowance
-  over the score history; otherwise one frame is dropped for its successor,
-  which takes that refresh. A late frame whose successor can make its refresh
-  is likewise dropped instead of creating lead, as a mailbox would. No release
-  happens within two seconds of a frame that needed lead or before two seconds
-  of evidence, so a phase near a cutoff does not trade one refresh for
-  repeated misses.
+  over the score history. No release happens within two seconds of a frame
+  that needed lead or before two seconds of evidence.
+- At or above the display rate, a ready successor can replace the current
+  frame to release lead or take a late frame's slot. The planning guard
+  allows for small differences between nearly matched clocks. When the
+  fitted source interval exceeds a refresh by more than that guard, the
+  worker keeps the late frame and uses the next free slot to recover.
+  This includes fractional rates such as 50 FPS on 60 Hz, where five
+  frames fit in six refreshes even though each interval rounds to one.
+  For multi-refresh intervals the worker can release sustained lead by
+  moving a subsequent frame one refresh earlier when that slot is free
+  and reachable.
 - The decision's original target is the planned refresh's cutoff, so HUD
   lateness means a frame missed its refresh. Its playout delay reports the
   standing lead, which also extends the stale-frame horizon.

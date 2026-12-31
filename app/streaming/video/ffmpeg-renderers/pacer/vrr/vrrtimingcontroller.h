@@ -264,11 +264,19 @@
     /* Normalize short paced sends only for offset learning. */ \
     X(uint64_t, playout_offset_send_span_normalization, playoutOffsetSendSpanNormalization, 0) \
     /* Fixed refresh shows a frame on the first refresh whose cutoff it made. */ \
-    /* 1: the worker keeps one frame per refresh and whole refreshes of lead */ \
-    /* (Frame Pacing, RefreshSlots); 3: the worker submits each frame when */ \
-    /* ready; 2: a compositor or native scheduler paces the frames. Each mode */ \
-    /* scores on the refresh grid. Zero: VRR and tearing. */ \
+    /* Values are serialized. See VrrFixedRefreshMode. */ \
     X(uint64_t, fixed_refresh_slots, fixedRefreshSlots, 0)
+
+enum VrrFixedRefreshMode : uint64_t {
+    VrrFixedRefreshOff = 0,
+    VrrFixedRefreshLegacyPaced = 1, // Original Frame Pacing for historical replay.
+    VrrFixedRefreshNative = 2,     // A compositor or native scheduler paces frames.
+    VrrFixedRefreshImmediate = 3,  // The worker submits each frame when ready.
+    VrrFixedRefreshBoundAllPaced = 4, // Historical replay of readiness-bounded cadence.
+    VrrFixedRefreshSkippedPaced = 5, // Historical replay of skipped-frame cadence.
+    VrrFixedRefreshFractionalPaced = 6, // Historical replay of fractional source phase.
+    VrrFixedRefreshPaced = 7,      // Frame Pacing with reconciled refresh occupancy.
+};
 
 // Current smoothing modes. Numeric values are serialized, not revision selectors.
 enum VrrSmoothingMode : uint64_t {
@@ -289,11 +297,29 @@ struct VrrTimingParameters {
     VRR_TIMING_PARAMETER_FIELDS(VRR_DECLARE_TIMING_PARAMETER)
 #undef VRR_DECLARE_TIMING_PARAMETER
 
+    Vrr13::RefreshSlots::CadencePolicy fixedRefreshCadencePolicy() const
+    {
+        using Policy = Vrr13::RefreshSlots::CadencePolicy;
+        switch (fixedRefreshSlots) {
+        case VrrFixedRefreshLegacyPaced: return Policy::PreserveSourceGaps;
+        case VrrFixedRefreshBoundAllPaced: return Policy::BoundAllIntervals;
+        case VrrFixedRefreshSkippedPaced: return Policy::SkippedFrames;
+        case VrrFixedRefreshFractionalPaced: return Policy::TrackSourcePhase;
+        case VrrFixedRefreshPaced: return Policy::ConfirmedOccupancy;
+        default: return Policy::Unpaced;
+        }
+    }
+
+    // A worker-paced fixed refresh plan owns spacing on the refresh grid, not
+    // on the previous CPU submission. Immediate mode plans without a hold.
+    bool fixedRefreshWorkerPaced() const
+    {
+        return fixedRefreshSlots == VrrFixedRefreshImmediate ||
+            fixedRefreshCadencePolicy() != Vrr13::RefreshSlots::CadencePolicy::Unpaced;
+    }
+
     // Revision 1 retained a full refresh of spacing for the historical tearing
     // experiment. Revision 2 submits at the buffered source deadline.
-    // A worker-paced fixed refresh plan owns spacing on the refresh grid, not
-    // on the previous CPU submission.
-    bool fixedRefreshWorkerPaced() const { return fixedRefreshSlots == 1 || fixedRefreshSlots == 3; }
     bool enforceScanoutSpacing() const { return playoutAdaptiveOnly < 2 && !fixedRefreshWorkerPaced(); }
 
     bool usesWorkerSourcePhase() const

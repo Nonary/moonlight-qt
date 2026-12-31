@@ -28,6 +28,7 @@ private slots:
     void displayEventPolicyRoundTrip();
     void nativeSynchronizationRoundTrip();
     void nativeSchedulingRoundTrip();
+    void fixedRefreshPolicyRoundTrip();
     void submissionEstimatePolicyRoundTrip();
     void predictionOnlyPolicyRoundTrip();
     void rateProtectionPolicyRoundTrip();
@@ -100,6 +101,43 @@ void VrrReplayConfigTest::nativeSchedulingRoundTrip()
     parameters = VrrTimingParameters{};
     QVERIFY2(applyVrrReplayControllerSnapshot(snapshot, parameters, error), qPrintable(error));
     QCOMPARE(parameters.scheduledNearRefresh, uint64_t(0));
+}
+
+void VrrReplayConfigTest::fixedRefreshPolicyRoundTrip()
+{
+    VrrSessionConfig config;
+    config.streamRateHz = 60;
+    config.displayRefreshHz = 60;
+    config.fixedRefresh = true;
+    config.smoothFrameTiming = true;
+    const auto production = vrrTimingParametersForSession(vrrProductionSessionConfig(config), true, false);
+    QCOMPARE(production.fixedRefreshSlots, uint64_t(7));
+    auto snapshot = vrrTimingParametersToJson(production);
+    QCOMPARE(snapshot["fixed_refresh_slots"].toInt(), 7);
+
+    // Pin the serialized values independently of the enum declarations.
+    using Policy = Vrr13::RefreshSlots::CadencePolicy;
+    const struct { int mode; bool worker; Policy cadence; } modes[] = {
+        {0, false, Policy::Unpaced},
+        {1, true,  Policy::PreserveSourceGaps},
+        {2, false, Policy::Unpaced},
+        {3, true,  Policy::Unpaced},
+        {4, true,  Policy::BoundAllIntervals},
+        {5, true,  Policy::SkippedFrames},
+        {6, true,  Policy::TrackSourcePhase},
+        {7, true,  Policy::ConfirmedOccupancy},
+    };
+    VrrTimingParameters restored;
+    QString error;
+    for (const auto& mode : modes) {
+        snapshot["fixed_refresh_slots"] = mode.mode;
+        QVERIFY2(applyVrrReplayControllerSnapshot(snapshot, restored, error), qPrintable(error));
+        QCOMPARE(restored.fixedRefreshSlots, uint64_t(mode.mode));
+        QCOMPARE(restored.fixedRefreshWorkerPaced(), mode.worker);
+        QCOMPARE(restored.fixedRefreshCadencePolicy(), mode.cadence);
+    }
+    QVERIFY(!applyVrrReplayControllerSnapshot({{"fixed_refresh_slots", 8}}, restored, error));
+    QVERIFY2(error.contains("0..7"), qPrintable(error));
 }
 
 void VrrReplayConfigTest::initialCalibrationPolicyRoundTrip()
