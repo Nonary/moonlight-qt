@@ -179,7 +179,7 @@ signals:
 private:
     void exec();
 
-    bool startConnectionAsync(const ClientHdrPeakReport& hdrReport);
+    bool startConnectionAsync(const NvComputer& host, const ClientHdrPeakReport& hdrReport);
 
     bool validateLaunch(SDL_Window* testWindow);
     void applyAutoPyroWaveBitrate(int packetSize);

@@ -372,11 +372,14 @@ or incompatible offer leaves the standard codec negotiation available.
 
 For a 10-bit HDR launch or resume, the client can also report the peak
 luminance of the launch display in integer nits. The host must advertise
-`ClientHdrPeakVersion=1` in its current `/serverinfo`. The capability is
-cleared on host mismatch or offline transition and is never saved to settings.
+`ClientHdrPeakVersion=1` in its current `/serverinfo` alongside a single
+top-level `uniqueid` matching the discovered host. The capability is cleared
+on host mismatch or offline transition and is never saved to settings.
 The GUI thread checks that the hidden SDL decoder probe and the Qt screen
 agree on a unique display origin, allowing for DPI-scaled dimensions. It
-passes the report by value to the connection worker.
+rechecks the capability after display I/O and copies the report and host
+state under one read lock. The connection worker uses this snapshot for
+the launch or resume request and its destination.
 
 Windows reports `clientHdrPeakCalibrated` from the WCS Extended default
 profile's MHC2 tag and independently reports `clientHdrPeakEdid` from DXGI.

@@ -7,6 +7,7 @@
 #include <QScreen>
 #include <QXmlStreamReader>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -126,14 +127,22 @@ std::optional<int> readWindowsMhc2Peak(LUID targetAdapter, UINT32 sourceId)
 
 }
 
-int ClientHdrPeak::versionFromServerInfo(const QString& serverInfo)
+int ClientHdrPeak::versionFromServerInfo(const QString& serverInfo, const QString& hostId)
 {
+    if (hostId.trimmed().isEmpty()) return 0;
     QXmlStreamReader xml(serverInfo);
     if (!xml.readNextStartElement() || xml.name() != QStringLiteral("root") ||
         !xml.namespaceUri().isEmpty()) return 0;
     int version = 0;
+    bool matchedHost = false;
     while (xml.readNextStartElement()) {
-        if (xml.name() == QStringLiteral("ClientHdrPeakVersion") && xml.namespaceUri().isEmpty()) {
+        // Discovery takes the first uniqueid anywhere in the response. Only
+        // trust a capability from the same, unambiguous top-level host.
+        if (xml.name() == QStringLiteral("uniqueid") && xml.namespaceUri().isEmpty()) {
+            if (matchedHost || xml.readElementText() != hostId) return 0;
+            matchedHost = true;
+        }
+        else if (xml.name() == QStringLiteral("ClientHdrPeakVersion") && xml.namespaceUri().isEmpty()) {
             if (version || xml.readElementText().trimmed() != QStringLiteral("1")) return 0;
             version = kVersion;
         }
@@ -142,7 +151,7 @@ int ClientHdrPeak::versionFromServerInfo(const QString& serverInfo)
         }
     }
     while (!xml.atEnd()) xml.readNext();
-    return xml.hasError() ? 0 : version;
+    return xml.hasError() || !matchedHost ? 0 : version;
 }
 
 bool ClientHdrPeak::isSafeProfileName(const QString& name)
@@ -160,9 +169,11 @@ std::optional<int> ClientHdrPeak::parseMhc2PeakNits(const QByteArray& icc)
 {
     if (icc.size() < 132 || icc.size() > kMaxProfileBytes || icc.size() % 4 != 0 ||
         readBe32(icc, 0) != quint32(icc.size()) || icc.mid(36, 4) != "acsp" ||
-        (icc[8] != 2 && icc[8] != 4) || icc.mid(12, 8) != "mntrRGB " ||
+        (icc[8] != 2 && icc[8] != 4) || (uchar(icc[9]) >> 4) > 9 || (icc[9] & 15) > 9 ||
+        icc[10] || icc[11] || icc.mid(12, 8) != "mntrRGB " ||
         (icc.mid(20, 4) != "XYZ " && icc.mid(20, 4) != "Lab ") ||
-        readBe32(icc, 64) > 3) {
+        readBe32(icc, 64) > 3 ||
+        !std::all_of(icc.cbegin() + 100, icc.cbegin() + 128, [](char c) { return c == 0; })) {
         return std::nullopt;
     }
     const quint32 tagCount = readBe32(icc, 128);
@@ -188,14 +199,25 @@ std::optional<int> ClientHdrPeak::parseMhc2PeakNits(const QByteArray& icc)
             return start >= 36 && start % 4 == 0 && start <= size && length <= size - start;
         };
         const quint32 matrix = readBe32(icc, offset + 20);
-        if (matrix && !fits(matrix, 12 * 4)) return std::nullopt;
+        constexpr quint32 matrixSize = 12 * 4;
+        if (matrix && !fits(matrix, matrixSize)) return std::nullopt;
         const quint32 entries = readBe32(icc, offset + 8);
-        if (entries == 1 || entries > 4096) return std::nullopt;
+        if (entries < 2 || entries > 4096) return std::nullopt;
+        const quint32 curveSize = 8 + entries * 4;
+        quint32 curves[3] = {};
         for (int channel = 0; channel < 3; ++channel) {
             const quint32 lut = readBe32(icc, offset + 24 + channel * 4);
-            if (!entries && !lut) continue;
-            if (!fits(lut, 8 + entries * 4) || icc.mid(offset + lut, 4) != "sf32" ||
+            if (!fits(lut, curveSize) || icc.mid(offset + lut, 4) != "sf32" ||
                 readBe32(icc, offset + lut + 4) != 0) return std::nullopt;
+            if (matrix && matrix < lut + curveSize && lut < matrix + matrixSize) return std::nullopt;
+            // Channels may share a complete curve, but not a partial one.
+            for (int j = 0; j < channel; ++j) {
+                const quint32 other = curves[j];
+                if (other != lut && other < lut + curveSize && lut < other + curveSize) {
+                    return std::nullopt;
+                }
+            }
+            curves[channel] = lut;
         }
         const qint32 minimum = qint32(readBe32(icc, offset + 12));
         const qint32 maximum = qint32(readBe32(icc, offset + 16));
@@ -220,8 +242,15 @@ std::optional<int> ClientHdrPeak::parseEdidPeakNits(const QByteArray& edid)
     std::optional<int> peak;
     for (int b = 1; b <= d[126]; ++b) {
         const uchar* blk = d + b * 128;
-        if (!validEdidChecksum(blk)) return std::nullopt;
-        if (blk[0] != 0x02 || blk[1] < 3 || blk[2] == 0) continue;
+        if (!validEdidChecksum(blk) || std::all_of(blk, blk + 128, [](uchar c) { return c == 0; })) {
+            return std::nullopt;
+        }
+        if (blk[0] != 0x02 || blk[1] < 3) continue;
+        if (blk[2] == 0) {
+            // No data block collection or detailed timings. Only padding may follow.
+            if (!std::all_of(blk + 4, blk + 127, [](uchar c) { return c == 0; })) return std::nullopt;
+            continue;
+        }
         if (blk[2] < 4 || blk[2] >= 128) return std::nullopt;
         for (int off = 4; off < blk[2];) {
             const int tag = (blk[off] >> 5) & 0x07;
@@ -257,12 +286,13 @@ std::optional<int> ClientHdrPeak::linuxPeakNits(const QString& name, const QDir&
 {
     const QString target = normalizeLinuxConnector(name);
     if (target.isEmpty()) return std::nullopt;
-    static const QRegularExpression connector(QStringLiteral("^card\\d+-.+$"), QRegularExpression::CaseInsensitiveOption);
-    const bool qualified = connector.match(name).hasMatch();
+    static const QRegularExpression connector(QStringLiteral("^(card\\d+)-.+$"), QRegularExpression::CaseInsensitiveOption);
+    const QString card = connector.match(name.trimmed()).captured(1);
     QString match;
     for (const QString& entry : drmDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
-        if (!connector.match(entry).hasMatch() || normalizeLinuxConnector(entry) != target) continue;
-        if (qualified && entry.compare(name, Qt::CaseInsensitive) != 0) continue;
+        const auto matchEntry = connector.match(entry);
+        if (!matchEntry.hasMatch() || normalizeLinuxConnector(entry) != target) continue;
+        if (!card.isEmpty() && matchEntry.captured(1).compare(card, Qt::CaseInsensitive) != 0) continue;
 
         const QString dir = drmDir.filePath(entry);
         QFile status(dir + QStringLiteral("/status"));
@@ -371,8 +401,14 @@ ClientHdrPeak ClientHdrPeak::collect(const QScreen* screen, int probeIndex)
                 if (found || od.DesktopCoordinates.left != screen->geometry().x() ||
                     od.DesktopCoordinates.top != screen->geometry().y()) return {};
                 found = true;
-                if (SUCCEEDED(out.As(&out6)) && SUCCEEDED(out6->GetDesc1(&od1)) &&
-                    od1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+                if (FAILED(out.As(&out6)) || FAILED(out6->GetDesc1(&od1))) continue;
+                // The luminance and display identity must still describe the
+                // same attached output if the desktop changed during the read.
+                if (!od1.AttachedToDesktop || od1.Monitor != od.Monitor ||
+                    _wcsicmp(od1.DeviceName, od.DeviceName) != 0 ||
+                    od1.DesktopCoordinates.left != od.DesktopCoordinates.left ||
+                    od1.DesktopCoordinates.top != od.DesktopCoordinates.top) return {};
+                if (od1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
                     peak.edidNits = normalizeNits(od1.MaxLuminance).value_or(0);
                 }
             }

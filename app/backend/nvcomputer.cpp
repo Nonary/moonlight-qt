@@ -167,7 +167,7 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
 
     NvHTTP::readPyroWaveTransport(serverInfo, pyrowaveTransport);
 
-    this->clientHdrPeakVersion = uuid.isEmpty() ? 0 : ClientHdrPeak::versionFromServerInfo(serverInfo);
+    this->clientHdrPeakVersion = ClientHdrPeak::versionFromServerInfo(serverInfo, uuid);
     bool validLink = false;
     const auto hostLink = NvHTTP::getXmlString(serverInfo, "PyroWaveHostLinkMbps").toUInt(&validLink);
     this->pyrowaveHostLinkMbps = validLink && hostLink <= 400000 ? hostLink : 0;

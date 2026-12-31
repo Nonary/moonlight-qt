@@ -6,7 +6,7 @@
 
 namespace
 {
-void putBe32(QByteArray& buf, qsizetype off, quint32 v)
+void putBe32(QByteArray& buf, int off, quint32 v)
 {
     buf[off] = char((v >> 24) & 0xFF);
     buf[off + 1] = char((v >> 16) & 0xFF);
@@ -87,7 +87,8 @@ private slots:
     {
         const QString field = "<ClientHdrPeakVersion>1</ClientHdrPeakVersion>";
         const auto version = [](const QString& fields) {
-            return ClientHdrPeak::versionFromServerInfo("<root status_code=\"200\">" + fields + "</root>");
+            const auto xml = "<root status_code=\"200\"><uniqueid>pc</uniqueid>" + fields + "</root>";
+            return ClientHdrPeak::versionFromServerInfo(xml, "pc");
         };
         QCOMPARE(version("<hostname>pc</hostname>" + field + "<other/>"), 1);
         QCOMPARE(version(""), 0);
@@ -96,7 +97,26 @@ private slots:
         QCOMPARE(version("<nested>" + field + "</nested>"), 0);
         QCOMPARE(version("<ClientHdrPeakVersion>2</ClientHdrPeakVersion>"), 0);
         QCOMPARE(version("<ClientHdrPeakVersion>+1</ClientHdrPeakVersion>"), 0);
-        QCOMPARE(ClientHdrPeak::versionFromServerInfo("<root>" + field), 0);
+        QCOMPARE(ClientHdrPeak::versionFromServerInfo("<root><uniqueid>pc</uniqueid>" + field, "pc"), 0);
+    }
+
+    void requiresUnambiguousHostIdentity_data()
+    {
+        QTest::addColumn<QString>("identity");
+        QTest::newRow("missing") << QString();
+        QTest::newRow("blank") << QStringLiteral("<uniqueid>   </uniqueid>");
+        QTest::newRow("nested") << QStringLiteral("<nested><uniqueid>pc</uniqueid></nested>");
+        QTest::newRow("mismatch") << QStringLiteral("<uniqueid>other</uniqueid>");
+        QTest::newRow("shadowed") << QStringLiteral("<nested><uniqueid>pc</uniqueid></nested><uniqueid>other</uniqueid>");
+        QTest::newRow("duplicate") << QStringLiteral("<uniqueid>pc</uniqueid><uniqueid>other</uniqueid>");
+    }
+
+    void requiresUnambiguousHostIdentity()
+    {
+        QFETCH(QString, identity);
+        const auto xml = "<root status_code=\"200\">" + identity +
+                         "<ClientHdrPeakVersion>1</ClientHdrPeakVersion></root>";
+        QCOMPARE(ClientHdrPeak::versionFromServerInfo(xml, "pc"), 0);
     }
 
     void launchAndResumeHdrFields()
@@ -149,8 +169,10 @@ private slots:
         write("card0-DP-1/enabled", "enabled\n");
         write("card0-DP-1/edid", makeEdid(0x04, 1, 126));
         QCOMPARE(ClientHdrPeak::linuxPeakNits("DisplayPort-1", drm), std::optional<int>{766});
+        QCOMPARE(ClientHdrPeak::linuxPeakNits("card0-DisplayPort-1", drm), std::optional<int>{766});
         QVERIFY(!ClientHdrPeak::linuxPeakNits("DP-2", drm));
         QVERIFY(!ClientHdrPeak::linuxPeakNits("card1-DP-1", drm));
+        QVERIFY(!ClientHdrPeak::linuxPeakNits(" card1-DP-1 ", drm));
         QVERIFY(!ClientHdrPeak::linuxPeakNits("", drm));
         QVERIFY(drm.mkdir("card1-DP-1"));
         write("card1-DP-1/status", "connected\n");
@@ -182,12 +204,25 @@ private slots:
         QVERIFY(!ClientHdrPeak::parseMhc2PeakNits(QByteArray(100, '\0')).has_value());
     }
 
+    void allowsOnlyCompleteSharedCurves()
+    {
+        auto icc = makeMhc2Icc(1000);
+        putBe32(icc, 172, 36);
+        QCOMPARE(ClientHdrPeak::parseMhc2PeakNits(icc), std::optional<int>{1000});
+        putBe32(icc, 172, 44);
+        std::memcpy(icc.data() + 188, "sf32\0\0\0\0", 8);
+        QVERIFY(!ClientHdrPeak::parseMhc2PeakNits(icc));
+    }
+
     void rejectsMalformedProfiles_data()
     {
         QTest::addColumn<int>("offset");
         QTest::addColumn<quint32>("value");
         QTest::newRow("wrong length") << 0 << 224u;
         QTest::newRow("invalid version") << 8 << 0u;
+        QTest::newRow("reserved version bytes") << 8 << 0x04300001u;
+        QTest::newRow("invalid version digits") << 8 << 0x04ff0000u;
+        QTest::newRow("reserved ICC header") << 124 << 1u;
         QTest::newRow("non-display") << 12 << 0x70727472u;
         QTest::newRow("invalid color space") << 16 << 0u;
         QTest::newRow("invalid PCS") << 20 << 0u;
@@ -195,8 +230,11 @@ private slots:
         QTest::newRow("truncated header") << 140 << 32u;
         QTest::newRow("truncated last LUT") << 140 << 80u;
         QTest::newRow("reserved bits") << 148 << 1u;
+        QTest::newRow("empty curves") << 152 << 0u;
+        QTest::newRow("one sample") << 152 << 1u;
         QTest::newRow("overflowing LUT size") << 152 << 0xffffffffu;
         QTest::newRow("truncated matrix") << 164 << 68u;
+        QTest::newRow("matrix overlaps curves") << 164 << 36u;
         QTest::newRow("missing LUT") << 168 << 0u;
         QTest::newRow("LUT in header") << 172 << 8u;
         QTest::newRow("invalid curve signature") << 180 << 0u;
@@ -218,11 +256,15 @@ private slots:
         edid[126] = 2;
         finishBlock(edid);
         QTest::newRow("missing extension") << edid;
+        QTest::newRow("empty extension") << edid + QByteArray(128, '\0');
         edid.append(edid.mid(128));
         edid[264] = char(138);
         QTest::newRow("bad later checksum") << edid;
         finishBlock(edid, 256);
         QTest::newRow("conflicting peaks") << edid;
+        edid[258] = 0;
+        finishBlock(edid, 256);
+        QTest::newRow("CTA data with no data collection") << edid;
         edid = makeEdid(0x04, 1, 126);
         edid[130] = 12;
         edid[139] = 5;
@@ -240,6 +282,11 @@ private slots:
     {
         QCOMPARE(ClientHdrPeak::parseEdidPeakNits(makeEdid(0x0F, 0x01, 126)), std::optional<int>{766});
         QCOMPARE(ClientHdrPeak::parseEdidPeakNits(makeEdid(0x04, 0x01, 138)), std::optional<int>{993});
+        auto repeated = makeEdid(0x04, 1, 126);
+        repeated[126] = 2;
+        finishBlock(repeated);
+        repeated.append(repeated.mid(128));
+        QCOMPARE(ClientHdrPeak::parseEdidPeakNits(repeated), std::optional<int>{766});
         QVERIFY(!ClientHdrPeak::parseEdidPeakNits(makeEdid(0x01, 0x01, 126)).has_value());
         QVERIFY(!ClientHdrPeak::parseEdidPeakNits(makeEdid(0x0F, 0x00, 126)).has_value());
         QVERIFY(!ClientHdrPeak::parseEdidPeakNits(makeEdid(0x0F, 0x01, 0)).has_value());

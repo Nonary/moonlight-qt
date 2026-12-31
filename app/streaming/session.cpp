@@ -2052,9 +2052,11 @@ void Session::notifyMouseEmulationMode(bool enabled)
 class AsyncConnectionStartThread : public QThread
 {
 public:
-    AsyncConnectionStartThread(Session* session, const ClientHdrPeakReport& hdrReport) :
+    // The caller holds the host read lock while copying the launch state.
+    AsyncConnectionStartThread(Session* session, const NvComputer& host, const ClientHdrPeakReport& hdrReport) :
         QThread(nullptr),
         m_Session(session),
+        m_Host(host),
         m_HdrReport(hdrReport)
     {
         setObjectName("Async Conn Start");
@@ -2062,29 +2064,30 @@ public:
 
     void run() override
     {
-        m_Session->m_AsyncConnectionSuccess = m_Session->startConnectionAsync(m_HdrReport);
+        m_Session->m_AsyncConnectionSuccess = m_Session->startConnectionAsync(m_Host, m_HdrReport);
     }
 
     Session* m_Session;
+    const NvComputer m_Host;
     const ClientHdrPeakReport m_HdrReport;
 };
 
 // Called in a non-main thread
-bool Session::startConnectionAsync(const ClientHdrPeakReport& hdrReport)
+bool Session::startConnectionAsync(const NvComputer& host, const ClientHdrPeakReport& hdrReport)
 {
     m_HostLaunchWarning.clear();
     // The UI should have ensured the old game was already quit
     // if we decide to stream a different game.
-    Q_ASSERT(m_Computer->currentGameId == 0 ||
-             m_Computer->currentGameId == m_App.id);
+    Q_ASSERT(host.currentGameId == 0 ||
+             host.currentGameId == m_App.id);
 
     bool enableGameOptimizations;
-    if (m_Computer->isNvidiaServerSoftware) {
+    if (host.isNvidiaServerSoftware) {
         // GFE will set all settings to 720p60 if it doesn't recognize
         // the chosen resolution. Avoid that by disabling SOPS when it
         // is not streaming a supported resolution.
         enableGameOptimizations = false;
-        for (const NvDisplayMode &mode : std::as_const(m_Computer->displayModes)) {
+        for (const NvDisplayMode &mode : host.displayModes) {
             if (mode.width == m_StreamConfig.width &&
                     mode.height == m_StreamConfig.height) {
                 SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
@@ -2105,9 +2108,9 @@ bool Session::startConnectionAsync(const ClientHdrPeakReport& hdrReport)
     LaunchWarning::Warning launchWarning;
 
     try {
-        NvHTTP http(m_Computer);
-        http.startApp(m_Computer->currentGameId != 0 ? "resume" : "launch",
-                      m_Computer->isNvidiaServerSoftware,
+        NvHTTP http(&host);
+        http.startApp(host.currentGameId != 0 ? "resume" : "launch",
+                      host.isNvidiaServerSoftware,
                       m_App.id, &m_StreamConfig,
                       enableGameOptimizations,
                       m_Preferences->playAudioOnHost,
@@ -2126,18 +2129,18 @@ bool Session::startConnectionAsync(const ClientHdrPeakReport& hdrReport)
         return false;
     }
 
-    QByteArray hostnameStr = m_Computer->activeAddress.address().toUtf8();
-    QByteArray siAppVersion = m_Computer->appVersion.toUtf8();
+    QByteArray hostnameStr = host.activeAddress.address().toUtf8();
+    QByteArray siAppVersion = host.appVersion.toUtf8();
 
     SERVER_INFORMATION hostInfo;
     hostInfo.address = hostnameStr.data();
     hostInfo.serverInfoAppVersion = siAppVersion.data();
-    hostInfo.serverCodecModeSupport = m_Computer->serverCodecModeSupport;
+    hostInfo.serverCodecModeSupport = host.serverCodecModeSupport;
 
     // Older GFE versions didn't have this field
     QByteArray siGfeVersion;
-    if (!m_Computer->gfeVersion.isEmpty()) {
-        siGfeVersion = m_Computer->gfeVersion.toUtf8();
+    if (!host.gfeVersion.isEmpty()) {
+        siGfeVersion = host.gfeVersion.toUtf8();
     }
     if (!siGfeVersion.isEmpty()) {
         hostInfo.serverInfoGfeVersion = siGfeVersion.data();
@@ -2165,7 +2168,7 @@ bool Session::startConnectionAsync(const ClientHdrPeakReport& hdrReport)
 
         // getActiveAddressReachability() does network I/O, so we only attempt to check
         // reachability if we've already contacted the PC successfully.
-        switch (m_Computer->getActiveAddressReachability()) {
+        switch (host.getActiveAddressReachability()) {
         case NvComputer::RI_LAN:
             // This address is on-link, so treat it as a local address
             // even if it's not in RFC 1918 space or it's an IPv6 address.
@@ -2235,7 +2238,7 @@ bool Session::startConnectionAsync(const ClientHdrPeakReport& hdrReport)
         // Route selection above may have reduced the packet size since preflight.
         applyAutoPyroWaveBitrate(m_StreamConfig.streamingRemotely == STREAM_CFG_AUTO ? 1024 : m_StreamConfig.packetSize);
         m_StreamConfig.pyrowaveLinkMbps = NetworkBuffers::routedWiredLinkMbps(
-            QHostAddress(m_Computer->activeAddress.address()));
+            QHostAddress(host.activeAddress.address()));
         // Calibration's loss-free frame pace. Hosts without support ignore it.
         m_StreamConfig.pyrowavePaceMbps = (std::max)(0, m_Preferences->pyroWavePaceMbps);
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "PyroWave pacing hints: link %d Mbps, calibrated pace %d Mbps",
@@ -2358,25 +2361,31 @@ void Session::start()
     m_InputHandler = new SdlInputHandler(*m_Preferences, m_StreamConfig.width, m_StreamConfig.height);
 
     ClientHdrPeakReport hdrReport;
+    AsyncConnectionStartThread* thread;
     {
         QReadLocker lock(&m_Computer->lock);
-        if (m_Computer->state == NvComputer::CS_ONLINE) {
-            hdrReport.hostVersion = m_Computer->clientHdrPeakVersion;
+        const auto canReport = [this]() {
+            return m_Computer->state == NvComputer::CS_ONLINE &&
+                   m_Computer->clientHdrPeakVersion == ClientHdrPeak::kVersion;
+        };
+        if (canReport() && m_RequestedVideo.hdr &&
+                (m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) &&
+                m_HdrProbeScreen && m_QtWindow && m_QtWindow->screen() == m_HdrProbeScreen.data()) {
+            lock.unlock();
+            const auto peak = ClientHdrPeak::collect(m_HdrProbeScreen.data(), m_HdrProbeDisplay);
+            lock.relock();
+            // Polling can change the capability or endpoint during display I/O.
+            if (canReport()) hdrReport = {m_Computer->clientHdrPeakVersion, peak};
         }
+        thread = new AsyncConnectionStartThread(this, *m_Computer, hdrReport);
     }
-    if (hdrReport.hostVersion == ClientHdrPeak::kVersion && m_RequestedVideo.hdr &&
-            (m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) &&
-            m_HdrProbeScreen && m_QtWindow && m_QtWindow->screen() == m_HdrProbeScreen.data()) {
-        hdrReport.peak = ClientHdrPeak::collect(m_HdrProbeScreen.data(), m_HdrProbeDisplay);
-        if (hdrReport.peak.calibratedNits || hdrReport.peak.edidNits) {
-            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                        "HDR display peak report: calibrated=%d nits, EDID=%d nits",
-                        hdrReport.peak.calibratedNits, hdrReport.peak.edidNits);
-        }
+    if (hdrReport.peak.calibratedNits || hdrReport.peak.edidNits) {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "HDR display peak report: calibrated=%d nits, EDID=%d nits",
+                    hdrReport.peak.calibratedNits, hdrReport.peak.edidNits);
     }
 
     // Kick off the async connection thread then return to the caller to pump the event loop
-    auto thread = new AsyncConnectionStartThread(this, hdrReport);
     QObject::connect(thread, &QThread::finished, this, &Session::exec);
     QObject::connect(thread, &QThread::finished, thread, &QThread::deleteLater);
     thread->start();

@@ -117,7 +117,7 @@ public:
 
     explicit NvHTTP(NvAddress address, uint16_t httpsPort, QSslCertificate serverCert, bool useTrueUid, QNetworkAccessManager* nam = nullptr);
 
-    explicit NvHTTP(NvComputer* computer, QNetworkAccessManager* nam = nullptr);
+    explicit NvHTTP(const NvComputer* computer, QNetworkAccessManager* nam = nullptr);
 
     static
     int

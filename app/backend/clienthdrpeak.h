@@ -14,7 +14,7 @@ class QScreen;
 struct ClientHdrPeak
 {
     static constexpr int kVersion = 1;
-    static int versionFromServerInfo(const QString& serverInfo);
+    static int versionFromServerInfo(const QString& serverInfo, const QString& hostId);
 
     int calibratedNits = 0;
     int edidNits = 0;
