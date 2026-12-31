@@ -1426,6 +1426,11 @@ FFmpeg's lock; `renderVideo()` and `captureDecodeBoundary()` take it only
 around decode-context `Signal`/`Wait`/`Flush`. Lock order is presentation, then
 context.
 
+Decode-fence observation takes neither lock while waiting. On failure it
+publishes the readiness and fallback state under the presentation mutex so
+a concurrent display refresh sees a consistent result. Failure diagnostics
+sample the decoder's next fence value atomically without blocking submission.
+
 Preparation binds and clears the backbuffer, renders video and overlays, and sets
 colorspace/HDR state. Direct decoder texture binding follows stock Moonlight on
 Intel and on separate decode/render devices. AMD/NVIDIA single-device sessions
@@ -1618,7 +1623,11 @@ a fresh timeout count when focus returns. After 20 consecutive foreground
 timeouts in one window epoch (including the original wait if uninterrupted),
 the worker requests a renderer reset through SDL even if no further decoder
 output arrives. A queued reset disarms recovery until another successful
-Present. Source silence alone cannot trigger a reset.
+Present. If SDL rejects the event, an idle worker waits 250 ms and checks
+admission again with a fresh timeout budget. Pending frames and window or
+shutdown notifications take priority during this wait. A late wake for an
+already consumed frame leaves the idle check active. Source silence alone
+cannot trigger a reset.
 
 After an in-place resize or display move, D3D11 checks the running presenter's
 support again under the presentation lock. A failed swapchain descriptor query

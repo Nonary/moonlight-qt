@@ -1328,7 +1328,7 @@ uint64_t D3D11VARenderer::captureDecodeBoundary()
     // commands. Preserve that exact GPU boundary so rendering this frame does
     // not accidentally wait for every newer decode already in flight.
     lockContext(this);
-    const UINT64 fenceValue = m_D2RFenceValue++;
+    const UINT64 fenceValue = m_D2RFenceValue.fetch_add(1, std::memory_order_relaxed);
     const HRESULT hr = m_DecodeDeviceContext->Signal(
         m_DecodeD2RFence.Get(), fenceValue);
     if (SUCCEEDED(hr)) {
@@ -1355,6 +1355,18 @@ uint64_t D3D11VARenderer::waitForDecode(AVFrame* frame, uint64_t decodeBoundary)
     return observeDecodeReadiness(frame, decodeBoundary).waitUs;
 }
 
+void D3D11VARenderer::handleDecodeFenceFailure()
+{
+    // Decode observation runs outside the render locks. Publish both
+    // eligibility fields together with respect to a concurrent display
+    // refresh, without taking FFmpeg's immediate-context lock.
+    SDL_LockMutex(m_PresentationLock);
+    m_VrrPresentReadyAvailable = false;
+    m_VrrFallbackReason = VrrFallbackReason::AdaptivePresentationUnavailable;
+    SDL_UnlockMutex(m_PresentationLock);
+    queueRenderDeviceReset();
+}
+
 VrrDecodeReadiness D3D11VARenderer::observeDecodeReadiness(AVFrame* frame, uint64_t decodeBoundary)
 {
     if (auto* pyroWaveRef = PyroWaveFrameRef::fromFrame(frame)) {
@@ -1372,9 +1384,7 @@ VrrDecodeReadiness D3D11VARenderer::observeDecodeReadiness(AVFrame* frame, uint6
             "D3D11 VRR decode-ready fence reported device removal (target=%llu device=%x)",
             static_cast<unsigned long long>(decodeBoundary),
             m_DecodeDevice->GetDeviceRemovedReason());
-        m_VrrPresentReadyAvailable = false;
-        m_VrrFallbackReason = VrrFallbackReason::AdaptivePresentationUnavailable;
-        queueRenderDeviceReset();
+        handleDecodeFenceFailure();
         return {0, false, true};
     }
     if (completed >= decodeBoundary) {
@@ -1423,9 +1433,7 @@ VrrDecodeReadiness D3D11VARenderer::observeDecodeReadiness(AVFrame* frame, uint6
             static_cast<unsigned long long>(result.elapsedUs), result.waitCalls,
             eventResult, static_cast<unsigned long>(lastEventResult),
             m_RenderDevice->GetDeviceRemovedReason());
-        m_VrrPresentReadyAvailable = false;
-        m_VrrFallbackReason = VrrFallbackReason::AdaptivePresentationUnavailable;
-        queueRenderDeviceReset();
+        handleDecodeFenceFailure();
         return {0, false, true}; // Failure must never advertise GPU readiness.
     }
     // The decode finished during this wait. A wake on the fence's event is
@@ -1570,9 +1578,7 @@ VrrDecodeReadiness D3D11VARenderer::waitForPyroWaveDecode(const PyroWaveFrameRef
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "PyroWave decode fence reported device removal (target=%llu)",
                      static_cast<unsigned long long>(target));
-        m_VrrPresentReadyAvailable = false;
-        m_VrrFallbackReason = VrrFallbackReason::AdaptivePresentationUnavailable;
-        queueRenderDeviceReset();
+        handleDecodeFenceFailure();
         return {0, false, true};
     }
     if (completed >= target) {
@@ -1599,9 +1605,7 @@ VrrDecodeReadiness D3D11VARenderer::waitForPyroWaveDecode(const PyroWaveFrameRef
                      static_cast<unsigned long long>(result.completedValue),
                      D3D11FenceWait::stopReasonName(result.stopReason),
                      static_cast<unsigned long long>(result.elapsedUs));
-        m_VrrPresentReadyAvailable = false;
-        m_VrrFallbackReason = VrrFallbackReason::AdaptivePresentationUnavailable;
-        queueRenderDeviceReset();
+        handleDecodeFenceFailure();
         return {0, false, true}; // Failure must never advertise GPU readiness.
     }
     return {LiGetMicroseconds() - startUs, true, true};
@@ -1654,7 +1658,7 @@ bool D3D11VARenderer::renderVideo(AVFrame* frame, uint64_t decodeBoundary)
             // conservative render-time signal. Only these decode-context calls
             // need FFmpeg's lock; separate-device presentation never holds it.
             lockContext(this);
-            const UINT64 fenceValue = m_D2RFenceValue++;
+            const UINT64 fenceValue = m_D2RFenceValue.fetch_add(1, std::memory_order_relaxed);
             const HRESULT signalResult = m_DecodeDeviceContext->Signal(
                 m_DecodeD2RFence.Get(), fenceValue);
             bool synchronized = false;
@@ -2965,7 +2969,7 @@ bool D3D11VARenderer::finishVrrPresentReady(
                 "D3D11 VRR fence snapshot: d2r_decode=%llu d2r_render=%llu d2r_next_signal=%llu r2d_render=%llu r2d_decode=%llu r2d_next_signal=%llu",
                 static_cast<unsigned long long>(m_DecodeD2RFence->GetCompletedValue()),
                 static_cast<unsigned long long>(m_RenderD2RFence->GetCompletedValue()),
-                static_cast<unsigned long long>(m_D2RFenceValue),
+                static_cast<unsigned long long>(m_D2RFenceValue.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(m_RenderR2DFence->GetCompletedValue()),
                 static_cast<unsigned long long>(m_DecodeR2DFence->GetCompletedValue()),
                 static_cast<unsigned long long>(m_R2DFenceValue));
@@ -3711,11 +3715,11 @@ VrrPresentFeedback D3D11VARenderer::cancelFrame()
     const bool completionFailed = m_VrrFramePrepared &&
         !finishVrrPresentReady(false);
     populateVrrGpuReadyFeedback(feedback);
-    releasePreparedVrrFrame();
     if (completionFailed) {
         m_VrrFallbackReason = VrrFallbackReason::AdaptivePresentationUnavailable;
-        queueRenderDeviceReset();
     }
+    releasePreparedVrrFrame();
+    if (completionFailed) queueRenderDeviceReset();
     feedback.cancelled = true;
     return feedback;
 }

@@ -11,6 +11,7 @@
 #include "vrr/judderclock.h"
 
 #include <Limelight.h>
+#include <QDeadlineTimer>
 #include <QFileInfo>
 
 extern "C" {
@@ -842,11 +843,16 @@ int VrrPacingWorker::run()
                 m_Presenter->recoverFrameAdmission(*preparation.admissionTimeoutEpoch,
                     [this, &reservedFrame](unsigned timeoutMs) {
                         QMutexLocker lock(&m_FrameQueueLock);
-                        if (reservedFrame || !m_FrameQueue.empty() || isStopping() ||
-                                presentationSuspended() || m_PendingWindowStateFlags.load()) {
-                            return false;
+                        const QDeadlineTimer deadline(timeoutMs);
+                        // submit() signals after unlocking. A delayed wake can
+                        // belong to the very frame we just dropped.
+                        while (!reservedFrame && m_FrameQueue.empty() && !isStopping() &&
+                               !presentationSuspended() && !m_PendingWindowStateFlags.load()) {
+                            const auto remainingMs = deadline.remainingTime();
+                            if (remainingMs <= 0) return true;
+                            m_FrameQueueNotEmpty.wait(&m_FrameQueueLock, static_cast<unsigned long>(remainingMs));
                         }
-                        return !m_FrameQueueNotEmpty.wait(&m_FrameQueueLock, timeoutMs);
+                        return false;
                     });
             }
             continue;

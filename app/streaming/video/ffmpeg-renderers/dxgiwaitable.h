@@ -11,7 +11,7 @@ constexpr unsigned MaximumFrameLatency = 2;
 constexpr uint64_t AdmissionTimeoutUs = 50000;
 // Count whole failed admissions, never time between source frames.
 constexpr unsigned RecoveryTimeouts = 1000000 / AdmissionTimeoutUs;
-constexpr unsigned ForegroundPollMs = 250;
+constexpr unsigned IdlePollMs = 250;
 // VRR display: composition paces a below-refresh stream unless overridden,
 // as before fixed refresh shared the adaptive buffer.
 inline bool vrrCompositionRequested(int streamFps, int displayHz, const char* overrideValue)
@@ -68,23 +68,28 @@ public:
             // new frames take precedence and restart the full timeout budget
             // on focus return even if the decoder has produced nothing.
             if (!foreground()) {
-                if (!waitWhileIdle(ForegroundPollMs)) return;
+                if (!waitWhileIdle(IdlePollMs)) return;
                 timeouts = 0;
                 continue;
             }
-            if (timeouts == RecoveryTimeouts) {
-                if (!interrupted(expected) && queueReset(Status::Timeout)) m_RecoveryArmed = false;
+            Status cause = Status::Timeout;
+            if (timeouts < RecoveryTimeouts) {
+                cause = acquire(expected, clock, wait);
+                if (cause == Status::Timeout) {
+                    ++timeouts;
+                    continue;
+                }
+                if (cause != Status::Failed) return;
+            }
+            if (interrupted(expected)) return;
+            if (queueReset(cause)) {
+                m_RecoveryArmed = false;
                 return;
             }
-            const auto status = acquire(expected, clock, wait);
-            if (status == Status::Timeout) {
-                ++timeouts;
-                continue;
-            }
-            if (status == Status::Failed && !interrupted(expected) && queueReset(status)) {
-                m_RecoveryArmed = false;
-            }
-            return;
+            // SDL's event queue can be full. Give it time to drain, then
+            // revalidate the stall even if the decoder stays silent.
+            if (!waitWhileIdle(IdlePollMs)) return;
+            timeouts = 0;
         }
     }
 

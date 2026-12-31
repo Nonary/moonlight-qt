@@ -292,6 +292,30 @@ int main()
         stall();
         check(resets == 3, "a failed event push must allow a bounded retry after playback resumes");
 
+        // A full SDL event queue can drain without the decoder ever waking
+        // the worker again. Recheck the permit before retrying a stale reset.
+        for (bool recovered : {false, true}) {
+            present(true);
+            unsigned pushes = 0;
+            unsigned pauses = 0;
+            playback.recoverAfterTimeout(miss(), clock, [&](unsigned ms) {
+                return recovered && pauses ? signal(ms) : timeout(ms);
+            }, foreground, [&](unsigned ms) {
+                now += ms * 1000;
+                return ++pauses == 1;
+            }, [&](Status) { return ++pushes == 2; });
+            check(pauses == 1 && pushes == (recovered ? 1u : 2u),
+                  "a rejected reset must retry while idle only if admission is still blocked");
+            if (recovered) {
+                const auto before = calls;
+                present(true);
+                check(calls == before, "a permit returned during reset backoff must be retained");
+            }
+            else if (pushes == 2) {
+                check(stall() == AdmissionTimeoutUs, "an accepted retry must disarm further recovery");
+            }
+        }
+
         present(true);
         playback.recoverAfterTimeout(miss(), clock, [](unsigned) { return Wake::Failed; },
             foreground, workPending, [&](Status cause) {

@@ -14,6 +14,7 @@
 #include <d3dkmthk.h>
 #include <dxgi1_6.h>
 
+#include <atomic>
 #include <memory>
 #include <thread>
 
@@ -138,6 +139,7 @@ private:
         bool prioritizeOutputCompatibility);
     bool retirePreparedVrrFrameForMutation();
     void releasePreparedVrrFrame();
+    void handleDecodeFenceFailure();
     bool queueRenderDeviceReset();
     void renderOverlay(Overlay::OverlayType type);
     bool createOverlayVertexBuffer(Overlay::OverlayType type, int width, int height, Microsoft::WRL::ComPtr<ID3D11Buffer>& newVertexBuffer);
@@ -215,7 +217,8 @@ private:
 
     SupportedFenceType m_FenceType;
     Microsoft::WRL::ComPtr<ID3D11Fence> m_DecodeD2RFence, m_RenderD2RFence;
-    UINT64 m_D2RFenceValue;
+    // Failure diagnostics sample this while the decoder submits new work.
+    std::atomic<UINT64> m_D2RFenceValue{0};
     Microsoft::WRL::ComPtr<ID3D11Fence> m_DecodeR2DFence, m_RenderR2DFence;
     UINT64 m_R2DFenceValue;
     // FFmpeg's D3D11VA lock for the decode device's immediate context.
