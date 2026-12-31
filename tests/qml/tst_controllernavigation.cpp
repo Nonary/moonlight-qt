@@ -69,6 +69,8 @@ public:
 
 class ControllerNavigationTest : public QObject {
     Q_OBJECT
+    enum class OptionsInput { WindowAction, Footer, Controller, LongPress };
+    Q_ENUM(OptionsInput)
     QTemporaryDir config;
     KeyWindow window;
     StreamingPreferences* prefs = nullptr;
@@ -490,11 +492,16 @@ private slots:
         prefs->uiLastHostUuid.clear();
     }
     void pcOptionsMenuOpensWithUsableWidth_data() {
+        QTest::addColumn<OptionsInput>("input");
         QTest::addColumn<bool>("pauseLoading");
-        QTest::newRow("preloaded") << false;
-        QTest::newRow("still-loading") << true;
+        QTest::newRow("preloaded") << OptionsInput::WindowAction << false;
+        QTest::newRow("still-loading") << OptionsInput::WindowAction << true;
+        QTest::newRow("footer") << OptionsInput::Footer << false;
+        QTest::newRow("controller") << OptionsInput::Controller << false;
+        QTest::newRow("long-press") << OptionsInput::LongPress << false;
     }
     void pcOptionsMenuOpensWithUsableWidth() {
+        QFETCH(OptionsInput, input);
         QFETCH(bool, pauseLoading);
         // Options can be requested as soon as the tile is focused, before
         // the engine has time to finish asynchronous loaders.
@@ -518,7 +525,32 @@ private slots:
         if (!pauseLoading) settleLayout(engine, root);
         QTRY_VERIFY(host->hasActiveFocus());
 
-        QVERIFY(QMetaObject::invokeMethod(root, "activateOptions"));
+        switch (input) {
+        case OptionsInput::WindowAction:
+            QVERIFY(QMetaObject::invokeMethod(root, "activateOptions"));
+            break;
+        case OptionsInput::Footer: {
+            auto* hint = visualItem(root->contentItem(), "footerHint_options");
+            QVERIFY(hint && hint->isVisible());
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                              hint->mapToScene(hint->boundingRect().center()).toPoint());
+            break;
+        }
+        case OptionsInput::Controller:
+            // The first poll after focus returns discards pending button events.
+            QVERIFY(QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired"));
+            button(SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_X);
+            button(SDL_CONTROLLERBUTTONUP, SDL_CONTROLLER_BUTTON_X);
+            break;
+        case OptionsInput::LongPress: {
+            const auto point = host->mapToScene(QPointF(72, 160)).toPoint();
+            QTest::mousePress(root, Qt::LeftButton, Qt::NoModifier, point);
+            const bool opened = QTest::qWaitFor([&] { return focusedOpenMenu(root) != nullptr; });
+            QTest::mouseRelease(root, Qt::LeftButton, Qt::NoModifier, point);
+            QVERIFY(opened);
+            break;
+        }
+        }
         QTRY_VERIFY(focusedOpenMenu(root));
         auto* menu = focusedOpenMenu(root);
         QCOMPARE(menu->property("initiator").value<QQuickItem*>(), host);
