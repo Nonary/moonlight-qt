@@ -163,15 +163,14 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     // SDL_HINT_JOYSTICK_HIDAPI_STEAM covers SDL 3.4's hidapi Triton driver, which claims all
     // three PIDs and would race us for the same reports and settings. (That hint also governs
     // the 2015 Steam Controller dongle's hidapi driver.)
-    m_SteamHintChanged = false;
+    m_SteamControllerEnabled = prefs.steamControllerDriver;
     m_OldHidapiSteamHint = SDL_GetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM);
-    if (prefs.steamControllerDriver) {
+    if (m_SteamControllerEnabled) {
         if (!streamIgnoreDevices.isEmpty() && !streamIgnoreDevices.endsWith(',')) {
             streamIgnoreDevices += ',';
         }
         streamIgnoreDevices += SteamController::SDL_IGNORE_DEVICES;
         SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "0");
-        m_SteamHintChanged = true;
     }
 #endif
 
@@ -248,7 +247,7 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     m_SteamHost = nullptr;
     m_SteamController = nullptr;
     SDL_zero(m_SteamLinkGeneration);
-    if (prefs.steamControllerDriver) {
+    if (m_SteamControllerEnabled) {
         SteamControllerConfig config;
         config.motion = prefs.steamControllerMotion;
         config.splitPads = prefs.steamControllerSplitPads;
@@ -326,7 +325,7 @@ SdlInputHandler::~SdlInputHandler()
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES, m_OldIgnoreDevices.toUtf8());
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT, m_OldIgnoreDevicesExcept.toUtf8());
 #if HAVE_STEAM_CONTROLLER_DRIVER
-    if (m_SteamHintChanged) {
+    if (m_SteamControllerEnabled) {
         SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, m_OldHidapiSteamHint.toUtf8());
     }
 #endif

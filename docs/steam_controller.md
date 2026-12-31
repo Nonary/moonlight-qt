@@ -248,8 +248,9 @@ settings to a USB or puck link.
 
 Steam's own `SDL_HINT_JOYSTICK_HIDAPI_STEAM` hidapi driver (SDL 3.4.12's `SDL_hidapi_steam_triton.c`
 claims `1302`, `1303`, `1304` and `1305`) and the generic joystick view of `1302`, `1303` and
-`1304` are disabled while the driver preference is on, so SDL never reports the controller as a
-gamepad of its own during a stream.
+`1304` are disabled while the driver preference is on. On macOS, the stream also skips SDL's
+MFi entry named `Steam Controller` with the GameController.framework identity `05ac:0004`.
+Turn off the direct driver preference to use SDL's input path for this controller.
 
 ## Tests
 

@@ -48,14 +48,13 @@ SdlInputHandler::findStateForGamepad(SDL_JoystickID id)
     int i;
 
     for (i = 0; i < MAX_GAMEPADS; i++) {
-        if (!m_GamepadState[i].steamOwned && m_GamepadState[i].jsId == id) {
+        if (m_GamepadState[i].controller != nullptr && m_GamepadState[i].jsId == id) {
             SDL_assert(!m_MultiController || m_GamepadState[i].index == i);
             return &m_GamepadState[i];
         }
     }
 
-    // We can get a spurious removal event if the device is removed
-    // before or during SDL_GameControllerOpen(). This is fine to ignore.
+    // SDL can report removal for a device that never took a slot.
     return nullptr;
 }
 
@@ -590,6 +589,40 @@ void SdlInputHandler::sendControllerArrival(GamepadState* state)
 #endif
 }
 
+bool SdlInputHandler::isGamepadIgnored(SDL_JoystickGUID guid, const char* name, char (&guidStr)[33]) const
+{
+    SDL_JoystickGetGUIDString(guid, guidStr, sizeof(guidStr));
+#if defined(Q_OS_MACOS) && HAVE_STEAM_CONTROLLER_DRIVER
+    // SDL's GameController.framework GUIDs use the 'm' driver marker and store the
+    // vendor/product at offsets 4/8 in little-endian order. Other MFi gamepads
+    // share Apple's 05ac:0004, so also require the raw SDL joystick name.
+    if (m_SteamControllerEnabled && guid.data[14] == 'm' &&
+        guid.data[4] == 0xac && guid.data[5] == 0x05 &&
+        guid.data[8] == 0x04 && guid.data[9] == 0x00 &&
+        name != nullptr && SDL_strcmp(name, "Steam Controller") == 0) {
+        return true;
+    }
+#else
+    Q_UNUSED(name);
+#endif
+    return m_IgnoreDeviceGuids.contains(guidStr, Qt::CaseInsensitive);
+}
+
+bool SdlInputHandler::isIndexedGamepadIgnored(int deviceIndex) const
+{
+    char guidStr[33];
+#if defined(Q_OS_MACOS) && HAVE_STEAM_CONTROLLER_DRIVER
+    // Keep the GUID and name tied to the same device if it is unplugged during enumeration.
+    SDL_LockJoysticks();
+    const bool ignored = isGamepadIgnored(SDL_JoystickGetDeviceGUID(deviceIndex),
+                                         SDL_JoystickNameForIndex(deviceIndex), guidStr);
+    SDL_UnlockJoysticks();
+    return ignored;
+#else
+    return isGamepadIgnored(SDL_JoystickGetDeviceGUID(deviceIndex), nullptr, guidStr);
+#endif
+}
+
 void SdlInputHandler::initializeControllers()
 {
     // The host uses the first arrival for a player until disconnect. In merged
@@ -679,10 +712,8 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
             return;
         }
 
-        SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(SDL_GameControllerGetJoystick(controller)),
-                                  guidStr, sizeof(guidStr));
-        if (m_IgnoreDeviceGuids.contains(guidStr, Qt::CaseInsensitive))
-        {
+        auto* joystick = SDL_GameControllerGetJoystick(controller);
+        if (isGamepadIgnored(SDL_JoystickGetGUID(joystick), SDL_JoystickName(joystick), guidStr)) {
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "Skipping ignored device with GUID: %s",
                         guidStr);
@@ -707,7 +738,7 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
         }
 
         state->controller = controller;
-        state->jsId = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(state->controller));
+        state->jsId = SDL_JoystickInstanceID(joystick);
 
         hapticCaps = 0;
 #if SDL_VERSION_ATLEAST(2, 0, 18)
@@ -1176,15 +1207,8 @@ int SdlInputHandler::getAttachedGamepadMask()
     count = mask = 0;
     int numJoysticks = SDL_NumJoysticks();
     for (int i = 0; i < numJoysticks; i++) {
-        if (SDL_IsGameController(i)) {
-            char guidStr[33];
-            SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(i),
-                                      guidStr, sizeof(guidStr));
-
-            if (!m_IgnoreDeviceGuids.contains(guidStr, Qt::CaseInsensitive))
-            {
-                mask |= (1 << count++);
-            }
+        if (SDL_IsGameController(i) && !isIndexedGamepadIgnored(i)) {
+            mask |= (1 << count++);
         }
     }
 
@@ -1197,14 +1221,7 @@ int SdlInputHandler::getAttachedPlayStationGamepadMask()
     int mask = 0;
     int numJoysticks = SDL_NumJoysticks();
     for (int i = 0; i < numJoysticks; i++) {
-        if (!SDL_IsGameController(i)) {
-            continue;
-        }
-
-        char guidStr[33];
-        SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(i),
-                                  guidStr, sizeof(guidStr));
-        if (m_IgnoreDeviceGuids.contains(guidStr, Qt::CaseInsensitive)) {
+        if (!SDL_IsGameController(i) || isIndexedGamepadIgnored(i)) {
             continue;
         }
 
