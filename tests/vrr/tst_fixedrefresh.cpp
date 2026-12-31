@@ -606,6 +606,26 @@ void testDxgiLeadRecovery(int sourceHz, uint64_t phaseUs, uint64_t delayUs)
           sourceHz, outcome.events, outcome.dropped, last.shownUs - last.decodedUs);
 }
 
+void testDxgiFractionalRecovery(int sourceHz, int displayHz, uint64_t phaseUs, uint64_t delayUs)
+{
+    // Five source frames span six refreshes. A delayed frame and its
+    // successor compete for one slot, but both fit before the next gap.
+    const Policy paced{"DXGI fractional recovery", true, true, true};
+    std::vector<FrameResult> results;
+    const auto outcome = run(paced, 1, Queue::Fifo, phaseUs, [delayUs](size_t i, Rng&) {
+        return Input{i == 300 ? delayUs : 0};
+    }, 430, 250, sourceHz, displayHz, &results);
+    const auto& late = results[300];
+    const auto& next = results[301];
+    const auto period = 1000000 / displayHz;
+    check(!late.replacementRequested && late.submissionUs && late.submissionUs <= late.cutoffUs &&
+          late.shownUs && std::llabs(int64_t(next.shownUs) - int64_t(late.shownUs) - period) <= 1 &&
+          results[302].shownUs - results[297].shownUs == 6000000u / displayHz &&
+          outcome.dropped == 0, paced.name, "show both frames and recover within one cadence cycle",
+          "%d FPS on %d Hz, replacement %d, %.0f drops, display times %" PRIu64 "/%" PRIu64,
+          sourceHz, displayHz, int(late.replacementRequested), outcome.dropped, late.shownUs, next.shownUs);
+}
+
 void testHighRefreshCutoff()
 {
     // At 400 Hz the half-period limit puts the planning cutoff closer to
@@ -859,6 +879,10 @@ int main(int argc, char** argv)
         {"dxgi-lead-recovery", [] {
             testDxgiLeadRecovery(30, 4300, 9000);
             testDxgiLeadRecovery(60, 4000, 5000);
+        }},
+        {"dxgi-fractional-recovery", [] {
+            testDxgiFractionalRecovery(50, 60, 9000, 7000);
+            testDxgiFractionalRecovery(100, 120, 6000, 3500);
         }},
         {"dxgi-60hz", [] { testLongIntegralCadence(60, 60, 9000, 60000, true); }},
         {"dxgi-discontinuity", [] {

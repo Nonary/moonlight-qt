@@ -300,7 +300,11 @@ public:
             const uint64_t nextFree = m_LastShownUs + period;
             const uint64_t firstAvailable = std::max(nextFree, p.earliestRefreshUs);
             const bool singleRefreshCadence = sourcePeriodUs && sourcePeriodUs < period + period / 2;
-            const bool multiRefreshCadence = reconcileOccupancy && sourcePeriodUs && !singleRefreshCadence;
+            // Even when an interval rounds to one refresh (e.g. 50 FPS on
+            // 60 Hz), a slower source leaves free slots to absorb a delay.
+            // Keep near-matched clocks within the planning guard on the
+            // replacement policy so small fitting errors don't disable it.
+            const bool belowRefresh = reconcileOccupancy && sourcePeriodUs > period + m_Config.guardUs;
             p.holdUntilUs = m_LastShownUs + m_Config.guardUs;
             // Near the cutoff the cadence estimate can precede the occupied
             // slot by one refresh. Its successor must have a reachable
@@ -341,10 +345,9 @@ public:
                 p.refreshUs = std::max(cadence, p.earliestRefreshUs);
                 p.standingUs = p.refreshUs - p.earliestRefreshUs;
                 if (!unsettledSource && p.standingUs + period / 4 >= period && canRelease(nowUs)) {
-                    if (multiRefreshCadence) {
-                        // The next frame can be several refreshes away. Shed
-                        // sustained lead into a free slot instead of waiting
-                        // for a replacement and missing this frame's cutoff.
+                    if (belowRefresh) {
+                        // Shed sustained lead into a free slot without
+                        // waiting for a replacement or discarding a frame.
                         if (sequenceLead && p.refreshUs >= firstAvailable + period) {
                             p.refreshUs -= period;
                             p.standingUs -= period;
@@ -369,7 +372,7 @@ public:
                     // survivor. The intervening refresh was left free.
                     p.leadZeroRefreshUs = lateCadence;
                 }
-                else if (!multiRefreshCadence && canRelease(nowUs)) {
+                else if (!belowRefresh && canRelease(nowUs)) {
                     p.release = Release::Late;
                     p.replacementWaitUs = std::min<uint64_t>(period, 20000);
                 }

@@ -1365,12 +1365,16 @@ intermediate revisions (4–6).
   handoff after any hold included, exceed half the timing target's allowance
   over the score history. No release happens within two seconds of a frame
   that needed lead or before two seconds of evidence.
-- When the fitted source interval rounds to one refresh, a ready successor
-  can replace the current frame to release lead or take a late frame's slot.
-  At slower rates, waiting for the successor can cost another refresh. The
-  worker submits a late frame at the first opportunity and releases sustained
-  lead by moving a subsequent frame one refresh earlier when that slot is
-  free and reachable.
+- At or above the display rate, a ready successor can replace the current
+  frame to release lead or take a late frame's slot. The planning guard
+  allows for small differences between nearly matched clocks. When the
+  fitted source interval exceeds a refresh by more than that guard, the
+  worker keeps the late frame and uses the next free slot to recover.
+  This includes fractional rates such as 50 FPS on 60 Hz, where five
+  frames fit in six refreshes even though each interval rounds to one.
+  For multi-refresh intervals the worker can release sustained lead by
+  moving a subsequent frame one refresh earlier when that slot is free
+  and reachable.
 - The decision's original target is the planned refresh's cutoff, so HUD
   lateness means a frame missed its refresh. Its playout delay reports the
   standing lead, which also extends the stale-frame horizon.
