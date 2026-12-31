@@ -48,11 +48,33 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto staleChunk = std::chrono::milliseconds(40);
 constexpr auto idleTimeout = std::chrono::milliseconds(60);
+// Bluetooth: how long speaker reports continue after the last nonzero sample.
+// Game audio has short silent stretches; switching between speaker and
+// haptics-only reports on each of them is audible as chopping.
+constexpr auto speakerHold = std::chrono::milliseconds(3000);
+// Haptics jitter buffer, in SAxense reports (10.67 ms each). Hosts can deliver
+// haptics in bursts; start once hapticsPrime are buffered, and above
+// hapticsCap drop the oldest audio down to hapticsTrim.
+constexpr int hapticsPrime = 6, hapticsCap = 16, hapticsTrim = 8;
+constexpr int inputFramesPerReport = 48000 / SAXENSE_RATE * (SAXENSE_PCM_BYTES / 2);
+// Keep a full Bluetooth burst before the worker has a chance to resample it.
+constexpr int hostPacketFrames = 240; // 5 ms at 48 kHz.
+constexpr size_t bluetoothQueueLimit = (hapticsCap * inputFramesPerReport + hostPacketFrames - 1) / hostPacketFrames;
+constexpr size_t speakerQueueLimit = 16;
+// Speaker gaps up to this many frames (20 ms) are concealed instead of flushed.
+constexpr uint64_t speakerConcealFrames = 960;
 constexpr auto period = std::chrono::nanoseconds(32000000000LL / SAXENSE_RATE);
+constexpr auto hapticsMaxAge = idleTimeout + hapticsCap * period;
+
+Clock::time_point nextReportDeadline(Clock::time_point deadline, Clock::time_point now) {
+    // Catch up a late wake, but skip missed ticks after a scheduler stall.
+    return (now - deadline > 4 * period ? now : deadline) + period;
+}
 
 struct Chunk {
     uint32_t sequence;
     uint16_t frames;
+    bool nonzero;
     Clock::time_point received;
     std::array<uint8_t, ML_HAPTICS_MAX_FRAMES * ML_HAPTICS_FRAME_BYTES> pcm;
 };
@@ -63,6 +85,7 @@ struct SpeakerChunk {
   uint64_t samplePosition;
   uint16_t frames;
   uint16_t flags;
+  bool nonzero;
   Clock::time_point received;
   std::array<uint8_t, ML_SPEAKER_PCM_MAX_FRAMES * ML_SPEAKER_PCM_FRAME_BYTES>
       pcm;
@@ -79,30 +102,45 @@ uint64_t allocateSpeakerOwner(std::atomic<uint64_t>& counter) {
   }
 }
 
+// Generation zero denotes a slot that has not yet received speaker PCM.
+struct SpeakerCursor {
+    uint32_t generation = 0;
+    uint32_t sequence = 0;
+    uint64_t nextSamplePosition = 0;
+};
+
 struct Backend {
     std::atomic<uint64_t> speakerOwnerToken{allocateSpeakerOwner(nextSpeakerOwnerToken)};
     // Dedicated device-submission gate. Never acquire it under registryMutex.
     std::mutex speakerSubmissionMutex;
     std::mutex mutex;
+    std::thread worker;
     std::deque<Chunk> queue;
     std::deque<SpeakerChunk> speakerQueue;
     bool stopped = false;
     bool failed = false;
     bool waveformMode = false;
     bool speakerMode = false;
-    Clock::time_point lastNonzero {};
     uint32_t latestSequence = 0;
     bool haveInputSequence = false;
-    uint32_t speakerGeneration = 0;
-    uint32_t speakerLatestSequence = 0;
-    uint64_t speakerNextSamplePosition = 0;
-    bool haveSpeakerSequence = false;
-    bool haveSpeakerSamplePosition = false;
+    SpeakerCursor speakerCursor;
 
     virtual ~Backend() = default;
     virtual void notify() = 0; // Called with mutex held.
+    virtual void makeHapticsRoom() { if (queue.size() >= 8) queue.clear(); }
     virtual bool speakerOutputReady() const { return false; }
     virtual bool dropIdleSpeakerSilence() const { return false; }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!stopped) {
+                stopped = true;
+                notify();
+            }
+        }
+        if (worker.joinable()) worker.join();
+    }
 
     template<class Submit>
     bool submitSpeakerFrame(uint64_t owner, Submit submit) {
@@ -119,9 +157,7 @@ struct Backend {
         speakerOwnerToken = allocateSpeakerOwner(nextSpeakerOwnerToken);
         speakerQueue.clear();
         speakerMode = false;
-        speakerGeneration = 0;
-        haveSpeakerSequence = false;
-        haveSpeakerSamplePosition = false;
+        speakerCursor = {};
         notify();
     }
 
@@ -142,15 +178,14 @@ struct Backend {
         const auto now = Clock::now();
         const bool nonzero = std::any_of(pcm, pcm + frames * 4u,
                                         [](uint8_t sample) { return sample != 0; });
-        if (nonzero) lastNonzero = now;
         // An open USB audio endpoint can send zeros indefinitely. Once the
         // effect has drained, those packets must neither acquire rumble
         // priority nor keep writing silence over ordinary rumble commands.
         if (!nonzero && !waveformMode && queue.empty()) return;
         // Overflow discards old audio; bounded memory and bounded playout latency.
-        if (queue.size() >= 8) queue.clear();
+        makeHapticsRoom();
         Chunk chunk {};
-        chunk.sequence = sequence; chunk.frames = frames;
+        chunk.sequence = sequence; chunk.frames = frames; chunk.nonzero = nonzero;
         chunk.received = now;
         memcpy(chunk.pcm.data(), pcm, frames * 4);
         queue.push_back(chunk);
@@ -169,22 +204,16 @@ struct Backend {
           (flags & ~ML_SPEAKER_PCM_FLAG_DISCONTINUITY) != 0)
         return;
 
-      const bool generationChanged = speakerGeneration != generation;
+      const bool generationChanged = speakerCursor.generation != generation;
       if (generationChanged) {
-        if (speakerGeneration != 0 &&
-            int32_t(generation - speakerGeneration) <= 0)
+        if (speakerCursor.generation && int32_t(generation - speakerCursor.generation) <= 0)
           return;
-        speakerGeneration = generation;
-        speakerQueue.clear();
-        haveSpeakerSequence = false;
-        haveSpeakerSamplePosition = false;
+      } else {
+        if (int32_t(sequence - speakerCursor.sequence) <= 0) return;
+        if (samplePosition < speakerCursor.nextSamplePosition &&
+            !(flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY))
+          return;
       }
-      if (haveSpeakerSequence && int32_t(sequence - speakerLatestSequence) <= 0)
-        return;
-      if (haveSpeakerSamplePosition &&
-          samplePosition < speakerNextSamplePosition &&
-          !(flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY))
-        return;
 
       const bool nonzero = std::any_of(pcm, pcm + frames * ML_SPEAKER_PCM_FRAME_BYTES,
                                        [](uint8_t value) { return value != 0; });
@@ -192,10 +221,7 @@ struct Backend {
       // Otherwise an open but silent device would continuously wake the HID
       // worker and overwrite ordinary controller rumble with silent reports.
       if (!nonzero && dropIdleSpeakerSilence() && !speakerMode && speakerQueue.empty()) {
-        speakerLatestSequence = sequence;
-        haveSpeakerSequence = true;
-        speakerNextSamplePosition = samplePosition + frames;
-        haveSpeakerSamplePosition = true;
+        speakerCursor = {generation, sequence, samplePosition + frames};
         return;
       }
 
@@ -205,35 +231,206 @@ struct Backend {
       chunk.samplePosition = samplePosition;
       chunk.frames = frames;
       chunk.flags = flags;
+      chunk.nonzero = nonzero;
       chunk.received = Clock::now();
       memcpy(chunk.pcm.data(), pcm, frames * ML_SPEAKER_PCM_FRAME_BYTES);
-      if (generationChanged || (flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY) ||
-          (haveSpeakerSamplePosition &&
-           samplePosition != speakerNextSamplePosition)) {
+      if (speakerQueue.size() >= speakerQueueLimit || generationChanged ||
+          (flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY) ||
+          samplePosition - speakerCursor.nextSamplePosition > speakerConcealFrames) {
         // Keep the new packet but remove queued pre-gap samples. The render
         // worker also clears its local FIFO when it observes this boundary.
         speakerQueue.clear();
         chunk.flags |= ML_SPEAKER_PCM_FLAG_DISCONTINUITY;
       }
-      if (speakerQueue.size() >= 8) {
-        speakerQueue.clear();
-        chunk.flags |= ML_SPEAKER_PCM_FLAG_DISCONTINUITY;
-      }
-      speakerLatestSequence = sequence;
-      haveSpeakerSequence = true;
-      speakerNextSamplePosition = samplePosition + frames;
-      haveSpeakerSamplePosition = true;
+      speakerCursor = {generation, sequence, samplePosition + frames};
       speakerQueue.push_back(chunk);
       notify();
     }
 };
+
+// Only real packets occupy the receive queue. Both workers conceal short
+// gaps directly in their playout FIFO, without holding the registry lock.
+struct SpeakerPcmBuffer {
+    std::vector<int16_t> fifo;
+    SpeakerChunk previous{};
+
+    void clear() {
+        fifo.clear();
+        previous.frames = 0;
+    }
+
+    // Return true at a boundary so the transport can restart priming.
+    bool append(const SpeakerChunk& chunk, Clock::time_point now) {
+        if (now - chunk.received > staleChunk) {
+            clear();
+            return true;
+        }
+        const auto expected = previous.samplePosition + previous.frames;
+        const auto gap = chunk.samplePosition > expected ? chunk.samplePosition - expected : 0;
+        const bool boundary = !previous.frames || (chunk.flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY) ||
+            chunk.generation != previous.generation || chunk.samplePosition < expected || gap > speakerConcealFrames ||
+            (gap && now - previous.received > staleChunk);
+        if (boundary) {
+            fifo.clear();
+        } else {
+            // Halve both channels on each repetition of the preceding block.
+            for (unsigned offset = 0; offset < gap; ++offset) {
+                const unsigned repeat = offset / previous.frames + 1;
+                const auto* src = previous.pcm.data() + (offset % previous.frames) * ML_SPEAKER_PCM_FRAME_BYTES;
+                for (unsigned channel = 0; channel < 2; ++channel) {
+                    const auto sample = int16_t(MlSpeakerRead16(src + channel * 2));
+                    fifo.push_back(repeat > 15 ? 0 : sample / (1 << repeat));
+                }
+            }
+        }
+        for (unsigned i = 0; i < chunk.frames * 2u; ++i)
+            fifo.push_back(int16_t(MlSpeakerRead16(chunk.pcm.data() + i * 2)));
+        previous = chunk;
+        return boundary;
+    }
+};
+
+// Track the end of the last effect in source frames. SDL can stage input
+// internally, and a burst can outlast the idle timeout even after conversion.
+struct HapticsBuffer {
+    SDL_AudioStream* stream;
+    int pendingFrames = 0;
+    int signalFrames = 0;
+    bool primed = false;
+    Clock::time_point lastPacket{};
+    Clock::time_point lastNonzero{};
+
+    void clear() {
+        SDL_AudioStreamClear(stream);
+        pendingFrames = signalFrames = 0;
+        primed = false;
+        lastPacket = {};
+        lastNonzero = {};
+    }
+
+    bool put(const Chunk& chunk, Clock::time_point now) {
+        // Expire the previous burst before new input refreshes the idle timer,
+        // even if SDL has already flushed the old samples to its output queue.
+        if (lastNonzero != Clock::time_point{} && now - lastNonzero > hapticsMaxAge)
+            clear();
+        if (SDL_AudioStreamPut(stream, chunk.pcm.data(), chunk.frames * ML_HAPTICS_FRAME_BYTES) < 0)
+            return false;
+        pendingFrames += chunk.frames;
+        if (chunk.nonzero) {
+            signalFrames = pendingFrames;
+            lastNonzero = chunk.received;
+        }
+        lastPacket = chunk.received;
+        return true;
+    }
+
+    bool take(uint8_t* samples, int bytes) {
+        if (SDL_AudioStreamGet(stream, samples, bytes) != bytes) return false;
+        const int frames = bytes / 2 * (48000 / SAXENSE_RATE);
+        pendingFrames = std::max(0, pendingFrames - frames);
+        signalFrames = std::max(0, signalFrames - frames);
+        return true;
+    }
+
+    bool render(Clock::time_point now, uint8_t* samples) {
+        int buffered = SDL_AudioStreamAvailable(stream);
+        // Drain short effects, including a partial final report. Some SDL
+        // resamplers also stage an entire prebuffer without exposing any bytes.
+        const int neededReports = primed ? 1 : hapticsPrime;
+        if (lastPacket != Clock::time_point{} &&
+            (now - lastPacket >= 2 * period ||
+             pendingFrames > hapticsCap * inputFramesPerReport ||
+             (pendingFrames >= neededReports * inputFramesPerReport &&
+              buffered < neededReports * SAXENSE_PCM_BYTES))) {
+            if (SDL_AudioStreamFlush(stream) < 0) return false;
+            lastPacket = {};
+            buffered = SDL_AudioStreamAvailable(stream);
+        }
+        if (buffered < 0) return false;
+        // During playback one report is due now. A 170 ms burst can arrive
+        // alongside the previous burst's fractional tail and still leave at
+        // most sixteen queued reports after this tick.
+        const int capacity = hapticsCap + (primed ? 1 : 0);
+        if (buffered > capacity * SAXENSE_PCM_BYTES) {
+            uint8_t discard[hapticsCap * SAXENSE_PCM_BYTES];
+            while (buffered > hapticsTrim * SAXENSE_PCM_BYTES) {
+                const int bytes = std::min(int(sizeof(discard)), buffered - hapticsTrim * SAXENSE_PCM_BYTES);
+                if (!take(discard, bytes)) return false;
+                buffered -= bytes;
+            }
+        }
+        const bool draining = lastPacket == Clock::time_point{};
+        if (draining && !buffered) pendingFrames = signalFrames = 0;
+        if (buffered < SAXENSE_PCM_BYTES) primed = false;
+        else if (draining || buffered >= hapticsPrime * SAXENSE_PCM_BYTES) primed = true;
+        if (!buffered || (!primed && !draining)) return true;
+        return take(samples, std::min(buffered, SAXENSE_PCM_BYTES));
+    }
+};
+
+#if defined(__linux__) || defined(_WIN32)
+struct BluetoothSpeakerBuffer {
+    using Samples = std::array<int16_t, DualSenseBtAudio::inputFrames * 2>;
+    static constexpr size_t maxFrames = speakerQueueLimit * hostPacketFrames;
+    static constexpr auto maxAge = std::chrono::milliseconds(maxFrames / 48);
+    SpeakerPcmBuffer pcm;
+    Clock::time_point lastNonzero{};
+    Clock::time_point primeStart{};
+    Clock::time_point expiresAt{};
+    bool primed = false;
+
+    void clearPcm() {
+        pcm.clear();
+        primed = false;
+        primeStart = {};
+    }
+
+    void put(const SpeakerChunk& chunk, Clock::time_point now) {
+        if (now > expiresAt) clearPcm();
+        if (pcm.append(chunk, now)) {
+            primed = false;
+            primeStart = {};
+        }
+        auto& fifo = pcm.fifo;
+        if (fifo.empty()) return;
+        // Give a full burst its entire playout time after admission, even if
+        // the worker woke late. A longer stall must not replay the old FIFO.
+        expiresAt = now + maxAge;
+        if (chunk.nonzero) lastNonzero = now;
+        if (primeStart == Clock::time_point{}) primeStart = now;
+        // Keep a full ingress burst and shed only the oldest excess.
+        if (fifo.size() > maxFrames * 2)
+            fifo.erase(fifo.begin(), fifo.end() - maxFrames * 2);
+    }
+
+    // Return whether to send the speaker report, including silence while priming.
+    bool render(Clock::time_point now, Samples& samples) {
+        samples.fill(0);
+        if (lastNonzero == Clock::time_point{} || now - lastNonzero > speakerHold) {
+            clearPcm();
+            return false;
+        }
+        if (now > expiresAt) clearPcm();
+        auto& fifo = pcm.fifo;
+        if (fifo.empty()) return true;
+        if (!primed && fifo.size() < samples.size() * 2 &&
+            now - primeStart < std::chrono::milliseconds(30)) return true;
+
+        const size_t count = std::min(fifo.size(), samples.size());
+        std::copy_n(fifo.begin(), count, samples.begin());
+        fifo.erase(fifo.begin(), fifo.begin() + count);
+        primed = !fifo.empty();
+        if (!primed) primeStart = {};
+        return true;
+    }
+};
+#endif
 
 struct Playback final : Backend {
     std::unique_ptr<DualSenseHidOutput> output;
     SDL_GameController* controller = nullptr;
     SDL_AudioStream* converter = nullptr;
     std::condition_variable wake;
-    std::thread worker;
 #if defined(__linux__) || defined(_WIN32)
     std::unique_ptr<DualSenseBtAudio> speaker;
     uint8_t firstReportSequence = 0;
@@ -242,13 +439,14 @@ struct Playback final : Backend {
 #endif
 
     ~Playback() override {
-        { std::lock_guard<std::mutex> lock(mutex); stopped = true; }
-        wake.notify_all();
-        if (worker.joinable()) worker.join();
+        stop();
         if (converter) SDL_FreeAudioStream(converter);
     }
 
     void notify() override { wake.notify_all(); }
+    void makeHapticsRoom() override {
+        if (queue.size() >= bluetoothQueueLimit) queue.pop_front();
+    }
 
     bool write(uint8_t sequence, const uint8_t* samples) {
         uint8_t report[SAXENSE_REPORT_BYTES];
@@ -273,13 +471,11 @@ struct Playback final : Backend {
         bool haveSequence = false;
         bool active = false;
 #if defined(__linux__) || defined(_WIN32)
-        std::deque<int16_t> speakerFifo;
+        BluetoothSpeakerBuffer speakerBuffer;
         uint64_t speakerOwner = speakerOwnerToken.load();
-        auto speakerLastNonzero = Clock::time_point{};
-        auto speakerFirstNonzero = Clock::time_point{};
-        bool speakerPrimed = false;
 #endif
         auto deadline = Clock::now();
+        HapticsBuffer haptics{converter};
         std::unique_lock<std::mutex> lock(mutex);
         while (!stopped && !failed) {
             if (!active) {
@@ -287,8 +483,11 @@ struct Playback final : Backend {
                 if (stopped) break;
                 active = true;
                 deadline = Clock::now();
+            } else if (Clock::now() < deadline) {
+                // Drain and publish speakerMode in the same locked turn. Until
+                // then a queued sound must keep silent boundaries admissible.
+                if (wake.wait_until(lock, deadline, [&] { return stopped; })) break;
             }
-            const auto now = Clock::now();
             if (!waveformMode && !queue.empty()) {
                 // Clear SDL's remembered emulated rumble so later LED writes
                 // cannot inadvertently disable waveform playback.
@@ -297,97 +496,51 @@ struct Playback final : Backend {
                 lock.lock();
                 waveformMode = true;
             }
+            const auto now = Clock::now();
 #if defined(__linux__) || defined(_WIN32)
             if (speakerOwner != speakerOwnerToken.load()) {
                 speakerOwner = speakerOwnerToken.load();
-                speakerFifo.clear();
-                speakerLastNonzero = {};
-                speakerFirstNonzero = {};
-                speakerPrimed = false;
+                speakerBuffer = {};
             }
             while (!speakerQueue.empty()) {
-                auto chunk = speakerQueue.front();
+                speakerBuffer.put(speakerQueue.front(), now);
                 speakerQueue.pop_front();
-                if (now - chunk.received > staleChunk || (chunk.flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY)) {
-                    speakerFifo.clear();
-                    speakerPrimed = false;
-                    speakerFirstNonzero = {};
-                    speakerLastNonzero = {};
-                }
-                if (now - chunk.received > staleChunk) continue;
-                bool nonzero = false;
-                for (size_t i = 0; i < chunk.frames * 2u; ++i) {
-                    const auto value = int16_t(MlSpeakerRead16(chunk.pcm.data() + i * 2));
-                    speakerFifo.push_back(value);
-                    nonzero |= value != 0;
-                }
-                if (nonzero) {
-                    speakerLastNonzero = now;
-                    if (speakerFirstNonzero == Clock::time_point{}) speakerFirstNonzero = now;
-                }
-                // Bound latency if the network producer gets ahead.
-                if (speakerFifo.size() > DualSenseBtAudio::inputFrames * 2 * 4)
-                    speakerFifo.erase(speakerFifo.begin(), speakerFifo.end() - DualSenseBtAudio::inputFrames * 2);
             }
 #endif
             while (!queue.empty()) {
-                auto chunk = queue.front();
+                const auto& chunk = queue.front();
+                const bool stale = now - chunk.received > staleChunk;
+                // Ingress already rejects late and duplicate packets.
+                if (stale || (haveSequence && chunk.sequence != expected))
+                    haptics.clear();
+                haveSequence = !stale;
+                expected = chunk.sequence + 1;
+                if (!stale && !haptics.put(chunk, now)) {
+                    failed = true;
+                    break;
+                }
                 queue.pop_front();
-                if (now - chunk.received > std::chrono::milliseconds(40)) {
-                    SDL_AudioStreamClear(converter); haveSequence = false; continue;
-                }
-                if (haveSequence && chunk.sequence != expected) {
-                    // Drop late/duplicate packets. On loss, discard resampler
-                    // history rather than replaying samples from before the gap.
-                    if (int32_t(chunk.sequence - expected) < 0) continue;
-                    SDL_AudioStreamClear(converter);
-                }
-                expected = chunk.sequence + 1; haveSequence = true;
-                if (SDL_AudioStreamAvailable(converter) > 4 * SAXENSE_PCM_BYTES)
-                    SDL_AudioStreamClear(converter);
-                if (SDL_AudioStreamPut(converter, chunk.pcm.data(), chunk.frames * 4) < 0) {
-                    failed = true; break;
-                }
             }
             if (failed) break;
-            if (Clock::now() < deadline) {
-                wake.wait_until(lock, deadline, [&] { return stopped; });
-                continue;
-            }
             uint8_t samples[SAXENSE_PCM_BYTES] {};
-            if (SDL_AudioStreamAvailable(converter) >= SAXENSE_PCM_BYTES &&
-                SDL_AudioStreamGet(converter, samples, sizeof(samples)) != sizeof(samples)) {
-                failed = true; break;
-            }
-            const bool hapticsIdle = now - lastNonzero > std::chrono::milliseconds(60);
-            const bool includeHaptics = !hapticsIdle || waveformMode;
-            if (hapticsIdle) {
-                SDL_AudioStreamClear(converter);
-                memset(samples, 0, sizeof(samples));
-                waveformMode = false; haveSequence = false;
+            // Allow a buffered burst to drain, but never replay it after a
+            // stall longer than the entire buffer plus the idle grace period.
+            const auto quiet = now - haptics.lastNonzero;
+            const bool hapticsIdle = !waveformMode || (quiet > idleTimeout &&
+                (!haptics.signalFrames || quiet > hapticsMaxAge));
+            const bool includeHaptics = waveformMode;
+            if (waveformMode && hapticsIdle) {
+                haptics.clear();
+                waveformMode = false;
+                haveSequence = false;
+            } else if (waveformMode && !haptics.render(now, samples)) {
+                failed = true;
+                break;
             }
 #if defined(__linux__) || defined(_WIN32)
-            const bool speakerPending = speaker && speakerLastNonzero != Clock::time_point{} &&
-                now - speakerLastNonzero <= std::chrono::milliseconds(80);
-            if (speakerPending && !speakerPrimed &&
-                (speakerFifo.size() >= DualSenseBtAudio::inputFrames * 2 ||
-                 now - speakerFirstNonzero >= std::chrono::milliseconds(20))) speakerPrimed = true;
-            const bool speakerActive = speakerPending && speakerPrimed;
-            // Prebuffered samples also need discontinuity packets, including
-            // silent ones, so the worker can discard obsolete audio promptly.
+            BluetoothSpeakerBuffer::Samples speakerSamples;
+            const bool speakerPending = speaker && speakerBuffer.render(now, speakerSamples);
             speakerMode = speakerPending;
-            std::array<int16_t, DualSenseBtAudio::inputFrames * 2> speakerSamples{};
-            if (speakerActive) {
-                for (auto &sample : speakerSamples) {
-                    if (speakerFifo.empty()) break;
-                    sample = speakerFifo.front();
-                    speakerFifo.pop_front();
-                }
-            } else if (!speakerPending) {
-                speakerFifo.clear();
-                speakerPrimed = false;
-                speakerFirstNonzero = {};
-            }
             active = !hapticsIdle || speakerPending;
             const auto outputOwner = speakerOwner;
 #else
@@ -396,7 +549,9 @@ struct Playback final : Backend {
             lock.unlock();
             bool success = true;
 #if defined(__linux__) || defined(_WIN32)
-            if (speakerActive) {
+            // While pending, send speaker reports even before priming
+            // (silence), so the report format doesn't flip.
+            if (speakerPending) {
                 success = submitSpeakerFrame(outputOwner, [&](bool validOwner) {
                     if (!validOwner) return !includeHaptics || write(sequence++, samples);
                     std::array<uint8_t, DualSenseBtAudio::reportBytes> report{};
@@ -411,9 +566,7 @@ struct Playback final : Backend {
             }
             lock.lock();
             failed = !success;
-            if (!active) waveformMode = false;
-            // Do not burst old samples after a scheduler stall.
-            deadline = std::max(deadline + period, Clock::now());
+            deadline = nextReportDeadline(deadline, now);
         }
         queue.clear();
         speakerQueue.clear();
@@ -432,7 +585,6 @@ struct Playback final : Backend {
 // Both native USB renderers submit the same four channels in USB order.
 struct UsbPlayback : Backend {
     SDL_GameController* controller = nullptr;
-    std::thread worker;
 
     bool speakerOutputReady() const override { return true; }
     bool dropIdleSpeakerSilence() const override { return true; }
@@ -440,18 +592,13 @@ struct UsbPlayback : Backend {
     virtual long renderFrames(const float* samples, size_t frames) = 0;
     virtual bool waitForDevice(bool active) = 0;
 
-    void stop() {
-        { std::lock_guard<std::mutex> lock(mutex); stopped = true; }
-        notify();
-        if (worker.joinable()) worker.join();
-    }
-
     void play(size_t bufferFrames) {
         constexpr size_t prebufferFrames = 480;   // 10 ms absorbs packet jitter.
         constexpr size_t maxFrames = 48 * 40;     // Bound queued playout latency.
         constexpr auto prebufferTimeout = std::chrono::milliseconds(10);
         std::vector<int16_t> actuatorFifo;
-        std::vector<int16_t> speakerFifo;
+        SpeakerPcmBuffer speakerBuffer;
+        auto& speakerFifo = speakerBuffer.fifo;
         actuatorFifo.reserve((maxFrames + ML_HAPTICS_MAX_FRAMES) * 2);
         speakerFifo.reserve((maxFrames + ML_SPEAKER_PCM_MAX_FRAMES) * 2);
         std::vector<int16_t> actuatorFrame(bufferFrames * 2);
@@ -462,26 +609,13 @@ struct UsbPlayback : Backend {
         bool active = false;
         bool started = false;
         auto startBy = Clock::now();
+        Clock::time_point lastNonzero{};
         uint64_t renderedSpeakerOwner = 0;
-        uint32_t speakerGeneration = 0;
-        uint64_t speakerExpectedPosition = 0;
-        bool haveSpeakerPosition = false;
         bool speakerActive = false;
         bool speakerStarted = false;
         auto speakerStartBy = Clock::now();
-        auto speakerLastPacket = Clock::time_point{};
         std::unique_lock<std::mutex> lock(mutex);
         while (!stopped && !failed) {
-            // Reconnect can rotate a retained endpoint without recreating this
-            // worker. Discard its private FIFO at the next synchronized turn.
-            if (renderedSpeakerOwner != speakerOwnerToken) {
-              renderedSpeakerOwner = speakerOwnerToken;
-              speakerFifo.clear();
-              speakerGeneration = 0;
-              haveSpeakerPosition = false;
-              speakerActive = speakerStarted = false;
-              speakerLastPacket = {};
-            }
             if (!active && !queue.empty()) {
                 // Clear SDL's remembered emulated rumble, as on Bluetooth.
                 lock.unlock();
@@ -491,12 +625,21 @@ struct UsbPlayback : Backend {
                 waveformMode = true;
                 startBy = Clock::now() + prebufferTimeout;
             }
-            if (!speakerActive && !speakerQueue.empty()) {
-              speakerActive = true;
-              speakerStarted = false;
-              speakerStartBy = Clock::now() + prebufferTimeout;
-            }
             const auto now = Clock::now();
+            // Rotation can also happen while SDL rumble runs unlocked. Check
+            // before consuming new packets so they cannot refresh an expired
+            // FIFO or get discarded with the previous owner's samples.
+            if (renderedSpeakerOwner != speakerOwnerToken ||
+                (speakerActive && now - speakerBuffer.previous.received > idleTimeout)) {
+                renderedSpeakerOwner = speakerOwnerToken;
+                speakerBuffer.clear();
+                speakerActive = speakerStarted = false;
+            }
+            if (haveSequence && now - lastNonzero > idleTimeout) {
+                actuatorFifo.clear();
+                started = haveSequence = false;
+                startBy = now + prebufferTimeout;
+            }
             while (!queue.empty()) {
                 const Chunk& chunk = queue.front();
                 const bool stale = now - chunk.received > staleChunk;
@@ -509,6 +652,7 @@ struct UsbPlayback : Backend {
                 }
                 if (!stale && !late) {
                     expected = chunk.sequence + 1; haveSequence = true;
+                    if (chunk.nonzero) lastNonzero = chunk.received;
                     for (unsigned i = 0; i < chunk.frames * 2u; ++i)
                       actuatorFifo.push_back(
                           int16_t(MlHapticsRead16(chunk.pcm.data() + i * 2)));
@@ -516,30 +660,11 @@ struct UsbPlayback : Backend {
                 queue.pop_front();
             }
             while (!speakerQueue.empty()) {
-              const SpeakerChunk &chunk = speakerQueue.front();
-              const bool stale = now - chunk.received > staleChunk;
-              if (chunk.generation != speakerGeneration) {
-                speakerFifo.clear();
-                speakerGeneration = chunk.generation;
-                haveSpeakerPosition = false;
+              if (speakerBuffer.append(speakerQueue.front(), now)) {
+                speakerStarted = false;
+                speakerStartBy = now + prebufferTimeout;
               }
-              const bool discontinuity =
-                  (chunk.flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY) != 0;
-              if (stale || discontinuity ||
-                  (haveSpeakerPosition &&
-                   chunk.samplePosition != speakerExpectedPosition)) {
-                speakerFifo.clear();
-                haveSpeakerPosition = false;
-              }
-              if (!stale) {
-                speakerExpectedPosition = chunk.samplePosition + chunk.frames;
-                haveSpeakerPosition = true;
-                for (unsigned i = 0; i < chunk.frames * 2u; ++i)
-                  speakerFifo.push_back(
-                      int16_t(MlSpeakerRead16(chunk.pcm.data() + i * 2)));
-                speakerLastPacket = chunk.received;
-                speakerActive = true;
-              }
+              speakerActive = !speakerFifo.empty();
               speakerQueue.pop_front();
             }
             if (actuatorFifo.size() > maxFrames * 2)
@@ -547,19 +672,12 @@ struct UsbPlayback : Backend {
                                  actuatorFifo.end() - prebufferFrames * 2);
             if (speakerFifo.size() > maxFrames * 2)
               speakerFifo.erase(speakerFifo.begin(),
-                                speakerFifo.end() - prebufferFrames * 2);
+                                speakerFifo.end() - maxFrames * 2);
             if (active && now - lastNonzero > idleTimeout) {
                 // Already-submitted samples drain; afterwards the engine renders silence.
                 actuatorFifo.clear();
                 active = false; started = false; haveSequence = false;
                 waveformMode = false;
-            }
-            if (speakerActive && speakerLastPacket != Clock::time_point{} &&
-                now - speakerLastPacket > idleTimeout) {
-              speakerFifo.clear();
-              speakerActive = false;
-              speakerStarted = false;
-              haveSpeakerPosition = false;
             }
             speakerMode = speakerActive;
             lock.unlock();
@@ -573,9 +691,8 @@ struct UsbPlayback : Backend {
               speakerStarted = true;
             const bool success = submitSpeakerFrame(renderedSpeakerOwner, [&](bool ownerMatches) {
               if (!ownerMatches) {
-                speakerFifo.clear();
+                speakerBuffer.clear();
                 speakerActive = speakerStarted = false;
-                haveSpeakerPosition = false;
               }
               if ((started && !actuatorFifo.empty()) ||
                   (speakerStarted && !speakerFifo.empty())) {
@@ -919,8 +1036,23 @@ std::shared_ptr<Backend> openAlsaUsb(SDL_GameController* controller, const char*
 
 std::mutex registryMutex;
 std::array<std::shared_ptr<Backend>, 16> registry;
-std::array<uint32_t, 16> speakerGenerationFloor{};
-std::array<std::weak_ptr<Backend>, 16> speakerGenerationOwner{};
+// A host can ignore the second arrival on a USB/Bluetooth switch. Keep its
+// binding and packet cursor for this stream, never the old renderer or PCM.
+struct SpeakerSlot {
+    uint64_t owner = 0;
+    SpeakerCursor cursor;
+};
+std::array<SpeakerSlot, 16> speakerSlots{};
+
+void adoptSlotOwner(unsigned slot, Backend& backend) { // registryMutex held
+    auto& binding = speakerSlots[slot];
+    if (binding.owner) {
+        backend.speakerOwnerToken = binding.owner;
+        backend.speakerCursor = binding.cursor;
+    } else {
+        binding.owner = backend.speakerOwnerToken;
+    }
+}
 #ifdef _WIN32
 std::shared_ptr<Backend> openUsb(SDL_GameController* controller, const char* path) {
     auto playback = std::make_shared<WasapiPlayback>();
@@ -935,6 +1067,27 @@ std::shared_ptr<Backend> openUsb(SDL_GameController* controller, const char* pat
 #endif
 }
 
+#ifdef HAVE_DUALSENSE_ALSA
+// SDL can report a Bluetooth DualSense as USB in its GUID. The kernel knows:
+// /sys/class/hidraw/hidrawN/device/uevent has HID_ID=0005:... for Bluetooth.
+static bool bluetoothHidId(std::istream& uevent) {
+    std::string line;
+    while (std::getline(uevent, line))
+        if (line.rfind("HID_ID=", 0) == 0) return line.rfind("HID_ID=0005:", 0) == 0;
+    return false;
+}
+
+static bool hidrawIsBluetooth(const char* path) {
+    if (!path) return false;
+    const fs::path device(path);
+    const auto node = device.filename().string();
+    if (device.parent_path() != "/dev" || node.rfind("hidraw", 0) != 0 ||
+        node.size() == 6 || node.find_first_not_of("0123456789", 6) != std::string::npos) return false;
+    std::ifstream uevent(fs::path("/sys/class/hidraw") / node / "device/uevent");
+    return bluetoothHidId(uevent);
+}
+#endif
+
 bool DualSenseHaptics::attach(unsigned slot, SDL_GameController* controller) {
     if (slot >= registry.size()) return false;
 #if defined(_WIN32) || defined(HAVE_DUALSENSE_ALSA)
@@ -943,7 +1096,14 @@ bool DualSenseHaptics::attach(unsigned slot, SDL_GameController* controller) {
          SDL_GameControllerGetProduct(controller) == 0x0df2)) {
         const char* path = SDL_GameControllerPath(controller);
         const SDL_JoystickGUID guid = SDL_JoystickGetGUID(SDL_GameControllerGetJoystick(controller));
-        if (path && (guid.data[0] | guid.data[1] << 8) == 0x0003) { // SDL_HARDWARE_BUS_USB
+        bool usbBus = path && (guid.data[0] | guid.data[1] << 8) == 0x0003; // SDL_HARDWARE_BUS_USB
+#ifdef HAVE_DUALSENSE_ALSA
+        if (usbBus && hidrawIsBluetooth(path)) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_INPUT, "DualSense slot %u: SDL reports USB, the kernel reports Bluetooth (%s)", slot, path);
+            usbBus = false;
+        }
+#endif
+        if (usbBus) {
             {
                 std::lock_guard<std::mutex> lock(registryMutex);
                 if (registry[slot]) return false;
@@ -961,6 +1121,7 @@ bool DualSenseHaptics::attach(unsigned slot, SDL_GameController* controller) {
             }
             std::lock_guard<std::mutex> lock(registryMutex);
             if (registry[slot]) return false;
+            adoptSlotOwner(slot, *usb);
             registry[slot] = std::move(usb);
             SDL_LogInfo(SDL_LOG_CATEGORY_INPUT,
                         "DualSense USB speaker and waveform output ready for slot %u (%s)", slot, api);
@@ -992,6 +1153,7 @@ bool DualSenseHaptics::attach(unsigned slot, SDL_GameController* controller) {
     if (registry[slot]) return false; // Single-controller merging is ambiguous.
     if (playback->speakerOutputReady())
         SDL_LogInfo(SDL_LOG_CATEGORY_INPUT, "DualSense Bluetooth speaker output ready for slot %u", slot);
+    adoptSlotOwner(slot, *playback);
     playback->worker = std::thread([p = playback.get()] { p->run(); });
     registry[slot] = std::move(playback);
     SDL_LogInfo(SDL_LOG_CATEGORY_INPUT, "DualSense Bluetooth waveform backend ready for slot %u (SAxense)", slot);
@@ -1002,9 +1164,15 @@ void DualSenseHaptics::detach(unsigned slot) {
     std::shared_ptr<Backend> retired;
     {
         std::lock_guard<std::mutex> lock(registryMutex);
-        if (slot < registry.size()) retired = std::move(registry[slot]);
+        if (slot >= registry.size() || !registry[slot]) return;
+        retired = std::move(registry[slot]);
+        std::lock_guard<std::mutex> guard(retired->mutex);
+        if (speakerSlots[slot].owner == retired->speakerOwnerToken)
+            speakerSlots[slot].cursor = retired->speakerCursor;
     }
-    // Join before the SDL controller is closed. receive() never retains owners.
+    // A stream reset can retain this backend. Join outside the registry lock
+    // before the caller closes the SDL controller, regardless of its lifetime.
+    retired->stop();
 }
 
 bool DualSenseHaptics::playing(unsigned slot) {
@@ -1033,17 +1201,19 @@ void DualSenseHaptics::resetSpeakerGenerationFloor() {
   {
     std::lock_guard<std::mutex> lock(registryMutex);
     retained = registry;
+    // A replacement attached while reset waits on I/O must get a fresh owner.
+    speakerSlots.fill({});
   }
   // Waiting for in-flight device I/O must not hold the global registry lock.
   // Each retained owner survives this wait through its shared_ptr snapshot.
   for (auto &backend : retained) {
     if (backend) backend->resetSpeakerOwner();
   }
-  // Clear admission floors only after rotations. Packets arriving during the
-  // reset cannot leave an old-generation floor behind for the new owner.
   std::lock_guard<std::mutex> lock(registryMutex);
-  speakerGenerationFloor.fill(0);
-  speakerGenerationOwner.fill({});
+  for (size_t i = 0; i < registry.size(); ++i) {
+    if (registry[i] && registry[i] == retained[i])
+      speakerSlots[i].owner = registry[i]->speakerOwnerToken;
+  }
 }
 
 void DualSenseHaptics::receive(uint16_t slot, uint32_t sequence, const uint8_t* pcm, uint16_t frames) {
@@ -1063,18 +1233,6 @@ void DualSenseHaptics::receiveSpeaker(uint16_t slot, uint64_t owner, uint32_t ge
   if (!lock.owns_lock()) return;
   if (slot >= registry.size() || !registry[slot])
     return;
-  if (!owner || registry[slot]->speakerOwnerToken != owner) return;
-  auto &floor = speakerGenerationFloor[slot];
-  if (speakerGenerationOwner[slot].lock() != registry[slot]) floor = 0;
-  if (floor != 0) {
-    if (int32_t(generation - floor) < 0)
-      return;
-    if (generation == floor &&
-        speakerGenerationOwner[slot].lock() != registry[slot])
-      return;
-  }
-  floor = generation;
-  speakerGenerationOwner[slot] = registry[slot];
   registry[slot]->receiveSpeaker(owner, generation, sequence, samplePosition, flags,
                                  pcm, frames);
 }

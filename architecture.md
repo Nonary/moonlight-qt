@@ -2278,9 +2278,11 @@ The receive callback validates exact length, version, format, controller range,
 reserved fields and sample count before copying into a bounded per-controller
 queue. It never accesses Session/InputHandler objects that may be tearing down.
 The shared worker resamples to 3 kHz signed 8-bit stereo with SDL's audio stream,
-then sends SAxense-derived Bluetooth reports. Linux uses the controller's hidraw
-node and verifies its kernel bus identity. Windows opens SDL's exact device
-path with shared access, verifies Sony VID/PID and the Bluetooth gamepad HID
+then sends SAxense-derived Bluetooth reports. On Linux a Bluetooth bus ID in
+the hidraw device's sysfs uevent overrides a USB GUID from SDL before ALSA
+selection. The Bluetooth output verifies the opened hidraw device's bus and
+Sony identity again. Windows opens SDL's exact device path with shared
+access, verifies Sony VID/PID and the Bluetooth gamepad HID
 collection's report lengths, and writes through overlapped Windows HID I/O.
 Output is padded to the descriptor's maximum report length while preserving the
 142-byte waveform report's CRC offset. A pending write has a 40 ms completion
@@ -2288,12 +2290,26 @@ wait; timeout cancels and drains the operation before its buffer can be reused
 or freed. This is not a hard bound on a faulty driver's cancellation completion.
 Input stays with SDL. The separate speaker extension uses encrypted control type
 `0x5602` and negotiates on Windows and Linux. A controller advertises
-`LI_CCAP_PS_SPEAKER_PCM` after its renderer accepts output. The owner token and
-producer generation prevent queued samples from a previous controller binding
-from reaching its replacement. Bluetooth speaker audio uses 10.67 ms reports
-with a stereo Opus payload and an optional, independent haptic payload. The
-microphone remains disabled. Speaker-only playback leaves ordinary rumble
-available.
+`LI_CCAP_PS_SPEAKER_PCM` after its renderer accepts output. Each slot keeps its
+speaker owner, generation, sequence and sample position across transport
+changes within a stream. This lets a host that retained the original binding
+continue sending PCM. Queued audio stays with the old device. A new stream
+rotates owners and clears packet history. The speaker receive queue holds 16
+host packets. The USB and Bluetooth workers fill gaps up to 20 ms directly
+in their playback buffers, halving the previous block on each repetition.
+This keeps synthetic samples out of the receive queue and the work out of
+the registry lock. A block older than 40 ms cannot be reused for concealment.
+Explicit discontinuities and gaps that cannot be concealed discard buffered
+audio.
+
+Bluetooth speaker audio uses 10.67 ms reports with a stereo Opus payload and
+an optional, independent haptic payload. The worker keeps the speaker format
+for three seconds after the last nonzero sample, encoding silence while it
+refills the buffer. Its speaker FIFO holds 80 ms of PCM and drops only the
+oldest excess samples on overflow. After more than 80 ms without a fresh
+block, the worker discards any remaining PCM before playback or refill.
+The microphone remains disabled. Speaker-only playback leaves ordinary
+rumble available.
 
 For USB, Windows matches the SDL controller's HID container to its WASAPI render
 endpoint. It uses a four-channel shared mix when available and can open native
@@ -2301,27 +2317,35 @@ four-channel PCM in exclusive mode when the shared mix is stereo. Linux matches
 the SDL HID or input path to a raw ALSA PCM on the same USB parent. USB playback
 writes 48 kHz audio with speaker samples in channels 1/2 and actuator samples in
 channels 3/4. The worker buffers up to 10 ms at startup, caps its software FIFO
-at 40 ms, and joins before SDL closes the controller. If the endpoint is busy
-or unavailable, ordinary controller feedback remains available. A compatible
-Pico bridge is treated as a USB controller.
+at 40 ms and trims only excess speaker frames after gap concealment. It checks
+both FIFOs for expiry before accepting fresh samples after a stall. If the
+endpoint is busy or unavailable, ordinary controller feedback remains available.
+A compatible Pico bridge is treated as a USB controller.
 
 Native game effects originate at the host's composite controller audio endpoint.
 Linux uses its composite DS5, and Windows uses the optional local usbip-win2
 composite DS5. USB/IP stays on the Windows host. The main stream audio has its
 own renderer.
 
-Bluetooth playback drops old/duplicate packets, resets conversion history on
-packet loss,
-bounds its input and converted queues, sends silence on underflow/idle/removal,
-and joins its worker before SDL closes the controller. It cancels SDL emulated
-rumble when waveform playback starts and suppresses legacy rumble while active;
+Bluetooth playback drops old/duplicate packets and resets conversion history on
+packet loss. It buffers six reports before starting and drains shorter effects
+after two quiet ticks. Once playing, it requests staged SDL samples as soon
+as a report is due. If more than sixteen reports would remain queued after
+the current tick, it trims to the newest eight before playback.
+After a stall longer than sixteen reports plus the 60 ms idle timeout, fresh
+input starts a new buffer. Bluetooth sends silence on underflow, idle and
+removal. It cancels SDL emulated rumble when waveform playback starts and
+suppresses legacy rumble while active. On either transport, detach joins the
+worker before SDL closes the controller, even when a concurrent stream reset
+still holds a reference to the backend.
 LED, motion and adaptive-trigger callbacks retain their own paths. Shared
 receive admission rejects late/duplicate sequences, including wrap, before
 changing rumble priority; the sequence remains tracked across idle silence.
-Silent actuator packets cannot start playback. The workers give legacy rumble
-priority again after 60 ms without an actuator signal. Windows HID transport
-includes the SDK before SDL so `CancelIoEx` remains declared when compiled
-separately. A device write failure stops feedback from that renderer. Reconnecting
+Silent actuator packets cannot start playback. Legacy rumble regains priority
+after 60 ms without an actuator signal once buffered Bluetooth effects drain.
+Windows HID transport includes the SDK before SDL so `CancelIoEx` remains
+declared when compiled separately. A device write failure stops feedback
+from that renderer. Reconnecting
 reopens the device. The Haptics tests validate channel isolation, report
 framing, and owner changes with simulated output. Hearing an in-game speaker
 effect still requires a physical controller check.

@@ -43,9 +43,10 @@ PlayStation emulation). Reconnect the stream after changing the host backend.
 The Windows host's wired USB identity is independent of the client's Bluetooth
 connection: USB/IP runs locally on the host; Moonlight receives actuator samples
 through its encrypted control connection and needs no USB/IP driver on the client.
-The client log must contain `DualSense Bluetooth waveform backend ready` and the
-controller-arrival capabilities must include `0x8000`. Linux USB connections and
-unsupported clients keep conventional rumble. The game must send native haptic
+Check the client log for `DualSense Bluetooth waveform backend ready` on
+Bluetooth or `DualSense USB speaker and waveform output ready` with ALSA on
+Linux USB. The controller-arrival capabilities must include `0x8000`.
+Unsupported clients keep conventional rumble. The game must send native haptic
 PCM to the host virtual controller's audio endpoint. Windows uses its
 built-in HID driver and the exact device path owned by SDL; no controller-name
 matching or virtual Xbox translation is used. A controller hidden from Moonlight
@@ -61,7 +62,10 @@ interrupt a sustained waveform, and that input, conventional rumble after PCM
 idles, reconnects, multiple controllers and stream exit still work. Check the
 log for an adaptive-trigger `rc` failure or `DualSense waveform output failed`.
 Also keep the game's controller audio endpoint open while it submits silent PCM;
-ordinary rumble must resume once the nonzero effect has drained. Bluetooth
+ordinary rumble must resume once the nonzero effect has drained. While the
+controller speaker is playing, switch between Bluetooth and USB in the same
+player slot. Check that speaker audio and both actuators resume and that
+brief speaker pauses do not interrupt a sustained waveform. Bluetooth
 waveforms use 3 kHz signed 8-bit stereo; Windows client USB preserves the 48 kHz
 sample rate. The transports therefore have different waveform fidelity.
 
@@ -77,13 +81,13 @@ licenses and distribution requirements.
 
 A USB DualSense/Edge uses its own four-channel WASAPI playback endpoint, matched
 by the exact SDL HID device container. It uses inbox Windows drivers and sends
-actuator PCM only to channels 3/4, keeping channels 1/2 silent. The log must show
-`DualSense USB waveform backend ready ... (WASAPI)`. A stereo endpoint is rejected;
-keep the controller playback device in its default four-channel format.
+actuator PCM to channels 3/4 and speaker PCM to channels 1/2. Look for
+`DualSense USB speaker and waveform output ready` with WASAPI. The controller
+needs a four-channel shared mix or exclusive access to its native format.
 
 Validate USB separately on Windows hardware using the left/right native effects,
 input, adaptive-trigger, idle, disconnect/reconnect and stream-exit checks above.
-Confirm the headset channels remain silent. The deterministic recording-output
-test exercises Bluetooth and the shared receive queue; it does not validate
-WASAPI discovery, engine buffering or physical USB feedback. USB hardware
-validation is pending.
+Confirm that actuator feedback stays out of the speaker channels. The recording
+test exercises Bluetooth, the shared receive queue and USB channel routing.
+WASAPI discovery, engine buffering and physical USB feedback still require
+hardware validation.
