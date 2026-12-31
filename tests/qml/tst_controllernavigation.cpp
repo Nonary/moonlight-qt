@@ -95,6 +95,14 @@ class ControllerNavigationTest : public QObject {
         QCoreApplication::processEvents();
         polishItems(root->contentItem());
     }
+    QQuickWindow* loadPcView(QQmlApplicationEngine& engine) {
+        prefs->uiLastHostUuid.clear();
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        return qobject_cast<QQuickWindow*>(engine.rootObjects().value(0));
+    }
     void button(Uint32 type, Uint8 button, Sint32 controller = 1) {
         SDL_Event event {};
         event.type = type;
@@ -483,18 +491,12 @@ private slots:
     }
     void pcOptionsMenuOpensWithUsableWidth() {
         QFETCH(bool, pauseLoading);
-        prefs->uiLastHostUuid.clear();
         // Options can be requested as soon as the tile is focused, before
         // the engine has time to finish asynchronous loaders.
         QQmlIncubationController paused;
         QQmlApplicationEngine engine;
         if (pauseLoading) engine.setIncubationController(&paused);
-        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
-        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
-        engine.rootContext()->setContextProperty("runConfigChecks", false);
-        engine.load(QUrl("qrc:/gui/main.qml"));
-        QVERIFY(!engine.rootObjects().isEmpty());
-        auto* root = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        auto* root = loadPcView(engine);
         QVERIFY(root);
         // A 1x window would also pass if the menu couldn't resolve its host window.
         root->showNormal();
@@ -525,6 +527,39 @@ private slots:
         QVERIFY(action && action->isVisible());
         QVERIFY(action->width() > 100);
         QCOMPARE(action->height(), 48 * scale);
+    }
+    void pcMenuKeyReturnsToTileAfterRightClick() {
+        QQmlApplicationEngine engine;
+        auto* root = loadPcView(engine);
+        QVERIFY(root);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        auto* grid = root->findChild<QQuickItem*>("Computers");
+        QVERIFY(grid);
+        QTRY_VERIFY(grid->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Right);
+        QTRY_COMPARE(grid->property("currentIndex").toInt(), 1);
+        auto* host = grid->property("currentItem").value<QQuickItem*>();
+        QVERIFY(host);
+        QTRY_VERIFY(host->hasActiveFocus());
+
+        const QPoint offset(72, 160);
+        QTest::mouseClick(root, Qt::RightButton, Qt::NoModifier, host->mapToScene(offset).toPoint());
+        QObject* menu = nullptr;
+        QTRY_VERIFY(root->activeFocusItem() &&
+                    (menu = root->activeFocusItem()->property("menu").value<QObject*>()));
+        QCOMPARE(menu->property("initiator").value<QQuickItem*>(), host);
+        QTRY_VERIFY(menu->property("opened").toBool());
+        QCOMPARE(menu->property("x").toReal(), offset.x());
+        QCOMPARE(menu->property("y").toReal(), offset.y());
+
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        QTRY_VERIFY(host->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Menu);
+        QTRY_VERIFY(menu->property("opened").toBool());
+        QCOMPARE(menu->property("x").toReal(), 0);
+        QCOMPARE(menu->property("y").toReal(), 0);
     }
     void recentGameActionsFollowIdentityAfterCatalogueRowsMove() {
         QSettings().remove("ui/selectedApps/host-one");

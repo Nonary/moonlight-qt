@@ -73,7 +73,7 @@ CenteredGridView {
         if (count === 0 || addingPc) addPcDialog.open()
         else if (currentItem) currentItem.activateHost()
     }
-    function optionsAction() { if (currentItem) currentItem.openContextMenu(false) }
+    function optionsAction() { if (currentItem) currentItem.openContextMenu() }
     function refreshHost() { selectedHost = computerModel.get(currentIndex) }
     function refreshAfterModelChange() {
         // A reset or reorder can replace the host at an unchanged row number.
@@ -201,13 +201,12 @@ CenteredGridView {
     delegate: NavigableItemDelegate {
         width: pcGrid.cellWidth; height: pcGrid.height
         grid: pcGrid
-        function openContextMenu(atCursor) {
+        function openContextMenu(position) {
             // A tile can receive input before its menu has finished loading.
             // Complete just this loader synchronously if it's still pending.
             pcContextMenuLoader.asynchronous = false
-            var menu = pcContextMenuLoader.item
-            if (atCursor && menu.popup) menu.popup()
-            else menu.open()
+            // open() would reuse the last pointer position for keyboard and controller input.
+            pcContextMenuLoader.item.popup(position || Qt.point(0, 0))
         }
         background: Item { }
         Rectangle {
@@ -316,21 +315,21 @@ CenteredGridView {
                 }
             } else if (!model.online) {
                 if (model.wakeable) computerModel.wakeComputer(index)
-                else openContextMenu(false)
+                else openContextMenu()
             }
         }
 
-        onPressAndHold: openContextMenu(true)
+        onPressAndHold: openContextMenu(Qt.point(pressX, pressY))
 
         MouseArea {
             anchors.fill: parent
             acceptedButtons: Qt.RightButton;
-            onClicked: {
-                parent.pressAndHold()
+            onClicked: function(mouse) {
+                parent.openContextMenu(Qt.point(mouse.x, mouse.y))
             }
         }
 
-        Keys.onMenuPressed: openContextMenu(false)
+        Keys.onMenuPressed: openContextMenu()
 
         Keys.onDeletePressed: {
             deletePcDialog.pcIndex = index
