@@ -764,6 +764,9 @@ Cancellation is backend-specific: some presenters may need a native submission
 to release an acquired image. The worker accounts for that feedback and any
 required spacing instead of assuming cancellation has no timing effect.
 D3D11 cancellation unbinds its render target and does not use Present to cancel.
+If the worker is interrupted during preparation, cancellation still runs for a
+prepared image. A source already reported reusable can return to the decoder
+before restore. Other sources keep the normal deferred lifetime.
 
 Shutdown sets stop state, wakes and joins the worker, discards remaining queued
 frames, closes the trace, and conditionally saves calibration. The final
@@ -1609,6 +1612,12 @@ window epoch request a renderer reset through SDL. A new permit, a background
 timeout or a window transition breaks the count. A queued reset disarms
 recovery until another successful Present. Gaps between source frames do not
 count as failed admissions.
+
+After an in-place resize or display move, D3D11 checks the running presenter's
+support again under the presentation lock. A failed swapchain descriptor query
+or loss of native support returns the window event to Session for renderer
+recreation and an IDR request. This also covers a worker retaining an admitted
+permit, which would otherwise skip the wait and repeatedly reject preparation.
 
 System-relative presentation time is QPC scaled to 100 ns with the actual QPC
 frequency, a conversion documented in Microsoft's [Composition Swapchain timing guidance](https://learn.microsoft.com/en-us/windows/win32/comp_swapchain/comp-swapchain-examples#present-queue-and-timing).

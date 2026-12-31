@@ -1914,6 +1914,15 @@ bool D3D11VARenderer::createOverlayVertexBuffer(Overlay::OverlayType type, int w
 bool D3D11VARenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO stateInfo)
 {
     interruptFrameWait(false);
+
+    // A running worker cannot switch to buffered presentation in place.
+    // If the refreshed output no longer supports its presenter, let Session
+    // recreate it. Otherwise every prepare would reject the retained permit.
+    const auto refreshPresenter = [this] {
+        refreshVrrDisplayState();
+        return !m_DecoderParams.enableVrr || checkSupport() == VrrFallbackReason::NoFallback;
+    };
+
     if (stateInfo->stateChangeFlags & WINDOW_STATE_CHANGE_DISPLAY) {
         if (m_CompositionPresenter.active()) {
             // Recreate the manager for the new output. Its statistics identity
@@ -1944,27 +1953,21 @@ bool D3D11VARenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO stateInfo)
         // A same-GPU display move keeps this renderer alive. Serialize the
         // refreshed swapchain eligibility with VRR preparation and Present.
         lockPresentation();
-        if (!retirePreparedVrrFrameForMutation()) {
-            unlockPresentation();
-            return false;
-        }
-        refreshVrrDisplayState();
+        const bool handled = retirePreparedVrrFrameForMutation() && refreshPresenter();
         unlockPresentation();
+        if (!handled) return false;
 
         // We've handled this state change
         stateInfo->stateChangeFlags &= ~WINDOW_STATE_CHANGE_DISPLAY;
     }
 
     if (stateInfo->stateChangeFlags & WINDOW_STATE_CHANGE_SIZE) {
-        // Resize our swapchain and reconstruct size-dependent resources
-
-        DXGI_SWAP_CHAIN_DESC1 swapchainDesc;
-        m_SwapChain->GetDesc1(&swapchainDesc);
-
-        // Exclude concurrent rendering and presentation
+        // ResizeBuffers must preserve the chain's creation flags, including
+        // the frame latency waitable object. Never guess them on query failure.
         lockPresentation();
-
-        if (!retirePreparedVrrFrameForMutation()) {
+        DXGI_SWAP_CHAIN_DESC1 swapchainDesc = {};
+        if (!retirePreparedVrrFrameForMutation() ||
+                m_SwapChain->GetDesc1(&swapchainDesc) != S_OK) {
             unlockPresentation();
             return false;
         }
@@ -2021,9 +2024,9 @@ bool D3D11VARenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO stateInfo)
         // DisplayConfig signal and D3DKMT source after ResizeBuffers so a
         // trace cannot silently carry the old active/total geometry into the
         // new mode.
-        refreshVrrDisplayState();
-
+        const bool handled = refreshPresenter();
         unlockPresentation();
+        if (!handled) return false;
 
         // We've handled this state change
         stateInfo->stateChangeFlags &= ~WINDOW_STATE_CHANGE_SIZE;

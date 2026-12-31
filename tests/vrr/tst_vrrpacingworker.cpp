@@ -2133,10 +2133,11 @@ void testTelemetrySnapshotsRemainCumulative()
            "legacy fallback frames must not dilute the separate VRR cost breakdown");
 }
 
-void testSuspendDiscardAndFreshFrame()
+void testSuspendDiscardAndFreshFrame(bool reusable)
 {
     resetFakeClock();
     FakeVrrFramePresenter backend;
+    backend.setSourceFrameReusable(reusable);
     backend.blockPreparation();
     PacerTelemetry telemetry;
     TrackedFrameLifetime first;
@@ -2166,6 +2167,13 @@ void testSuspendDiscardAndFreshFrame()
                "worker must suspend the presenter on its own thread");
         expect(backend.presentCount() == 0,
                "a suspended active frame must not be presented");
+        if (reusable) {
+            expect(waitFor([&] { return first.releases == 1; }),
+                   "a cancelled GPU-complete source must be reusable before restore");
+        }
+        else {
+            expect(first.releases == 0, "an unverified source must remain deferred after cancellation");
+        }
 
         WINDOW_STATE_CHANGE_INFO restored {};
         restored.stateChangeFlags = WINDOW_STATE_CHANGE_RESTORED;
@@ -4942,7 +4950,8 @@ int main()
         testSoftwareSmoothingFollowsNativeCadenceOwnership();
     });
     runNamed("testTelemetrySnapshotsRemainCumulative()", [&] { testTelemetrySnapshotsRemainCumulative(); });
-    runNamed("testSuspendDiscardAndFreshFrame()", [&] { testSuspendDiscardAndFreshFrame(); });
+    runNamed("testSuspendDiscardAndFreshFrame()", [] { testSuspendDiscardAndFreshFrame(false); });
+    runNamed("testSuspendDiscardAndFreshFrame(reusable)", [] { testSuspendDiscardAndFreshFrame(true); });
     runNamed("testCancelledPreparedFenceTrace()", [&] { testCancelledPreparedFenceTrace(); });
     runNamed("testDeferredSurfaceLifetime()", [&] { testDeferredSurfaceLifetime(); });
     runNamed("testReusableSurfaceReleasedWithoutSuccessor()", [&] { testReusableSurfaceReleasedWithoutSuccessor(); });
