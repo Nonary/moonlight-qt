@@ -71,6 +71,8 @@ struct PullWindow
     std::array<int, 1000> samples;
     size_t count;
     Uint64 lastPullTime;
+    Uint64 lastInterval;
+    int lastPull;
     int prevLevel;
     Uint32 prevSubmitted;
 
@@ -78,6 +80,8 @@ struct PullWindow
     {
         count = 0;
         lastPullTime = now;
+        lastInterval = 0;
+        lastPull = 0;
         prevLevel = -1;
     }
 
@@ -88,7 +92,9 @@ struct PullWindow
         if (prevLevel >= 0) {
             const int pulled = prevLevel + (int)(submitted - prevSubmitted) - level;
             if (pulled > 0) {
+                lastInterval = now - lastPullTime;
                 lastPullTime = now;
+                lastPull = pulled;
                 if (count < samples.size()) {
                     samples[count++] = pulled;
                 }
@@ -98,15 +104,17 @@ struct PullWindow
         prevLevel = level;
     }
 
-    int median()
+    int takeMedian()
     {
-        // Three samples suffice to reject a single outlier. An 8192-frame
-        // period at 48 kHz yields only five or six pulls per window.
+        // Keep sparse observations across averaging windows until we have
+        // enough to reject a single outlier, even at two pulls per second.
         if (count < minSamples) {
             return 0;
         }
         std::nth_element(samples.begin(), samples.begin() + count / 2, samples.begin() + count);
-        return samples[count / 2];
+        const int median = samples[count / 2];
+        count = 0;
+        return median;
     }
 
     int largest() const
@@ -577,10 +585,10 @@ void SdlAudioRenderer::driftMonitorLoop()
         levelCount = 0;
         levelMin = INT_MAX;
         levelMax = 0;
-        pulls.reset(now);
         windowStart = now;
     };
     resetWindow(windowStart);
+    pulls.reset(windowStart);
 
     while (!m_StopDriftMonitor) {
         SDL_Delay(1);
@@ -593,12 +601,13 @@ void SdlAudioRenderer::driftMonitorLoop()
         // behind count toward the average.
         if (m_RestartWindow.exchange(false) || lastPacket == 0 ||
             now - lastPacket > freq * kRestartGapMs / 1000) {
-            if (learningPeriod && provisionalPull != m_ReportedPullFrames) {
-                provisionalPull = m_ReportedPullFrames;
+            if (provisionalPull != pullFrames) {
+                provisionalPull = pullFrames;
                 m_QueueLimitFrames = queueLimitFrames(m_TargetFrames, provisionalPull, burstFrames);
             }
             m_CorrectionPpm = 0.0f;
             resetWindow(now);
+            pulls.reset(now);
             continue;
         }
 
@@ -614,12 +623,16 @@ void SdlAudioRenderer::driftMonitorLoop()
             pulls.observe(now, level, submitted);
         }
 
-        // SDL may underreport the period. Trimming the queue before the
-        // first full pull would also truncate the measurement. While learning,
-        // allow real-time growth between pulls, with one burst of headroom.
-        // Bound this allowance to half a window (two pulls per second).
-        if (learningPeriod && pulls.count < PullWindow::minSamples) {
-            const Uint64 elapsed = SDL_min(now - pulls.lastPullTime, freq / 2);
+        // Allow real-time growth while learning an underreported period.
+        // If the device later switches to larger pulls, the old cap can
+        // truncate every measurement. Allow up to the last observed interval
+        // in that case so a stalled device alone can't raise the limit.
+        const bool learning = learningPeriod && pulls.count < PullWindow::minSamples;
+        if (learning || pulls.lastPull > pullFrames) {
+            Uint64 elapsed = SDL_min(now - pulls.lastPullTime, freq / 2);
+            if (!learning) {
+                elapsed = SDL_min(elapsed, pulls.lastInterval);
+            }
             const int frames = (int)(elapsed * m_SampleRate / freq);
             if (frames >= provisionalPull) {
                 provisionalPull = frames + fallback;
@@ -632,7 +645,7 @@ void SdlAudioRenderer::driftMonitorLoop()
         }
 
         // Once a second: update the size estimates, the margin, the target and the correction
-        const int pullMedian = pulls.median();
+        const int pullMedian = pulls.takeMedian();
         if (learningPeriod && !pullMedian) {
             // A long period may yield only two pulls in the first window.
             // Keep the larger observation out of the median history.
@@ -678,6 +691,7 @@ void SdlAudioRenderer::driftMonitorLoop()
         const int halfSwing = (pullFrames + burstFrames) / 2;
         const int target = halfSwing + marginFrames;
         m_TargetFrames = target;
+        provisionalPull = pullFrames;
         m_QueueLimitFrames = queueLimitFrames(target, pullFrames, burstFrames);
 
         const double average = levelSum / levelCount;

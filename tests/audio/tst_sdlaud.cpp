@@ -15,6 +15,8 @@ struct Simulation {
     int packet = 240;
     int burst = 480;
     int pull = 480;
+    int changedPull = 0;
+    bool stallAfterChange = false;
     int reportedPull = 0;
     int ppm = 0;
     int seconds = 120;
@@ -60,8 +62,10 @@ struct Simulation {
         if (tick > (seconds - 60) * 1000) last += queued / (48.0 * 60000);
         if (++tick > seconds * 1000) throw EndSimulation{};
         now = 1000000 + Uint64(tick) * 1000;
+        if (changedPull && tick == 30001) pull = changedPull;
         // A power-of-two device period need not span an integer number of milliseconds.
-        if (tick > 1 && (tick - 1) * 48 / pull != (tick - 2) * 48 / pull) {
+        if (tick > 1 && (!stallAfterChange || tick <= 30001) &&
+            (tick - 1) * 48 / pull != (tick - 2) * 48 / pull) {
             if (queued < pull) {
                 ++underruns;
                 if (tick > (seconds - 60) * 1000) ++lateUnderruns;
@@ -271,6 +275,29 @@ int main() {
         check(!sim.underruns && !sim.dropped && std::abs(sim.last - target) < 0.5,
               "startup must allow a full pull before learning its size");
     }
+
+    sim = {};
+    sim.pull = 24000;
+    sim.reportedPull = 32768;
+    sim.run("two pulls per second");
+    check(!sim.dropped && !sim.underruns && std::abs(sim.last - 260) < 0.5 &&
+          std::strstr(sim.report, "device pulls 24000 frames"),
+          "sparse pulls must supersede the reported buffer size");
+
+    for (int pull : {2880, 24000}) {
+        sim = {};
+        sim.changedPull = pull;
+        sim.run("longer device period during playback");
+        check(!sim.lateUnderruns && sim.dropped * sim.packet <= pull &&
+              std::strstr(sim.report, pull == 2880 ? "device pulls 2880 frames" : "device pulls 24000 frames"),
+              "the old cap must not keep truncating larger pulls");
+    }
+
+    sim = {};
+    sim.changedPull = 960;
+    sim.stallAfterChange = true;
+    sim.run("one larger pull before a device stall");
+    check(sim.dropped && sim.queued <= 55 * 48, "a stall alone must not expand the learned queue limit");
 
     sim = {};
     sim.pull = 2880;

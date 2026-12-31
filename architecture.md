@@ -2253,7 +2253,11 @@ to one frame more or less. It normally drops packets when SDL exceeds the
 target by over 30 ms. For larger periods the limit accommodates a full
 device period and host burst after priming. During the first measurement
 window, the monitor allows for up to half a second between pulls if SDL
-underreports the period. This prevents drops from truncating the measurement.
+underreports the period. Sparse pull samples carry across consecutive windows
+until there are at least three for a median. If the device starts pulling
+larger blocks during playback, the monitor allows the queue to grow at the
+stream rate for up to the last observed pull interval, capped at half a
+second. This lets it measure a full pull after the old limit truncated one.
 The monitor and submitter both treat gaps over 100 ms as silence. Playback
 starts and resumes with silence up to the target. The backlog limit still
 applies if the device retained audio during the gap.
