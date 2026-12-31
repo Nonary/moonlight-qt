@@ -203,47 +203,86 @@ int main()
         Admission playback;
         unsigned resets = 0;
         bool canQueue = true;
-        auto queueReset = [&] { ++resets; return canQueue; };
-        auto miss = [&](unsigned count, bool foreground = true) {
-            while (count--) {
-                const auto epoch = playback.epoch();
-                check(playback.acquire(epoch, clock, timeout) == Status::Timeout,
-                      "a timeout must never bypass queue admission");
-                playback.recoverAfterTimeout(epoch, foreground, queueReset);
-            }
+        auto queueReset = [&](Status cause) {
+            check(cause == Status::Timeout, "only exhausted waits should request timeout recovery");
+            ++resets;
+            return canQueue;
+        };
+        auto foreground = [] { return true; };
+        auto miss = [&] {
+            const auto epoch = playback.epoch();
+            check(playback.acquire(epoch, clock, timeout) == Status::Timeout,
+                  "a timeout must never bypass queue admission");
+            return epoch;
         };
         auto present = [&](bool accepted) {
             check(playback.acquire(playback.epoch(), clock, signal) == Status::Admitted,
                   "a fresh signal must allow playback to resume");
             playback.presented(accepted);
         };
-        miss(RecoveryTimeouts);
+        auto stall = [&] {
+            const auto start = now;
+            playback.recoverAfterTimeout(miss(), clock, timeout, foreground, queueReset);
+            return now - start;
+        };
+        check(stall() == AdmissionTimeoutUs, "startup must not extend the first admission wait");
         present(false);
-        miss(RecoveryTimeouts);
-        check(!resets, "startup and non-display results cannot arm a reset loop");
+        check(stall() == AdmissionTimeoutUs && !resets,
+              "a non-display result cannot arm a reset loop");
         present(true);
-        miss(1);
+        const auto isolated = miss();
         now += 60000000;
-        miss(1);
-        check(!resets, "isolated timeouts and source silence must not reset a stream");
+        playback.recoverAfterTimeout(isolated, clock, signal, foreground, queueReset);
+        const auto afterSignal = calls;
         present(true);
-        miss(RecoveryTimeouts - 1);
-        miss(1, false);
-        miss(RecoveryTimeouts - 1);
-        const auto priorEpoch = playback.epoch();
+        check(!resets && calls == afterSignal,
+              "source silence cannot cause a reset and the next frame must reuse the recovery permit");
+
+        const auto background = miss();
+        const auto beforeBackground = now;
+        playback.recoverAfterTimeout(background, clock, timeout, [] { return false; }, queueReset);
+        check(now == beforeBackground, "a covered window must not enter recovery");
+        unsigned probes = 0;
+        playback.recoverAfterTimeout(miss(), clock, timeout,
+            [&] { return ++probes < RecoveryTimeouts; }, queueReset);
+        check(probes == RecoveryTimeouts && !resets, "foreground loss must prevent a pending reset");
+        const auto priorEpoch = miss();
         playback.interrupt(false);
-        playback.recoverAfterTimeout(priorEpoch, true, queueReset);
-        miss(RecoveryTimeouts - 1);
-        check(!resets, "a signal, foreground loss or display change must break the timeout streak");
-        miss(1);
-        miss(RecoveryTimeouts);
-        check(resets == 1, "sustained foreground timeouts must queue exactly one reset");
+        playback.recoverAfterTimeout(priorEpoch, clock, timeout, foreground, queueReset);
+        playback.recoverAfterTimeout(miss(), clock, [&](unsigned ms) {
+            playback.interrupt(false);
+            return signal(ms);
+        }, foreground, queueReset);
+        const auto afterInterrupt = calls;
+        present(true);
+        check(!resets && calls == afterInterrupt,
+              "a window change must interrupt recovery without losing a concurrent permit");
+
+        check(stall() == RecoveryTimeouts * AdmissionTimeoutUs && resets == 1,
+              "a single stalled frame must request reset after exactly twenty failed waits");
+        check(stall() == AdmissionTimeoutUs && resets == 1,
+              "a queued reset must disarm probes until playback resumes");
         present(true);
         canQueue = false;
-        miss(RecoveryTimeouts);
+        stall();
         canQueue = true;
-        miss(RecoveryTimeouts);
+        stall();
         check(resets == 3, "a failed event push must allow a bounded retry after playback resumes");
+
+        present(true);
+        playback.recoverAfterTimeout(miss(), clock, [](unsigned) { return Wake::Failed; },
+            foreground, [&](Status cause) {
+                check(cause == Status::Failed, "a failed recovery wait must report native failure");
+                ++resets;
+                return true;
+            });
+        check(resets == 4, "a failed recovery wait must request a reset");
+        present(true);
+        playback.recoverAfterTimeout(miss(), clock, [&](unsigned ms) {
+            playback.interrupt(true);
+            return timeout(ms);
+        }, foreground, queueReset);
+        check(resets == 4, "shutdown must interrupt recovery without a reset");
     }
     {
         D3D11PresentPolicy::PreparedCompletion prepared;

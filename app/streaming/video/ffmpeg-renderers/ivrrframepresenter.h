@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include "pacer/vrr/presentationtiming.h"
 #include "pacer/vrr/scheduledhandoff.h"
 
@@ -365,11 +366,12 @@ struct VrrPresentRequest {
 
 struct VrrPrepareResult {
     // No image was acquired and no rendering commands reference the source.
-    static VrrPrepareResult skippedBeforeRendering()
+    static VrrPrepareResult skippedBeforeRendering(std::optional<uint64_t> timeoutEpoch = {})
     {
         VrrPrepareResult result;
         result.feedback.cancelled = true;
         result.sourceFrameReusable = true;
+        result.admissionTimeoutEpoch = timeoutEpoch;
         return result;
     }
 
@@ -379,6 +381,8 @@ struct VrrPrepareResult {
     // that frame before waiting for the presentation target, avoiding decoder
     // surface-pool backpressure while the prepared swap-chain image is held.
     bool sourceFrameReusable = false;
+    // Retry a timed-out queue wait only after returning the unused source.
+    std::optional<uint64_t> admissionTimeoutEpoch;
     // Some acquired images (notably Vulkan swapchain frames) can only be
     // abandoned by submitting them. The worker owns any required wait.
     bool cancellationMaySubmit = false;
@@ -426,6 +430,10 @@ public:
     // Thread-safe interruption only: do not acquire rendering locks or release
     // resources. Called before joining the worker, and on window transitions.
     virtual void interruptFrameWait(bool /*stopping*/) {}
+
+    // Bounded, interruptible check for queue progress without another decode.
+    // The presenter must retain any permit it consumes for the next frame.
+    virtual void recoverFrameAdmission(uint64_t /*epoch*/) {}
 
     // Some backends select native protection per present; persistent Vulkan
     // Mailbox already provides it. Vulkan Immediate/FIFO return false and keep

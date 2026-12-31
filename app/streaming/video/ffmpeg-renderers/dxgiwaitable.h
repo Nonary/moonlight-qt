@@ -52,22 +52,26 @@ public:
         if (accepted) m_RecoveryArmed = true;
     }
 
-    // Only recover an established stream. A covered window can legitimately
-    // stop draining, and a new chain must not reset itself in a startup loop.
-    template<class QueueReset>
-    void recoverAfterTimeout(uint64_t expected, bool foreground, QueueReset queueReset)
+    // The first timeout dropped its source. Probe the same queue directly:
+    // another decoded frame may never reach preparation. A signal belongs to
+    // the next frame, even if a window change races the wake.
+    template<class Clock, class Wait, class Foreground, class QueueReset>
+    void recoverAfterTimeout(uint64_t expected, Clock clock, Wait wait,
+                             Foreground foreground, QueueReset queueReset)
     {
-        if (m_TimeoutEpoch != expected) {
-            m_TimeoutEpoch = expected;
-            m_Timeouts = 0;
-        }
-        if (!foreground || interrupted(expected) || !m_RecoveryArmed) {
-            m_Timeouts = 0;
+        if (!m_RecoveryArmed) return;
+        for (unsigned timeouts = 1; timeouts <= RecoveryTimeouts; ++timeouts) {
+            if (!foreground() || interrupted(expected)) return;
+            if (timeouts == RecoveryTimeouts) {
+                if (queueReset(Status::Timeout)) m_RecoveryArmed = false;
+                return;
+            }
+            const auto status = acquire(expected, clock, wait);
+            if (status == Status::Timeout) continue;
+            if (status == Status::Failed && !interrupted(expected) && queueReset(status)) {
+                m_RecoveryArmed = false;
+            }
             return;
-        }
-        if (++m_Timeouts == RecoveryTimeouts) {
-            m_Timeouts = 0;
-            if (queueReset()) m_RecoveryArmed = false;
         }
     }
 
@@ -82,15 +86,11 @@ public:
             const auto now = clock();
             if (now < start || now - start >= AdmissionTimeoutUs) break;
             const auto wake = wait(1); // Never hold presentation/decode locks here.
-            if (wake == Wake::Failed) {
-                m_Timeouts = 0;
-                return Status::Failed;
-            }
+            if (wake == Wake::Failed) return interrupted(expected) ? Status::Interrupted : Status::Failed;
             if (wake == Wake::Signalled) {
                 // Retain an acquired permit if this attempt is cancelled before
                 // Present. Waiting again could strand an auto-reset signal.
                 m_Held = true;
-                m_Timeouts = 0;
                 return interrupted(expected) ? Status::Interrupted : Status::Admitted;
             }
         }
@@ -101,7 +101,5 @@ private:
     std::atomic<bool> m_Stopping{false};
     bool m_Held = false;
     bool m_RecoveryArmed = false;
-    uint64_t m_TimeoutEpoch = 0;
-    unsigned m_Timeouts = 0;
 };
 }

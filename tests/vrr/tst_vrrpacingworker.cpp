@@ -643,23 +643,41 @@ void testAdmissionWaitInterruption()
     }
 }
 
-void testAdmissionTimeoutReleasesSource()
+void testAdmissionTimeoutReleasesSource(bool stalled)
 {
     class Presenter : public FakeVrrFramePresenter {
     public:
+        explicit Presenter(bool stalled, TrackedFrameLifetime& skipped) :
+            stalled(stalled), skipped(skipped) {}
+
         VrrPrepareResult prepareFrame(AVFrame* source, uint64_t boundary) override
         {
             using namespace DxgiWaitable;
-            const auto status = admission.acquire(admission.epoch(), [&] { return now; },
+            const auto epoch = admission.epoch();
+            const auto status = admission.acquire(epoch, [&] { return now; },
                 [&](unsigned ms) {
                     now += ms * 1000;
-                    return attempts == 1 ? Wake::Timeout : Wake::Signalled;
+                    // The sole signal after the timeout arrives during recovery.
+                    return attempts == 0 ? Wake::Signalled : Wake::Timeout;
                 });
             ++attempts;
             if (status == Status::Timeout) {
-                return VrrPrepareResult::skippedBeforeRendering();
+                return VrrPrepareResult::skippedBeforeRendering(epoch);
             }
             return FakeVrrFramePresenter::prepareFrame(source, boundary);
+        }
+
+        void recoverFrameAdmission(uint64_t epoch) override
+        {
+            releasedBeforeRetry = skipped.releases == 1;
+            admission.recoverAfterTimeout(epoch, [&] { return now; },
+                [&](unsigned ms) {
+                    now += ms * 1000;
+                    return stalled ? DxgiWaitable::Wake::Timeout : DxgiWaitable::Wake::Signalled;
+                },
+                [] { return true; },
+                [&](DxgiWaitable::Status) { ++resets; return true; });
+            checked = true;
         }
 
         VrrPresentFeedback presentAdaptive(const VrrPresentRequest& request) override
@@ -668,16 +686,22 @@ void testAdmissionTimeoutReleasesSource()
             return FakeVrrFramePresenter::presentAdaptive(request);
         }
 
+        std::atomic<bool> checked{false};
+        bool releasedBeforeRetry = false;
+        unsigned resets = 0;
     private:
+        const bool stalled;
+        TrackedFrameLifetime& skipped;
         DxgiWaitable::Admission admission;
         uint64_t now = 0;
         unsigned attempts = 0;
-    } backend;
+    };
 
     resetFakeClock();
+    TrackedFrameLifetime first, skipped, next;
+    Presenter backend(stalled, skipped);
     backend.setSourceFrameReusable(true);
     PacerTelemetry telemetry;
-    TrackedFrameLifetime first, skipped, next;
     {
         VrrPacingWorker worker(&backend, enabledConfig(), &telemetry);
         expect(worker.start(), "worker must start for admission timeout recovery");
@@ -686,12 +710,18 @@ void testAdmissionTimeoutReleasesSource()
         worker.submit(frame(2, skipped));
         expect(waitFor([&] { return skipped.releases == 1; }),
                "a frame skipped before rendering must release its decoder surface without a successor");
+        expect(waitFor([&] { return backend.checked.load(); }),
+               "a single timed-out frame must trigger a queue check without a successor");
         expect(backend.cancelCount() == 0, "a skipped frame must not re-enter renderer cleanup");
-        worker.submit(frame(3, next));
-        expect(backend.waitForPresentCount(2) && backend.presentedFrames() == std::vector<int>{1, 3},
-               "the next admitted frame must resume presentation");
+        if (!stalled) {
+            worker.submit(frame(3, next));
+            expect(backend.waitForPresentCount(2) && backend.presentedFrames() == std::vector<int>{1, 3},
+                   "the next admitted frame must resume presentation");
+        }
     }
-    expect(first.releases == 1 && skipped.releases == 1 && next.releases == 1,
+    expect(backend.releasedBeforeRetry, "recovery must wait without holding the skipped source");
+    expect(backend.resets == unsigned(stalled), "only sustained saturation must reset without another decode");
+    expect(first.releases == 1 && skipped.releases == 1 && next.releases == int(!stalled),
            "admission recovery must release every surface exactly once");
 }
 
@@ -4926,7 +4956,8 @@ int main()
     runNamed("testQueueCapacityAndDrops(2, VrrLargestQueuedFrames)", [&] { testQueueCapacityAndDrops(2, VrrLargestQueuedFrames); });
     runNamed("testQueueCapacityAndDrops(0, VrrLargestQueuedFrames)", [&] { testQueueCapacityAndDrops(0, VrrLargestQueuedFrames); });
     runNamed("testAdmissionWaitInterruption()", [&] { testAdmissionWaitInterruption(); });
-    runNamed("testAdmissionTimeoutReleasesSource()", testAdmissionTimeoutReleasesSource);
+    runNamed("testAdmissionTimeoutReleasesSource()", [] { testAdmissionTimeoutReleasesSource(false); });
+    runNamed("testAdmissionTimeoutReleasesSource(stalled)", [] { testAdmissionTimeoutReleasesSource(true); });
     runNamed("testLatePreparedFramePresentsImmediately()", [&] { testLatePreparedFramePresentsImmediately(); });
     runNamed("testQueuedStaleFrameYieldsToFreshSuccessor()", [&] { testQueuedStaleFrameYieldsToFreshSuccessor(); });
     runNamed("testExpiredQueueSkipsBlockingDecode()", [&] { testExpiredQueueSkipsBlockingDecode(); });

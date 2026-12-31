@@ -1607,11 +1607,14 @@ adding a refresh to the current frame.
 
 If waitable DXGI admission times out after 50 ms, the worker drops the frame
 without entering renderer cancellation or retaining the unused decoder surface.
-After a successful Present, 20 consecutive foreground admission timeouts in one
-window epoch request a renderer reset through SDL. A new permit, a background
-timeout or a window transition breaks the count. A queued reset disarms
-recovery until another successful Present. Gaps between source frames do not
-count as failed admissions.
+Once a Present has succeeded, the worker checks the same waitable object again
+after releasing the source, before dequeuing another frame. These interruptible
+waits hold neither the presentation lock nor the decoder context lock. A signal
+reserves the permit for the next frame. Foreground loss, a window change or
+shutdown ends the check. If all 20 foreground waits (including the original
+wait) time out in one window epoch, the worker requests a renderer reset through
+SDL even if no further decoder output arrives. A queued reset disarms recovery
+until another successful Present. Source silence alone cannot trigger a reset.
 
 After an in-place resize or display move, D3D11 checks the running presenter's
 support again under the presentation lock. A failed swapchain descriptor query

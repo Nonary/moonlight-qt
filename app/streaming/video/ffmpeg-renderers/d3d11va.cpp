@@ -3055,6 +3055,32 @@ VrrFallbackReason D3D11VARenderer::checkSupport() const
         VrrFallbackReason::InitializationFailed;
 }
 
+DxgiWaitable::Wake D3D11VARenderer::waitForDxgiPermit(unsigned timeoutMs)
+{
+    const auto result = WaitForSingleObjectEx(m_DxgiFrameLatencyHandle.Get(), timeoutMs, FALSE);
+    return result == WAIT_OBJECT_0 ? DxgiWaitable::Wake::Signalled :
+        result == WAIT_TIMEOUT ? DxgiWaitable::Wake::Timeout : DxgiWaitable::Wake::Failed;
+}
+
+void D3D11VARenderer::recoverFrameAdmission(uint64_t epoch)
+{
+    m_DxgiAdmission.recoverAfterTimeout(epoch, [] { return LiGetMicroseconds(); },
+        [this](unsigned ms) { return waitForDxgiPermit(ms); },
+        [this] { return m_VrrWindowHandle && GetForegroundWindow() == m_VrrWindowHandle; },
+        [this](DxgiWaitable::Status status) {
+            if (status == DxgiWaitable::Status::Timeout) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "DXGI queue admission timed out %u times in the foreground, requesting renderer reset",
+                    DxgiWaitable::RecoveryTimeouts);
+            }
+            else {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "DXGI queue wait failed during recovery, requesting renderer reset");
+            }
+            return queueRenderDeviceReset();
+        });
+}
+
 VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame,
                                                uint64_t decodeBoundary)
 {
@@ -3081,11 +3107,7 @@ VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame, uint64_t decodeBo
     const auto admissionEpoch = m_DxgiAdmission.epoch();
     if (m_DxgiWaitableActive) {
         const auto admitted = m_DxgiAdmission.acquire(admissionEpoch,
-            [] { return LiGetMicroseconds(); }, [this](unsigned timeoutMs) {
-                const auto result = WaitForSingleObjectEx(m_DxgiFrameLatencyHandle.Get(), timeoutMs, FALSE);
-                return result == WAIT_OBJECT_0 ? DxgiWaitable::Wake::Signalled :
-                    result == WAIT_TIMEOUT ? DxgiWaitable::Wake::Timeout : DxgiWaitable::Wake::Failed;
-            });
+            [] { return LiGetMicroseconds(); }, [this](unsigned ms) { return waitForDxgiPermit(ms); });
         if (admitted != DxgiWaitable::Status::Admitted) {
             if (admitted == DxgiWaitable::Status::Failed) queueRenderDeviceReset();
             if (admitted == DxgiWaitable::Status::Timeout) {
@@ -3095,14 +3117,7 @@ VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame, uint64_t decodeBo
                         "DXGI queue admission timed out; skipping frame without rendering");
                     m_DxgiWaitWarningUs = now;
                 }
-                m_DxgiAdmission.recoverAfterTimeout(admissionEpoch,
-                    m_VrrWindowHandle && GetForegroundWindow() == m_VrrWindowHandle,
-                    [this] {
-                        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                            "DXGI queue admission timed out %u times in the foreground, requesting renderer reset",
-                            DxgiWaitable::RecoveryTimeouts);
-                        return queueRenderDeviceReset();
-                    });
+                return VrrPrepareResult::skippedBeforeRendering(admissionEpoch);
             }
             // Calling cancelFrame() here would take the presentation and
             // shared decode locks and touch the context without an image.

@@ -836,6 +836,11 @@ int VrrPacingWorker::run()
             if (!preparation.sourceFrameReusable) {
                 deferFrame(std::move(frame), feedback.presented);
             }
+            else if (preparation.admissionTimeoutEpoch && !displayEpochInterrupted &&
+                     !presentationSuspended() && !isStopping()) {
+                frame = {};
+                m_Presenter->recoverFrameAdmission(*preparation.admissionTimeoutEpoch);
+            }
             continue;
         }
 
