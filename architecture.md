@@ -2295,13 +2295,15 @@ speaker owner, generation, sequence and sample position across transport
 changes within a stream. This lets a host that retained the original binding
 continue sending PCM. Queued audio stays with the old device. A new stream
 rotates owners and clears packet history. The 16-packet speaker queue conceals
-gaps up to 20 ms by halving the previous block on each repetition. Explicit
-discontinuities and larger gaps discard buffered audio.
+gaps up to 20 ms by halving the previous block on each repetition. A block
+older than 40 ms cannot be reused. Explicit discontinuities and gaps that
+cannot be concealed discard buffered audio.
 
 Bluetooth speaker audio uses 10.67 ms reports with a stereo Opus payload and
 an optional, independent haptic payload. The worker keeps the speaker format
 for three seconds after the last nonzero sample, encoding silence while it
-refills the buffer. The microphone remains disabled. Speaker-only playback
+refills the buffer. Its speaker FIFO holds 80 ms of PCM and drops only the
+oldest excess samples. The microphone remains disabled. Speaker-only playback
 leaves ordinary rumble available.
 
 For USB, Windows matches the SDL controller's HID container to its WASAPI render
@@ -2320,8 +2322,10 @@ composite DS5. USB/IP stays on the Windows host. The main stream audio has its
 own renderer.
 
 Bluetooth playback drops old/duplicate packets and resets conversion history on
-packet loss. It buffers six reports before starting, drains shorter effects
-after two quiet ticks and trims back to the newest eight reports above sixteen.
+packet loss. It buffers six reports before starting and drains shorter effects
+after two quiet ticks. Once playing, it requests staged SDL samples as soon
+as a report is due. If more than sixteen reports would remain queued after
+the current tick, it trims to the newest eight before playback.
 It sends silence on underflow, idle and removal and joins its worker before SDL
 closes the controller. It cancels SDL emulated rumble when waveform playback
 starts and suppresses legacy rumble while active.

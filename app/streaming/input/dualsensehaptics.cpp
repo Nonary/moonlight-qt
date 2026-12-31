@@ -125,6 +125,7 @@ struct Backend {
     // The last speaker block, repeated (fading) to conceal short gaps.
     std::array<uint8_t, ML_SPEAKER_PCM_MAX_FRAMES * ML_SPEAKER_PCM_FRAME_BYTES> lastSpeakerPcm{};
     uint16_t lastSpeakerFrames = 0;
+    Clock::time_point lastSpeakerReceived{};
 
     virtual ~Backend() = default;
     virtual void notify() = 0; // Called with mutex held.
@@ -218,9 +219,11 @@ struct Backend {
         return;
       }
 
-      // A short gap in an otherwise continuous stream: fill it with the last
-      // block at halving level per block, instead of flushing and re-priming.
-      if (lastSpeakerFrames && !generationChanged && !(flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY) &&
+      // The Bluetooth format hold can outlast the sound by seconds. Never
+      // give a stale block a fresh timestamp when concealing a short gap.
+      const auto now = Clock::now();
+      if (lastSpeakerFrames && now - lastSpeakerReceived <= staleChunk &&
+          !generationChanged && !(flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY) &&
           samplePosition > speakerCursor.nextSamplePosition &&
           samplePosition - speakerCursor.nextSamplePosition <= speakerConcealFrames) {
         unsigned offset = 0;
@@ -231,7 +234,7 @@ struct Backend {
           fill.samplePosition = speakerCursor.nextSamplePosition;
           fill.frames = uint16_t(std::min<uint64_t>(samplePosition - speakerCursor.nextSamplePosition,
                                                    ML_SPEAKER_PCM_MAX_FRAMES));
-          fill.received = Clock::now();
+          fill.received = now;
           for (unsigned f = 0; f < fill.frames; ++f, ++offset) {
             const unsigned repeat = offset / lastSpeakerFrames + 1;
             if (repeat > 15) continue; // Remaining samples round to silence.
@@ -252,10 +255,11 @@ struct Backend {
       chunk.samplePosition = samplePosition;
       chunk.frames = frames;
       chunk.flags = flags;
-      chunk.received = Clock::now();
+      chunk.received = now;
       memcpy(chunk.pcm.data(), pcm, frames * ML_SPEAKER_PCM_FRAME_BYTES);
       memcpy(lastSpeakerPcm.data(), pcm, frames * ML_SPEAKER_PCM_FRAME_BYTES);
       lastSpeakerFrames = frames;
+      lastSpeakerReceived = now;
       if (speakerQueue.size() >= speakerQueueLimit || generationChanged ||
           (flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY) ||
           samplePosition != speakerCursor.nextSamplePosition) {
@@ -307,17 +311,22 @@ struct HapticsBuffer {
         int buffered = SDL_AudioStreamAvailable(stream);
         // Drain short effects, including a partial final report. Some SDL
         // resamplers also stage an entire prebuffer without exposing any bytes.
-        const int needed = (primed ? 1 : hapticsPrime) * SAXENSE_PCM_BYTES;
+        const int neededReports = primed ? 1 : hapticsPrime;
         if (lastPacket != Clock::time_point{} &&
             (now - lastPacket >= 2 * period ||
              pendingFrames > hapticsCap * inputFramesPerReport ||
-             (pendingFrames >= hapticsPrime * inputFramesPerReport && buffered < needed))) {
+             (pendingFrames >= neededReports * inputFramesPerReport &&
+              buffered < neededReports * SAXENSE_PCM_BYTES))) {
             if (SDL_AudioStreamFlush(stream) < 0) return false;
             lastPacket = {};
             buffered = SDL_AudioStreamAvailable(stream);
         }
         if (buffered < 0) return false;
-        if (buffered > hapticsCap * SAXENSE_PCM_BYTES) {
+        // During playback one report is due now. A 170 ms burst can arrive
+        // alongside the previous burst's fractional tail and still leave at
+        // most sixteen queued reports after this tick.
+        const int capacity = hapticsCap + (primed ? 1 : 0);
+        if (buffered > capacity * SAXENSE_PCM_BYTES) {
             uint8_t discard[hapticsCap * SAXENSE_PCM_BYTES];
             while (buffered > hapticsTrim * SAXENSE_PCM_BYTES) {
                 const int bytes = std::min(int(sizeof(discard)), buffered - hapticsTrim * SAXENSE_PCM_BYTES);
@@ -328,7 +337,7 @@ struct HapticsBuffer {
         const bool draining = lastPacket == Clock::time_point{};
         if (draining && !buffered) pendingFrames = signalFrames = 0;
         if (buffered < SAXENSE_PCM_BYTES) primed = false;
-        if (buffered >= hapticsPrime * SAXENSE_PCM_BYTES) primed = true;
+        else if (draining || buffered >= hapticsPrime * SAXENSE_PCM_BYTES) primed = true;
         if (!buffered || (!primed && !draining)) return true;
         return take(samples, std::min(buffered, SAXENSE_PCM_BYTES));
     }
@@ -359,8 +368,10 @@ struct BluetoothSpeakerBuffer {
         }
         if (nonzero) lastNonzero = now;
         if (primeStart == Clock::time_point{}) primeStart = now;
-        if (fifo.size() > DualSenseBtAudio::inputFrames * 2 * 6)
-            fifo.erase(fifo.begin(), fifo.end() - DualSenseBtAudio::inputFrames * 2);
+        // Keep a full ingress burst and shed only the oldest excess.
+        constexpr size_t maxSamples = speakerQueueLimit * hostPacketFrames * 2;
+        if (fifo.size() > maxSamples)
+            fifo.erase(fifo.begin(), fifo.end() - maxSamples);
     }
 
     // Return whether to send the speaker report, including silence while priming.

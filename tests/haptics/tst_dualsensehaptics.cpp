@@ -549,6 +549,30 @@ static void testBluetoothBurst() {
         require(buffer.put(chunk) && buffer.render(tick, samples) && buffer.primed &&
                 std::any_of(samples, samples + sizeof(samples), [](uint8_t v) { return v != 0; }),
                 "65 ms of continuous input starts playback");
+        // Even if SDL stages the next few packets until flushed, the worker
+        // has enough input to continue without waiting for another six reports.
+        for (int i = 1; i <= 6; ++i) {
+            chunk.received = tick + i * period;
+            for (int j = 0; j < 2; ++j) require(buffer.put(chunk), "continuous input");
+            std::fill_n(samples, sizeof(samples), 0);
+            require(buffer.render(chunk.received, samples) &&
+                    std::any_of(samples, samples + sizeof(samples), [](uint8_t v) { return v != 0; }),
+                    "primed resampler keeps playing with less than six reports remaining");
+        }
+
+        buffer.clear();
+        // A 170 ms delivery spans 15.9375 reports. With the next burst
+        // arriving just before tick 15, the previous tail is due right now.
+        for (int i = 0; i < 31; ++i) {
+            if (i == 0 || i == 15) {
+                chunk.received = tick + i * period;
+                for (int j = 0; j < 34; ++j) require(buffer.put(chunk), "successive burst");
+            }
+            std::fill_n(samples, sizeof(samples), 0);
+            require(buffer.render(tick + i * period, samples) &&
+                    std::any_of(samples, samples + sizeof(samples), [](uint8_t v) { return v != 0; }),
+                    "a report due on this tick does not cause the next burst to be trimmed");
+        }
     }
     for (unsigned packets : {4u, 34u, 35u}) {
         Reports recorded;
@@ -604,6 +628,15 @@ static void testBluetoothSpeakerHold() {
     require(buffer.render(start + 4s, samples) && samples[0] == 0 &&
             !buffer.render(start + 4001ms, samples),
             "speaker hold expires three seconds after the latest sound");
+
+    chunk.received = start + 5s;
+    for (unsigned i = 0; i < 16; ++i) {
+        MlSpeakerWrite16(chunk.pcm.data(), i + 1);
+        buffer.put(chunk, chunk.received);
+    }
+    require(buffer.render(chunk.received, samples) && samples[0] == 1 &&
+            buffer.fifo.size() + samples.size() == 16 * 240 * 2,
+            "Bluetooth speaker FIFO preserves a full sixteen-packet delivery");
 }
 
 static void testBluetoothSpeakerAndHaptics() {
@@ -665,6 +698,13 @@ static void testBluetoothSpeakerAndHaptics() {
         probe.receiveSpeaker(owner, 3, 9, 2400, 0, tone.data(), 240);
         require(probe.speakerQueue.size() == 1 && probe.speakerQueue.front().samplePosition == 2400,
                 "idle silence invalidates the previous concealment block");
+        probe.speakerQueue.clear();
+        probe.speakerMode = true;
+        probe.lastSpeakerReceived -= std::chrono::seconds(1);
+        probe.receiveSpeaker(owner, 3, 11, 2880, 0, silent.data(), 240);
+        require(probe.speakerQueue.size() == 1 && probe.speakerQueue.front().samplePosition == 2880 &&
+                (probe.speakerQueue.front().flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY),
+                "holding the speaker format through a pause cannot replay stale audio");
     }
     struct MixedOutput final : DualSenseHidOutput {
         std::mutex mutex;
