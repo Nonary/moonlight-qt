@@ -297,16 +297,29 @@ struct VrrTimingParameters {
     VRR_TIMING_PARAMETER_FIELDS(VRR_DECLARE_TIMING_PARAMETER)
 #undef VRR_DECLARE_TIMING_PARAMETER
 
-    // Revision 1 retained a full refresh of spacing for the historical tearing
-    // experiment. Revision 2 submits at the buffered source deadline.
+    Vrr13::RefreshSlots::CadencePolicy fixedRefreshCadencePolicy() const
+    {
+        using Policy = Vrr13::RefreshSlots::CadencePolicy;
+        switch (fixedRefreshSlots) {
+        case VrrFixedRefreshLegacyPaced: return Policy::PreserveSourceGaps;
+        case VrrFixedRefreshBoundAllPaced: return Policy::BoundAllIntervals;
+        case VrrFixedRefreshSkippedPaced: return Policy::SkippedFrames;
+        case VrrFixedRefreshFractionalPaced: return Policy::TrackSourcePhase;
+        case VrrFixedRefreshPaced: return Policy::ConfirmedOccupancy;
+        default: return Policy::Unpaced;
+        }
+    }
+
     // A worker-paced fixed refresh plan owns spacing on the refresh grid, not
-    // on the previous CPU submission.
+    // on the previous CPU submission. Immediate mode plans without a hold.
     bool fixedRefreshWorkerPaced() const
     {
-        return fixedRefreshSlots == VrrFixedRefreshLegacyPaced || fixedRefreshSlots == VrrFixedRefreshBoundAllPaced ||
-            fixedRefreshSlots == VrrFixedRefreshImmediate || fixedRefreshSlots == VrrFixedRefreshSkippedPaced ||
-            fixedRefreshSlots == VrrFixedRefreshFractionalPaced || fixedRefreshSlots == VrrFixedRefreshPaced;
+        return fixedRefreshSlots == VrrFixedRefreshImmediate ||
+            fixedRefreshCadencePolicy() != Vrr13::RefreshSlots::CadencePolicy::Unpaced;
     }
+
+    // Revision 1 retained a full refresh of spacing for the historical tearing
+    // experiment. Revision 2 submits at the buffered source deadline.
     bool enforceScanoutSpacing() const { return playoutAdaptiveOnly < 2 && !fixedRefreshWorkerPaced(); }
 
     bool usesWorkerSourcePhase() const

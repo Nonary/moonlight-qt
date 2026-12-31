@@ -563,6 +563,27 @@ void testRecurringHandoff(int sourceHz, int displayHz, uint64_t phaseUs, size_t 
           actualLeadUs, nextIntervalUs, outcome.events, outcome.dropped);
 }
 
+void testDxgiCutoffHold()
+{
+    // A 1.9 ms lead fits between the two cutoff estimates. Without a
+    // matched report the worker still waits out the later occupied slot.
+    const Policy paced{"60-on-60/DXGI cutoff hold", true, true, true};
+    std::vector<FrameResult> results;
+    const auto outcome = run(paced, 1, Queue::Fifo, 9000, [](size_t i, Rng&) {
+        Input input;
+        if (i == 180) input.handoffUs = 5600;
+        return input;
+    }, 192, 175, 60, 60, &results);
+    const auto& previous = results[180];
+    const auto& next = results[181];
+    check(previous.submissionUs > previous.cutoffUs && previous.shownUs < next.targetUs &&
+          next.targetUs > next.decodedUs && next.submissionUs <= next.cutoffUs &&
+          std::llabs(int64_t(next.plannedUs) - int64_t(next.shownUs)) < 100 &&
+          outcome.dropped == 0, paced.name, "assign a reachable cutoff after the occupancy hold",
+          "target %" PRIu64 ", cutoff %" PRIu64 ", planned %" PRIu64 ", shown %" PRIu64,
+          next.targetUs, next.cutoffUs, next.plannedUs, next.shownUs);
+}
+
 void testMatchedCutoffFeedback(bool missed)
 {
     Vrr13::RefreshSlots slots;
@@ -787,6 +808,7 @@ int main(int argc, char** argv)
         {"source-gap", [] { testReturnAfterSourceGap(); }},
         {"extended-source-gap", [] { testReturnAfterSourceGap(true); }},
         {"dxgi-source-gap", [] { testReturnAfterSourceGap(true, true); }},
+        {"dxgi-cutoff-hold", testDxgiCutoffHold},
         {"dxgi-60hz", [] { testLongIntegralCadence(60, 60, 9000, 60000, true); }},
         {"dxgi-discontinuity", [] {
             testDxgiRecurringDiscontinuity(false);

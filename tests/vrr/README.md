@@ -330,7 +330,8 @@ disturbances, stays within the profile's allowance, and absorbed timing costs
 neither score nor a refresh. It also checks grid learning from refresh reports.
 
 The DXGI cases use a refresh clock independent of present IDs. Run
-`tst_fixedrefresh dxgi-60hz` for 60,000 steady frames, `dxgi-source-gap`
+`tst_fixedrefresh dxgi-60hz` for 60,000 steady frames, `dxgi-cutoff-hold`
+for the first deadline after an ambiguous handoff, `dxgi-source-gap`
 for recovery after a skipped frame, `dxgi-variable` for alternating
 source intervals averaging 60 FPS, and `dxgi-discontinuity` for repeating
 and irregular short intervals that reset the cadence fit. These simulations

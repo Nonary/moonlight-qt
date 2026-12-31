@@ -1353,7 +1353,9 @@ intermediate revisions (4–6).
   starts a new phase. Without Frame Pacing the worker submits when ready.
 - The controller keeps a conservative estimate of the occupied refresh for
   the hold. It estimates cadence from submission time using a tighter cutoff
-  and can correct it with a matched report for the latest submission.
+  and can correct it with a matched report for the latest submission. When
+  the estimates differ, the next planned refresh must still follow the
+  occupied refresh so the worker can submit before the planned cutoff.
   DXGI refresh references keep the slot times aligned with the learned grid
   even when the nominal period rounds to a whole number of microseconds.
   They supply no per-frame cutoff evidence.

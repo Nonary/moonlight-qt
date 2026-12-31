@@ -37,14 +37,21 @@ public:
     // cutoff; releasing then would trade one refresh for repeated misses.
     static constexpr uint64_t ReleaseQuietUs = 2000000;
 
-    enum class CadencePolicy { ConfirmedOccupancy, TrackSourcePhase, PreserveSourceGaps, BoundAllIntervals, SkippedFrames };
+    enum class CadencePolicy {
+        Unpaced,
+        ConfirmedOccupancy,
+        // Historical replay policies.
+        PreserveSourceGaps,
+        BoundAllIntervals,
+        SkippedFrames,
+        TrackSourcePhase,
+    };
 
     struct Config {
         uint64_t periodUs = 0;
         uint64_t targetPerMillion = 990000;
         uint64_t windowUs = 60000000;
         uint64_t guardUs = 250;
-        bool framePacing = true;
         CadencePolicy cadencePolicy = CadencePolicy::ConfirmedOccupancy;
         int nominalRefreshHz = 0;
     };
@@ -65,7 +72,7 @@ public:
         uint64_t leadZeroRefreshUs = 0; // the refresh it would occupy without standing lead
         uint64_t standingUs = 0;        // whole refreshes of lead beyond that refresh
         uint64_t skippedCadenceUs = 0; // unshortened cadence for deciding whether a frame is late
-        int64_t cadenceRemainder = 0;
+        int64_t cadenceRemainder = 0; // microseconds scaled by the nominal rate when available
         int frameNumber = -1;
         Release release = Release::None;
         uint64_t replacementWaitUs = 0; // how long to wait for the successor
@@ -165,7 +172,7 @@ public:
         }
         m_PhaseUs = uint64_t(int64_t(m_PhaseUs) + std::max<int64_t>(steps, 0) * period + residual / 4);
         m_GridSamples = std::min<size_t>(m_GridSamples + 1, 1u << 20);
-        if (m_HaveShown && m_Config.framePacing && m_Config.cadencePolicy == CadencePolicy::ConfirmedOccupancy) {
+        if (m_HaveShown && m_Config.cadencePolicy == CadencePolicy::ConfirmedOccupancy) {
             // These are slot identities on the learned grid. Repeatedly adding
             // the rounded 16667 us period would push the FIFO hold a full
             // refresh late every 50000 frames at 60 Hz. A DXGI clock reference
@@ -252,7 +259,7 @@ public:
         p.earliestRefreshUs = refreshAtOrAfter(readyUs + m_Config.guardUs + cutoffLead);
         p.refreshUs = p.earliestRefreshUs;
         p.leadZeroRefreshUs = p.earliestRefreshUs;
-        if (m_Config.framePacing && m_HaveShown) {
+        if (m_Config.cadencePolicy != CadencePolicy::Unpaced && m_HaveShown) {
             const bool reconcileOccupancy = m_Config.cadencePolicy == CadencePolicy::ConfirmedOccupancy;
             const bool trackPhase = reconcileOccupancy || m_Config.cadencePolicy == CadencePolicy::TrackSourcePhase;
             const bool unsettledSource = trackPhase && sourceDiscontinuity;
@@ -289,11 +296,17 @@ public:
             }
             if (m_ReleasePending && steps > 1) --steps;
             uint64_t cadence = (trackPhase ? m_LastCadenceUs : m_LastShownUs) + steps * period;
+            const uint64_t nextFree = m_LastShownUs + period;
+            const uint64_t firstAvailable = std::max(nextFree, p.earliestRefreshUs);
             const bool singleRefreshCadence = sourcePeriodUs && sourcePeriodUs < period + period / 2;
             p.holdUntilUs = m_LastShownUs + m_Config.guardUs;
+            // Near the cutoff the cadence estimate can precede the occupied
+            // slot by one refresh. Its successor must have a reachable
+            // deadline after the hold, even on a single-refresh cadence.
+            if (reconcileOccupancy) cadence = std::max(cadence, nextFree);
             if (unsettledSource) {
                 // Start at the first free refresh when the source phase jumps.
-                cadence = std::max(p.earliestRefreshUs, m_LastShownUs + period);
+                cadence = firstAvailable;
             }
             else if (m_Config.cadencePolicy == CadencePolicy::BoundAllIntervals ||
                      (reconcileOccupancy && !skipped && singleRefreshCadence)) {
@@ -301,16 +314,16 @@ public:
                 // interval followed by a phase reset can repeatedly leave
                 // a usable slot empty. Let readiness account for any extra
                 // slots. Historical BoundAllIntervals did this at every rate.
-                cadence = std::min(cadence, std::max(m_LastShownUs + period, p.earliestRefreshUs));
+                cadence = std::min(cadence, firstAvailable);
             }
             else if (trackPhase || m_Config.cadencePolicy == CadencePolicy::SkippedFrames) {
                 if (skipped) {
                     // Bound occupancy for a survivor, retaining source phase
                     // for lateness decisions until it catches up.
-                    const uint64_t bounded = std::min(cadence,
-                        std::max(m_LastShownUs + period, p.earliestRefreshUs));
-                    if (bounded < cadence) p.skippedCadenceUs = cadence;
-                    cadence = bounded;
+                    if (firstAvailable < cadence) {
+                        p.skippedCadenceUs = cadence;
+                        cadence = firstAvailable;
+                    }
                 }
                 else {
                     p.holdUntilUs = std::max(p.holdUntilUs, cadence - period + m_Config.guardUs);
@@ -376,8 +389,7 @@ public:
             return 0;
         }
         const uint64_t period = periodUs();
-        const bool reconcileOccupancy = m_Config.cadencePolicy == CadencePolicy::ConfirmedOccupancy &&
-            m_Config.framePacing;
+        const bool reconcileOccupancy = m_Config.cadencePolicy == CadencePolicy::ConfirmedOccupancy;
         uint64_t shown = std::max(p.refreshUs, refreshForSubmission(submissionUs));
         if (m_HaveShown) shown = std::max(shown, m_LastShownUs + period);
         const bool missed = shown > p.refreshUs + period / 2;
