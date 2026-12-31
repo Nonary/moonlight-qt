@@ -24,6 +24,9 @@ set "PATH=..\..\libs\windows\lib\x64;%PATH%"
 release\tst_dualsensehaptics.exe
 ```
 
+On macOS, use the Linux commands with the `libs/mac` prebuilts from
+`setup-deps.py`. The suite also checks the CoreAudio ring.
+
 The opt-in `tests/tests.pro` tree also builds this suite, and Windows CI runs it.
 The test uses a recording HID output and a virtual controller; it does not open
 a physical controller. It exercises the production worker and resampler, checks

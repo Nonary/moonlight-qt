@@ -69,6 +69,25 @@ int main(int argc, char** argv) {
         pump(150);
         DualSenseHaptics::detach(0);
     }
+    else if (!strcmp(mode, "speaker")) {
+        if (!DualSenseHaptics::attach(0, pad)) { puts("Waveform attach failed"); SDL_GameControllerClose(pad); SDL_Quit(); return 3; }
+        puts("SPEAKER start: 880 Hz for 2 seconds");
+        auto deadline = Clock::now();
+        for (unsigned packet = 0; packet < 400; ++packet) {
+            uint8_t samples[960] {};
+            for (unsigned f = 0; f < 240; ++f) {
+                int16_t tone = int16_t(16000 * sin((packet * 240 + f) * 6.283185307179586 * 880 / 48000));
+                MlSpeakerWrite16(samples + f * 4, uint16_t(tone));
+                MlSpeakerWrite16(samples + f * 4 + 2, uint16_t(tone));
+            }
+            DualSenseHaptics::receiveSpeaker(0, DualSenseHaptics::speakerOwner(0), 1, packet, packet * 240, 0, samples, 240);
+            SDL_PumpEvents();
+            deadline += std::chrono::milliseconds(5);
+            std::this_thread::sleep_until(deadline);
+        }
+        pump(150);
+        DualSenseHaptics::detach(0);
+    }
     SDL_GameControllerRumble(pad, 0, 0, 0);
     pump(100);
     SDL_GameControllerClose(pad);
