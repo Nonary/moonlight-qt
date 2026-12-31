@@ -20,6 +20,8 @@ QByteArray makeMhc2Icc(double peakNits)
     putBe32(b, 0, quint32(b.size()));
     b[8] = 4;
     std::memcpy(b.data() + 12, "mntrRGB XYZ ", 12);
+    putBe32(b, 24, (2024u << 16) | 2u);
+    putBe32(b, 28, (29u << 16) | 12u);
     std::memcpy(b.data() + 36, "acsp", 4);
     putBe32(b, 128, 1);
     std::memcpy(b.data() + 132, "MHC2", 4);
@@ -214,6 +216,30 @@ private slots:
         QVERIFY(!ClientHdrPeak::parseMhc2PeakNits(icc));
     }
 
+    void rejectsOverlappingProfileTags()
+    {
+        auto icc = makeMhc2Icc(1000);
+        icc.insert(144, QByteArray(12, '\0'));
+        icc.append(QByteArray(8, '\0'));
+        putBe32(icc, 0, quint32(icc.size()));
+        putBe32(icc, 128, 2);
+        putBe32(icc, 136, 156);
+        std::memcpy(icc.data() + 144, "test", 4);
+        putBe32(icc, 148, 240);
+        putBe32(icc, 152, 8);
+        std::memcpy(icc.data() + 240, "sf32", 4);
+        QCOMPARE(ClientHdrPeak::parseMhc2PeakNits(icc), std::optional<int>{1000});
+        putBe32(icc, 148, 156);
+        putBe32(icc, 152, 84);
+        QCOMPARE(ClientHdrPeak::parseMhc2PeakNits(icc), std::optional<int>{1000});
+        // The other tag claims part of MHC2's red curve, in either directory order.
+        putBe32(icc, 148, 192);
+        putBe32(icc, 152, 8);
+        QVERIFY(!ClientHdrPeak::parseMhc2PeakNits(icc));
+        icc.replace(132, 24, icc.mid(144, 12) + icc.mid(132, 12));
+        QVERIFY(!ClientHdrPeak::parseMhc2PeakNits(icc));
+    }
+
     void rejectsMalformedProfiles_data()
     {
         QTest::addColumn<int>("offset");
@@ -226,6 +252,8 @@ private slots:
         QTest::newRow("non-display") << 12 << 0x70727472u;
         QTest::newRow("invalid color space") << 16 << 0u;
         QTest::newRow("invalid PCS") << 20 << 0u;
+        QTest::newRow("invalid leap day") << 24 << ((2023u << 16) | 2u);
+        QTest::newRow("invalid time") << 32 << (60u << 16);
         QTest::newRow("tag in directory") << 136 << 132u;
         QTest::newRow("truncated header") << 140 << 32u;
         QTest::newRow("truncated last LUT") << 140 << 80u;
@@ -270,6 +298,12 @@ private slots:
         edid[139] = 5;
         finishBlock(edid, 128);
         QTest::newRow("truncated data block") << edid;
+        edid = makeEdid(0x04, 1, 126);
+        edid.insert(132, '\0');
+        edid.chop(1);
+        edid[130] = 12;
+        finishBlock(edid, 128);
+        QTest::newRow("HDR after CTA padding") << edid;
     }
 
     void rejectsInvalidEdidAfterValidPeak()
@@ -282,6 +316,10 @@ private slots:
     {
         QCOMPARE(ClientHdrPeak::parseEdidPeakNits(makeEdid(0x0F, 0x01, 126)), std::optional<int>{766});
         QCOMPARE(ClientHdrPeak::parseEdidPeakNits(makeEdid(0x04, 0x01, 138)), std::optional<int>{993});
+        auto padded = makeEdid(0x04, 1, 126);
+        padded[130] = 16;
+        finishBlock(padded, 128);
+        QCOMPARE(ClientHdrPeak::parseEdidPeakNits(padded), std::optional<int>{766});
         auto repeated = makeEdid(0x04, 1, 126);
         repeated[126] = 2;
         finishBlock(repeated);

@@ -181,7 +181,7 @@ private:
 
     bool startConnectionAsync(const NvComputer& host, const ClientHdrPeakReport& hdrReport);
 
-    bool validateLaunch(SDL_Window* testWindow);
+    bool validateLaunch(SDL_Window* testWindow, const NvComputer& host);
     void applyAutoPyroWaveBitrate(const NvComputer& host, int packetSize);
 
     void emitLaunchWarning(QString text);
@@ -337,7 +337,7 @@ private:
     bool m_AudioDisabled;
     bool m_AudioMuted;
     Uint32 m_FullScreenFlag;
-    QQuickWindow* m_QtWindow;
+    QPointer<QQuickWindow> m_QtWindow;
     bool m_UnexpectedTermination;
     SdlInputHandler* m_InputHandler;
     int m_MouseEmulationRefCount;

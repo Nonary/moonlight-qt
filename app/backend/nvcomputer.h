@@ -27,6 +27,9 @@ class NvComputer
 private:
     void sortAppList();
 
+    // Caller holds this host's write lock and has stable access to that.
+    bool updateLocked(const NvComputer& that);
+
     bool updateAppList(QVector<NvApp> newAppList);
 
     bool pendingQuit;
@@ -39,6 +42,12 @@ public:
 
     // Caller is responsible for synchronizing read access to the other host
     NvComputer& operator=(const NvComputer &) = default;
+
+    NvComputer snapshot() const
+    {
+        QReadLocker guard(&lock);
+        return *this;
+    }
 
     explicit NvComputer(NvHTTP& http, QString serverInfo);
 

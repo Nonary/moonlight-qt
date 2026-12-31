@@ -1,10 +1,12 @@
 #include "clienthdrpeak.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QGuiApplication>
 #include <QRegularExpression>
 #include <QScreen>
+#include <QtEndian>
 #include <QXmlStreamReader>
 
 #include <algorithm>
@@ -32,8 +34,14 @@ constexpr qsizetype kMaxEdidBytes = 32 * 1024;
 
 quint32 readBe32(const QByteArray& bytes, qsizetype offset)
 {
-    const auto* p = reinterpret_cast<const uchar*>(bytes.constData() + offset);
-    return (quint32(p[0]) << 24) | (quint32(p[1]) << 16) | (quint32(p[2]) << 8) | quint32(p[3]);
+    return qFromBigEndian<quint32>(bytes.constData() + offset);
+}
+
+bool validProfileDateTime(const QByteArray& icc)
+{
+    const auto field = [&](int offset) { return qFromBigEndian<quint16>(icc.constData() + offset); };
+    return QDate::isValid(field(24), field(26), field(28)) &&
+           QTime::isValid(field(30), field(32), field(34));
 }
 
 bool validEdidChecksum(const uchar* block)
@@ -172,7 +180,7 @@ std::optional<int> ClientHdrPeak::parseMhc2PeakNits(const QByteArray& icc)
         (icc[8] != 2 && icc[8] != 4) || (uchar(icc[9]) >> 4) > 9 || (icc[9] & 15) > 9 ||
         icc[10] || icc[11] || icc.mid(12, 8) != "mntrRGB " ||
         (icc.mid(20, 4) != "XYZ " && icc.mid(20, 4) != "Lab ") ||
-        readBe32(icc, 64) > 3 ||
+        !validProfileDateTime(icc) || readBe32(icc, 64) > 3 ||
         !std::all_of(icc.cbegin() + 100, icc.cbegin() + 128, [](char c) { return c == 0; })) {
         return std::nullopt;
     }
@@ -189,9 +197,20 @@ std::optional<int> ClientHdrPeak::parseMhc2PeakNits(const QByteArray& icc)
             offset > quint32(icc.size()) || size > quint32(icc.size()) - offset) {
             return std::nullopt;
         }
-        if (icc.mid(e, 4) != "MHC2") continue;
+        if (std::memcmp(icc.constData() + e, "MHC2", 4) != 0) continue;
         if (peak || size < 36 || icc.mid(offset, 4) != "MHC2" || readBe32(icc, offset + 4) != 0) {
             return std::nullopt;
+        }
+
+        // ICC permits sharing a whole tag payload, but a second tag must
+        // never claim only part of the calibration data. Check both sides
+        // of the directory without allocating a copy of the tag table.
+        for (quint32 j = 0; j < tagCount; ++j) {
+            const qsizetype other = 132 + qsizetype(j) * 12;
+            const quint32 start = readBe32(icc, other + 4);
+            const quint32 length = readBe32(icc, other + 8);
+            if (start == offset && length == size) continue;
+            if (start < offset + size && offset < quint64(start) + length) return std::nullopt;
         }
 
         // MHC2 offsets are relative to the tag. An omitted matrix means identity.
@@ -253,6 +272,10 @@ std::optional<int> ClientHdrPeak::parseEdidPeakNits(const QByteArray& edid)
         }
         if (blk[2] < 4 || blk[2] >= 128) return std::nullopt;
         for (int off = 4; off < blk[2];) {
+            if (blk[off] == 0) {
+                if (!std::all_of(blk + off, blk + blk[2], [](uchar c) { return c == 0; })) return std::nullopt;
+                break;
+            }
             const int tag = (blk[off] >> 5) & 0x07;
             const int len = blk[off] & 0x1F;
             if (off + 1 + len > blk[2] || (tag == 7 && !len)) return std::nullopt;
@@ -326,6 +349,8 @@ ClientHdrPeak ClientHdrPeak::collect(const QScreen* screen, int probeIndex)
     ClientHdrPeak peak;
 #if defined(Q_OS_WIN32) || defined(Q_OS_LINUX)
     if (!screen) return peak;
+    const QRect geometry = screen->geometry();
+    const QString screenName = screen->name();
     QVector<QRect> displays;
     const int count = SDL_GetNumVideoDisplays();
     for (int i = 0; i < count; ++i) {
@@ -333,9 +358,9 @@ ClientHdrPeak ClientHdrPeak::collect(const QScreen* screen, int probeIndex)
         if (SDL_GetDisplayBounds(i, &bounds) != 0) return peak;
         displays.append(QRect(bounds.x, bounds.y, bounds.w, bounds.h));
     }
-    if (!matchesProbe(screen->geometry(), displays, probeIndex)) return peak;
+    if (!matchesProbe(geometry, displays, probeIndex)) return peak;
     for (const auto* other : QGuiApplication::screens()) {
-        if (other != screen && other->geometry().topLeft() == screen->geometry().topLeft()) return peak;
+        if (other != screen && other->geometry().topLeft() == geometry.topLeft()) return peak;
     }
 #else
     Q_UNUSED(screen);
@@ -343,10 +368,10 @@ ClientHdrPeak ClientHdrPeak::collect(const QScreen* screen, int probeIndex)
 #endif
 
 #if defined(Q_OS_WIN32)
-    const QString device = findMonitorDeviceAtOrigin(screen->geometry().topLeft());
+    const QString device = findMonitorDeviceAtOrigin(geometry.topLeft());
     if (device.isEmpty() ||
-        (screen->name().startsWith(QStringLiteral("\\\\.\\DISPLAY"), Qt::CaseInsensitive) &&
-         screen->name().compare(device, Qt::CaseInsensitive) != 0)) return peak;
+        (screenName.startsWith(QStringLiteral("\\\\.\\DISPLAY"), Qt::CaseInsensitive) &&
+         screenName.compare(device, Qt::CaseInsensitive) != 0)) return peak;
 
     constexpr UINT32 flags = QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE;
     UINT32 pathCount = 0, modeCount = 0;
@@ -398,8 +423,8 @@ ClientHdrPeak ClientHdrPeak::collect(const QScreen* screen, int probeIndex)
                 DXGI_OUTPUT_DESC1 od1 = {};
                 if (FAILED(out->GetDesc(&od)) || !od.AttachedToDesktop ||
                     _wcsicmp(od.DeviceName, reinterpret_cast<const wchar_t*>(device.utf16())) != 0) continue;
-                if (found || od.DesktopCoordinates.left != screen->geometry().x() ||
-                    od.DesktopCoordinates.top != screen->geometry().y()) return {};
+                if (found || od.DesktopCoordinates.left != geometry.x() ||
+                    od.DesktopCoordinates.top != geometry.y()) return {};
                 found = true;
                 if (FAILED(out.As(&out6)) || FAILED(out6->GetDesc1(&od1))) continue;
                 // The luminance and display identity must still describe the
@@ -416,7 +441,7 @@ ClientHdrPeak ClientHdrPeak::collect(const QScreen* screen, int probeIndex)
         }
     }
 #elif defined(Q_OS_LINUX)
-    peak.edidNits = linuxPeakNits(screen->name(), QDir(QStringLiteral("/sys/class/drm"))).value_or(0);
+    peak.edidNits = linuxPeakNits(screenName, QDir(QStringLiteral("/sys/class/drm"))).value_or(0);
 #endif
     return peak;
 }

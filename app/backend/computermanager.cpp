@@ -31,7 +31,9 @@ public:
 private:
     bool tryPollComputer(QNetworkAccessManager* nam, NvAddress address, bool& changed)
     {
+        QReadLocker hostLock(&m_Computer->lock);
         NvHTTP http(address, 0, m_Computer->serverCert, !m_Computer->isNvidiaServerSoftware, nam);
+        hostLock.unlock();
 
         QString serverInfo;
         try {
@@ -42,10 +44,14 @@ private:
 
         NvComputer newState(http, serverInfo);
 
+        // stopPollingAsync() allows a replacement monitor to start before
+        // this request finishes. Check cancellation under the publication lock.
+        QWriteLocker lock(&m_Computer->lock);
+        if (isInterruptionRequested()) return false;
+
         // Ensure the machine that responded is the one we intended to contact
         if (m_Computer->uuid != newState.uuid) {
             qInfo() << "Found unexpected PC" << newState.name << "looking for" << m_Computer->name;
-            QWriteLocker lock(&m_Computer->lock);
             if (m_Computer->clientHdrPeakVersion != 0) {
                 m_Computer->clientHdrPeakVersion = 0;
                 changed = true;
@@ -53,13 +59,15 @@ private:
             return false;
         }
 
-        changed = m_Computer->update(newState) || changed;
+        changed = m_Computer->updateLocked(newState) || changed;
         return true;
     }
 
     bool updateAppList(QNetworkAccessManager* nam, bool& changed)
     {
+        QReadLocker hostLock(&m_Computer->lock);
         NvHTTP http(m_Computer, nam);
+        hostLock.unlock();
 
         QVector<NvApp> appList;
 
@@ -67,6 +75,7 @@ private:
             appList = http.getAppList();
         } catch (...) {
             QWriteLocker lock(&m_Computer->lock);
+            if (isInterruptionRequested()) return false;
             changed = !m_Computer->appListFetchCompleted || !m_Computer->appListFetchFailed;
             m_Computer->appListFetchCompleted = true;
             m_Computer->appListFetchFailed = true;
@@ -74,6 +83,7 @@ private:
         }
 
         QWriteLocker lock(&m_Computer->lock);
+        if (isInterruptionRequested()) return false;
         changed = !m_Computer->appListFetchCompleted || m_Computer->appListFetchFailed || changed;
         m_Computer->appListFetchCompleted = true;
         m_Computer->appListFetchFailed = false;
@@ -106,7 +116,9 @@ private:
         while (!isInterruptionRequested()) {
             bool stateChanged = false;
             bool online = false;
-            bool wasOnline = m_Computer->state == NvComputer::CS_ONLINE;
+            QReadLocker hostLock(&m_Computer->lock);
+            const bool wasOnline = m_Computer->state == NvComputer::CS_ONLINE;
+            hostLock.unlock();
             for (int i = 0; i < (wasOnline ? TRIES_BEFORE_OFFLINING : 1) && !online; i++) {
                 for (auto& address : m_Computer->uniqueAddresses()) {
                     if (isInterruptionRequested()) {
@@ -115,6 +127,7 @@ private:
 
                     if (tryPollComputer(&nam, address, stateChanged)) {
                         if (!wasOnline) {
+                            QReadLocker lock(&m_Computer->lock);
                             qInfo() << m_Computer->name << "is now online at" << m_Computer->activeAddress.toString();
                         }
                         online = true;
@@ -126,6 +139,7 @@ private:
             // Check if we failed after all retry attempts
             if (!online) {
                 QWriteLocker lock(&m_Computer->lock);
+                if (isInterruptionRequested()) return;
                 if (m_Computer->state != NvComputer::CS_OFFLINE) {
                     qInfo() << m_Computer->name << "is now offline";
                     m_Computer->state = NvComputer::CS_OFFLINE;
@@ -139,9 +153,12 @@ private:
 
             // Grab the applist if it's empty or it's been long enough that we need to refresh
             pollsSinceLastAppListFetch++;
-            if (m_Computer->state == NvComputer::CS_ONLINE &&
+            hostLock.relock();
+            const bool fetchApps = !isInterruptionRequested() && m_Computer->state == NvComputer::CS_ONLINE &&
                     m_Computer->pairState == NvComputer::PS_PAIRED &&
-                    (m_Computer->appList.isEmpty() || pollsSinceLastAppListFetch >= POLLS_PER_APPLIST_FETCH)) {
+                    (m_Computer->appList.isEmpty() || pollsSinceLastAppListFetch >= POLLS_PER_APPLIST_FETCH);
+            hostLock.unlock();
+            if (fetchApps) {
                 // Notify prior to the app list poll since it may take a while, and we don't
                 // want to delay onlining of a machine, especially if we already have a cached list.
                 if (stateChanged) {
@@ -493,10 +510,13 @@ void ComputerManager::handleComputerStateChanged(NvComputer* computer)
 {
     emit computerStateChanged(computer);
 
-    if (computer->pendingQuit && computer->currentGameId == 0) {
-        computer->pendingQuit = false;
-        emit quitAppCompleted(QVariant());
+    bool quitCompleted;
+    {
+        QWriteLocker lock(&computer->lock);
+        quitCompleted = computer->pendingQuit && computer->currentGameId == 0;
+        if (quitCompleted) computer->pendingQuit = false;
     }
+    if (quitCompleted) emit quitAppCompleted(QVariant());
 
     // Save updates to this host
     saveHost(computer);
@@ -611,17 +631,18 @@ signals:
 private:
     void run()
     {
-        NvPairingManager pairingManager(m_Computer);
+        auto host = m_Computer->snapshot();
+        NvPairingManager pairingManager(&host);
 
         try {
-           NvPairingManager::PairState result = pairingManager.pair(m_Computer->appVersion, m_Pin, m_Computer->serverCert);
+           NvPairingManager::PairState result = pairingManager.pair(host.appVersion, m_Pin, host.serverCert);
            switch (result)
            {
            case NvPairingManager::PairState::PIN_WRONG:
                emit pairingCompleted(m_Computer, tr("The PIN from the PC didn't match. Please try again."));
                break;
            case NvPairingManager::PairState::FAILED:
-               if (m_Computer->currentGameId != 0) {
+               if (m_Computer->snapshot().currentGameId != 0) {
                    emit pairingCompleted(m_Computer, tr("You cannot pair while a previous session is still running on the host PC. Quit any running games or reboot the host PC, then try pairing again."));
                }
                else {
@@ -633,6 +654,10 @@ private:
                break;
            case NvPairingManager::PairState::PAIRED:
                // Persist the newly pinned server certificate for this host
+               {
+                   QWriteLocker lock(&m_Computer->lock);
+                   m_Computer->serverCert = host.serverCert;
+               }
                m_ComputerManager->saveHost(m_Computer);
 
                emit pairingCompleted(m_Computer, nullptr);
@@ -921,6 +946,7 @@ private:
             QReadLocker lock(&m_ComputerManager->m_Lock);
             existingComputer = m_ComputerManager->m_KnownHosts.value(newComputer->uuid);
             if (existingComputer != nullptr) {
+                QReadLocker hostLock(&existingComputer->lock);
                 http.setServerCert(existingComputer->serverCert);
             }
         }

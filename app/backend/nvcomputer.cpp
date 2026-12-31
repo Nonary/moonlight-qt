@@ -546,11 +546,15 @@ QVector<NvAddress> NvComputer::uniqueAddresses() const
 
 bool NvComputer::update(const NvComputer& that)
 {
-    bool changed = false;
-
     // Lock us for write and them for read
     QWriteLocker thisLock(&this->lock);
     QReadLocker thatLock(&that.lock);
+    return updateLocked(that);
+}
+
+bool NvComputer::updateLocked(const NvComputer& that)
+{
+    bool changed = false;
 
     // UUID may not change or we're talking to a new PC
     Q_ASSERT(this->uuid == that.uuid);
@@ -608,7 +612,11 @@ bool NvComputer::update(const NvComputer& that)
     ASSIGN_IF_CHANGED(isNvidiaServerSoftware);
     ASSIGN_IF_CHANGED(maxLumaPixelsHEVC);
     ASSIGN_IF_CHANGED(gpuModel);
-    ASSIGN_IF_CHANGED_AND_NONNULL(serverCert);
+    // Discovery only echoes the pin used to start the request. A late
+    // response must not replace a newer pin published by pairing.
+    if (serverCert.isNull()) {
+        ASSIGN_IF_CHANGED_AND_NONNULL(serverCert);
+    }
     ASSIGN_IF_CHANGED_AND_NONEMPTY(displayModes);
 
     if (!that.appList.isEmpty()) {
