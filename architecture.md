@@ -2294,17 +2294,22 @@ Input stays with SDL. The separate speaker extension uses encrypted control type
 speaker owner, generation, sequence and sample position across transport
 changes within a stream. This lets a host that retained the original binding
 continue sending PCM. Queued audio stays with the old device. A new stream
-rotates owners and clears packet history. The 16-packet speaker queue conceals
-gaps up to 20 ms by halving the previous block on each repetition. A block
-older than 40 ms cannot be reused. Explicit discontinuities and gaps that
-cannot be concealed discard buffered audio.
+rotates owners and clears packet history. The speaker receive queue holds 16
+host packets. The USB and Bluetooth workers fill gaps up to 20 ms directly
+in their playback buffers, halving the previous block on each repetition.
+This keeps synthetic samples out of the receive queue and the work out of
+the registry lock. A block older than 40 ms cannot be reused for concealment.
+Explicit discontinuities and gaps that cannot be concealed discard buffered
+audio.
 
 Bluetooth speaker audio uses 10.67 ms reports with a stereo Opus payload and
 an optional, independent haptic payload. The worker keeps the speaker format
 for three seconds after the last nonzero sample, encoding silence while it
 refills the buffer. Its speaker FIFO holds 80 ms of PCM and drops only the
-oldest excess samples. The microphone remains disabled. Speaker-only playback
-leaves ordinary rumble available.
+oldest excess samples on overflow. After more than 80 ms without a fresh
+block, the worker discards any remaining PCM before playback or refill.
+The microphone remains disabled. Speaker-only playback leaves ordinary
+rumble available.
 
 For USB, Windows matches the SDL controller's HID container to its WASAPI render
 endpoint. It uses a four-channel shared mix when available and can open native

@@ -502,20 +502,24 @@ void testUsbWorkerRouting() {
     }
     const auto owner = playback.speakerOwnerToken.load();
     playback.receiveSpeaker(owner, 1, 0, 0, ML_SPEAKER_PCM_FLAG_DISCONTINUITY, speaker.data(), 240);
-    playback.receiveSpeaker(owner, 1, 1, 240, 0, speaker.data(), 240);
+    playback.receiveSpeaker(owner, 1, 2, 480, 0, speaker.data(), 240);
     playback.receive(0, haptics.data(), 240);
     playback.receive(1, haptics.data(), 240);
     playback.worker = std::thread([&] { playback.play(240); SDL_TLSCleanup(); });
     {
         std::unique_lock<std::mutex> lock(playback.deviceMutex);
         require(playback.deviceEvent.wait_for(lock, std::chrono::milliseconds(250),
-                    [&] { return playback.output.size() >= 960; }),
-                "USB worker writes a four-channel block");
+                    [&] { return playback.output.size() >= 3 * 960; }),
+                "USB worker writes two speaker blocks and the missing block between them");
         for (size_t i = 0; i < 960; i += 4) {
             require(playback.output[i] == 0.25f && playback.output[i + 1] == -0.25f &&
                     playback.output[i + 2] == 0.5f && playback.output[i + 3] == -0.5f,
                     "USB worker routes speaker and actuators to the correct channels");
         }
+        require(playback.output[960] == 0.125f && playback.output[961] == -0.125f &&
+                playback.output[962] == 0.5f && playback.output[963] == -0.5f &&
+                playback.output[1920] == 0.25f && playback.output[1921] == -0.25f,
+                "USB gap concealment fades only the missing speaker block");
     }
 }
 #endif
@@ -610,6 +614,7 @@ static void testBluetoothSpeakerHold() {
     const auto start = Clock::now();
     SpeakerChunk chunk{};
     chunk.frames = 240;
+    chunk.nonzero = true;
     chunk.received = start;
     MlSpeakerWrite16(chunk.pcm.data(), 12000);
     buffer.put(chunk, start);
@@ -631,12 +636,27 @@ static void testBluetoothSpeakerHold() {
 
     chunk.received = start + 5s;
     for (unsigned i = 0; i < 16; ++i) {
+        chunk.samplePosition = i * 240;
         MlSpeakerWrite16(chunk.pcm.data(), i + 1);
         buffer.put(chunk, chunk.received);
     }
     require(buffer.render(chunk.received, samples) && samples[0] == 1 &&
-            buffer.fifo.size() + samples.size() == 16 * 240 * 2,
+            buffer.pcm.fifo.size() + samples.size() == 16 * 240 * 2,
             "Bluetooth speaker FIFO preserves a full sixteen-packet delivery");
+    require(buffer.render(chunk.received + 500ms, samples) &&
+            std::all_of(samples.begin(), samples.end(), [](int16_t sample) { return sample == 0; }),
+            "a stalled worker keeps the speaker format without replaying the old FIFO");
+
+    chunk.received = start + 6s;
+    chunk.samplePosition += 240;
+    buffer.put(chunk, chunk.received);
+    chunk.received += 500ms;
+    chunk.samplePosition += 240;
+    MlSpeakerWrite16(chunk.pcm.data(), 9000);
+    buffer.put(chunk, chunk.received);
+    require(buffer.render(chunk.received, samples) && samples[0] == 0 &&
+            buffer.render(chunk.received + 30ms, samples) && samples[0] == 9000,
+            "fresh input after a stall re-primes without extending the old FIFO's lifetime");
 }
 
 static void testBluetoothSpeakerAndHaptics() {
@@ -654,16 +674,13 @@ static void testBluetoothSpeakerAndHaptics() {
         require(probe.speakerQueue.size() == 1 &&
                 (probe.speakerQueue.front().flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY),
                 "silent generation change reaches the pending prebuffer as a boundary");
+        SpeakerPcmBuffer pcm;
+        pcm.append(probe.speakerQueue.front(), Clock::now());
         probe.speakerQueue.clear();
-        // A short gap (240 frames) is concealed: a fill block, then the
-        // packet, and no boundary that would flush the pending prebuffer.
         probe.receiveSpeaker(owner, 2, 1, 480, 0, silent.data(), 240);
-        require(probe.speakerQueue.size() == 2 &&
-                probe.speakerQueue.front().samplePosition == 240 &&
-                probe.speakerQueue.front().frames == 240 &&
-                !(probe.speakerQueue.front().flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY) &&
-                !(probe.speakerQueue.back().flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY),
-                "short silent sample gap is concealed, not a boundary");
+        require(probe.speakerQueue.size() == 1 &&
+                !pcm.append(probe.speakerQueue.front(), Clock::now()) && pcm.fifo.size() == 720 * 2,
+                "short silent sample gap is concealed without flushing the prebuffer");
         probe.speakerQueue.clear();
         // A long gap (2000 frames, over 20 ms) still reaches the prebuffer as a boundary.
         probe.receiveSpeaker(owner, 2, 2, 2720, 0, silent.data(), 240);
@@ -676,35 +693,47 @@ static void testBluetoothSpeakerAndHaptics() {
         MlSpeakerWrite16(tone.data() + 2, uint16_t(-8000));
         probe.receiveSpeaker(owner, 3, 0, 0, 0, tone.data(), 240);
         probe.receiveSpeaker(owner, 3, 5, 1200, 0, silent.data(), 240);
-        uint64_t position = 240;
-        for (size_t i = 1; i + 1 < probe.speakerQueue.size(); ++i) {
-            const auto& fill = probe.speakerQueue[i];
-            require(fill.samplePosition == position && !fill.flags, "gap samples are contiguous");
-            for (unsigned f = 0; f < fill.frames; ++f, ++position) {
-                if (position % 240) continue;
-                const auto repeat = position / 240;
-                require(repeat <= 4 && MlSpeakerRead16(fill.pcm.data() + f * 4) == (16000 >> repeat) &&
-                        int16_t(MlSpeakerRead16(fill.pcm.data() + f * 4 + 2)) == -(8000 >> repeat),
-                        "each missing block halves both speaker channels");
-            }
+        for (const auto& chunk : probe.speakerQueue) pcm.append(chunk, Clock::now());
+        require(pcm.fifo.size() == 1440 * 2, "20 ms gap fills four missing blocks");
+        for (unsigned repeat = 1; repeat <= 4; ++repeat) {
+            const unsigned offset = repeat * 240 * 2;
+            require(pcm.fifo[offset] == (16000 >> repeat) &&
+                    pcm.fifo[offset + 1] == -(8000 >> repeat),
+                    "each missing block halves both speaker channels");
         }
-        require(position == 1200 && probe.speakerQueue.back().samplePosition == position,
-                "20 ms gap fills four missing blocks");
         probe.receiveSpeaker(owner, 3, 6, 1680, ML_SPEAKER_PCM_FLAG_DISCONTINUITY, tone.data(), 240);
-        require(probe.speakerQueue.size() == 1, "explicit boundary overrides short-gap concealment");
+        require(probe.speakerQueue.size() == 1 &&
+                pcm.append(probe.speakerQueue.front(), Clock::now()) && pcm.fifo.size() == 240 * 2,
+                "explicit boundary overrides short-gap concealment");
         probe.speakerQueue.clear();
         probe.speakerMode = false;
+        pcm.clear();
         probe.receiveSpeaker(owner, 3, 7, 1920, 0, silent.data(), 240);
         probe.receiveSpeaker(owner, 3, 9, 2400, 0, tone.data(), 240);
-        require(probe.speakerQueue.size() == 1 && probe.speakerQueue.front().samplePosition == 2400,
+        require(probe.speakerQueue.size() == 1 &&
+                pcm.append(probe.speakerQueue.front(), Clock::now()) && pcm.fifo.size() == 240 * 2,
                 "idle silence invalidates the previous concealment block");
         probe.speakerQueue.clear();
         probe.speakerMode = true;
-        probe.lastSpeakerReceived -= std::chrono::seconds(1);
+        pcm.previous.received -= std::chrono::milliseconds(50);
         probe.receiveSpeaker(owner, 3, 11, 2880, 0, silent.data(), 240);
-        require(probe.speakerQueue.size() == 1 && probe.speakerQueue.front().samplePosition == 2880 &&
-                (probe.speakerQueue.front().flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY),
+        require(probe.speakerQueue.size() == 1 &&
+                pcm.append(probe.speakerQueue.front(), Clock::now()) && pcm.fifo.size() == 240 * 2 &&
+                std::all_of(pcm.fifo.begin(), pcm.fifo.end(), [](int16_t v) { return v == 0; }),
                 "holding the speaker format through a pause cannot replay stale audio");
+
+        for (unsigned i = 0; i < 16; ++i) {
+            const unsigned block = i == 15 ? 16 : i;
+            probe.receiveSpeaker(owner, 4, block, block * 240, 0, tone.data(), 240);
+        }
+        require(probe.speakerQueue.size() == 16 && probe.speakerQueue.front().sequence == 0 &&
+                probe.speakerQueue.back().sequence == 16,
+                "concealing one missing block does not evict a burst of sixteen real packets");
+        BluetoothSpeakerBuffer buffer;
+        for (const auto& chunk : probe.speakerQueue) buffer.put(chunk, Clock::now());
+        require(buffer.pcm.fifo.size() == 16 * 240 * 2 && buffer.pcm.fifo[14 * 240 * 2] == 8000 &&
+                buffer.pcm.fifo[15 * 240 * 2] == 16000,
+                "the speaker FIFO trims only the excess and retains the concealed and newest blocks");
     }
     struct MixedOutput final : DualSenseHidOutput {
         std::mutex mutex;
