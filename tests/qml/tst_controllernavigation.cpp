@@ -72,8 +72,10 @@ public:
 
 class ControllerNavigationTest : public QObject {
     Q_OBJECT
+public:
     enum class OptionsInput { WindowAction, Footer, Controller, LongPress, DesktopButton };
     Q_ENUM(OptionsInput)
+private:
     QTemporaryDir config;
     KeyWindow window;
     StreamingPreferences* prefs = nullptr;
