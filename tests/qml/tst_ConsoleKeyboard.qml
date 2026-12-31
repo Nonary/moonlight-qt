@@ -55,11 +55,13 @@ TestCase {
         tryCompare(keyboard, "opened", true)
         compare(keyboard.numeric, true)
         keyboard.draftText = "999"
-        keyboard.commit()
+        SdlGamepadKeyNavigation.triggerPressed(1)
         verify(keyboard.visible)
         compare(numeric.value, 100)
         keyboard.draftText = "123"
-        keyboard.commit()
+        SdlGamepadKeyNavigation.triggerPressed(-1)
+        verify(keyboard.visible)
+        SdlGamepadKeyNavigation.triggerPressed(1)
         tryCompare(keyboard, "visible", false)
         compare(numeric.value, 123)
     }

@@ -2,6 +2,7 @@
 
 #include "presentationclock.h"
 #include "compositionpresentpolicy.h"
+#include "pacer/vrr/scheduledhandoff.h"
 
 #include <d3d11_4.h>
 #include <dcomp.h>
@@ -40,18 +41,25 @@ public:
     ~D3D11CompositionPresenter();
     static bool runtimeSupported();
     static bool deviceSupported(ID3D11Device* device);
+    static bool windowSupported(HWND window, int adapterIndex, bool hdr);
+    static constexpr UINT DeviceFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT |
+                                        D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
     HRESULT initialize(ID3D11Device* device, HWND window, UINT width, UINT height,
-                       DXGI_FORMAT format, LUID adapter, UINT sourceId);
+                       DXGI_FORMAT format, LUID adapter, UINT sourceId,
+                       bool forceVSyncInterrupt = true);
     void reset();
     bool active() const { return m_Manager != nullptr; }
     HRESULT resize(UINT width, UINT height, DXGI_FORMAT format);
     HRESULT acquire(ID3D11RenderTargetView** view);
     void cancel() { m_Acquired = m_Buffers.size(); }
     HRESULT clearQueuedPresents();
+    HRESULT refreshDisplayedFrame(uint64_t priorId, uint64_t nextSlotUs, uint64_t periodUs,
+                                  uint64_t (*clockUs)(), uint64_t& refreshId);
     HRESULT setColorSpace(DXGI_COLOR_SPACE_TYPE colorSpace);
     HRESULT present(uint64_t& id);
     HRESULT present(uint64_t targetUs, uint64_t (*clockUs)(), uint64_t& id,
-                    PresentResult* result = nullptr);
+                    PresentResult* result = nullptr, Vrr13::ScheduledHandoff::Wait wait = {});
+    uint64_t previousDisplayTimeUs(uint64_t presentId, uint64_t (*clockUs)());
     bool pollDisplayedFrame(uint64_t (*clockUs)(), DisplayedFrame& frame);
     bool pollPresentStatus(PresentStatusFrame& frame);
     uint64_t composedFrames() const { return m_ComposedFrames; }
@@ -61,6 +69,7 @@ public:
     uint64_t skippedFrames() const { return m_SkippedFrames; }
     uint64_t canceledFrames() const { return m_CanceledFrames; }
     uint64_t droppedStatusFrames() const { return m_DroppedStatusFrames; }
+    uint64_t displayedGapRefreshes() const { return m_DisplayedGapRefreshes; }
     uint64_t retiringPresentId() const { return m_RetiringPresentId; }
     unsigned outstandingPresents() const { return m_Ownership.outstanding(); }
 
@@ -99,6 +108,9 @@ private:
     UINT m_SourceId = 0;
     uint64_t m_LastDisplayedId = 0;
     uint64_t m_LastObservedDisplayId = 0;
+    uint64_t m_LastObservedDisplayTime100ns = 0;
+    size_t m_LastContentBuffer = m_Buffers.size();
+    uint64_t m_LastContentId = 0, m_GapRefreshId = 0, m_DisplayedGapRefreshes = 0;
     uint64_t m_RetiringPresentId = 0;
     uint64_t m_ComposedFrames = 0;
     uint64_t m_IndependentFrames = 0;

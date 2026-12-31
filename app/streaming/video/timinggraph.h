@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "ffmpeg-renderers/pacer/vrr/presenttiming.h"
+
 // Observation-only, bounded history. Frame delivery never allocates or draws.
 // The owner supplies synchronization; snapshots/drawing happen off the pacer.
 namespace Overlay {
@@ -41,7 +43,7 @@ struct TimingGraphInput {
     // frame moves its final target. Zero timestamps mean unavailable.
     uint64_t sourceTimeUs = 0, networkReadyUs = 0, decoderOutputUs = 0, decoderReadyUs = 0;
     int64_t cadenceRetimingUs = 0;
-    bool sourceTimingValid = false;
+    bool sourceTimingValid = false, decoderReadyUpperBound = false, clientTimingHitch = false;
     uint32_t backend = 0;
     bool submitted = false, idValid = false, displayValid = false, discontinuity = false;
 };
@@ -67,7 +69,7 @@ struct TimingGraphPoint {
     bool refreshReferenceRecorded = false, refreshReferenceValid = false, refreshReferenceConflict = false;
     uint64_t sourceTimeUs = 0, networkReadyUs = 0, decoderOutputUs = 0, decoderReadyUs = 0;
     int64_t cadenceRetimingUs = 0;
-    bool sourceTimingValid = false;
+    bool sourceTimingValid = false, decoderReadyUpperBound = false, clientTimingHitch = false;
     uint32_t backend = 0;
     bool idValid = false, breakBefore = false;
 };
@@ -81,6 +83,11 @@ struct BufferHitchStats {
 struct TimingGraphSnapshot {
     TimingGraphPoints points;
     BufferHitchStats hitches;
+    bool intervalPolicy = false;
+    bool clientTimingValid = false;
+    double clientTimingPercent = 0;
+    uint64_t toleranceUs = 0, nowUs = 0;
+    Vrr13::PresentTiming::Stats present;
 };
 
 // Three aligned lanes of raw frame intervals: planned (target) cadence, client
@@ -94,6 +101,7 @@ struct TimingGraphLayout {
     static constexpr int Width = 800, Left = 76, RightMargin = 14;
     static constexpr int LaneTop = 32, LaneSpacing = 78, PlotOffset = 24, PlotHeight = 46;
     static constexpr int Height = LaneTop + (Lanes + 1) * LaneSpacing + 198;
+    static constexpr int DiagnosticsHeight = 40;
     static constexpr double RadiusUs = 2000.0;
     // Deviations this small are not noticeable at typical VRR rates; they are
     // drawn on the reference line so only noticeable disturbances stand out.
@@ -147,7 +155,12 @@ inline BufferGraphSample bufferGraphSample(const TimingGraphPoint& p)
     s.readyValid = p.decoderReadyUs != 0 && s.outputValid && p.decoderReadyUs >= p.decoderOutputUs;
     if (s.networkValid) s.networkUs = relative(p.networkReadyUs);
     if (s.outputValid) s.decoderOutputUs = relative(p.decoderOutputUs);
-    if (s.readyValid) s.decoderReadyUs = relative(p.decoderReadyUs);
+    if (s.readyValid) {
+        s.decoderReadyUs = relative(p.decoderReadyUs);
+        // Observing a signaled fence proves readiness by this time. If the
+        // check itself was late, the actual stage coverage is unknown.
+        if (p.decoderReadyUpperBound && s.decoderReadyUs > s.bufferLimitUs) s.readyValid = false;
+    }
     return s;
 }
 
@@ -206,7 +219,8 @@ public:
         const auto s = bufferGraphSample(p);
         if (!s.valid || !p.toleranceUs) return;
         if (!s.readyValid) {
-            if ((s.networkValid && s.networkUs > p.toleranceUs) ||
+            if ((p.decoderReadyUpperBound && p.decoderReadyUs) ||
+                (s.networkValid && s.networkUs > p.toleranceUs) ||
                 (s.outputValid && s.decoderOutputUs > p.toleranceUs)) ++stats.unknown;
             return;
         }
@@ -285,6 +299,8 @@ public:
             p.sourceTimingValid = in.sourceTimingValid;
             p.networkReadyUs = in.networkReadyUs; p.decoderOutputUs = in.decoderOutputUs;
             p.decoderReadyUs = in.decoderReadyUs;
+            p.decoderReadyUpperBound = in.decoderReadyUpperBound;
+            p.clientTimingHitch = in.clientTimingHitch && !m_Break;
             p.submissionId = in.submissionId; p.idValid = in.idValid;
             p.backend = in.backend; p.generation = m_Generation; p.breakBefore = m_Break;
             m_Hitches.record(p);

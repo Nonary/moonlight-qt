@@ -99,7 +99,14 @@ public:
     int maxLumaPixelsHEVC;
     int serverCodecModeSupport;
     // Optional paired-host /serverinfo extension; zero means unknown.
+    pyrowave::bandwidth::transport_t pyrowaveTransport;
     uint32_t pyrowaveHostLinkMbps = 0;
+    bool pyrowaveCalibrationSupported = false;
+    // Caller holds the computer lock while inspecting discovery state.
+    bool canCalibratePyroWave() const {
+        return state == CS_ONLINE && pairState == PS_PAIRED && currentGameId == 0 &&
+               (serverCodecModeSupport & SCM_PYROWAVE) && pyrowaveCalibrationSupported;
+    }
     // Compression is opt-in and requires an exact protocol version match.
     uint32_t pyrowaveCompressionVersion = 0;
     QString gpuModel;

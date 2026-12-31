@@ -338,7 +338,7 @@ bool PyroWaveDecoder::initialize(const Config& config, IPyroWaveSurfacePool* poo
 
     static_assert(sizeof(pyrowave_luid) == sizeof(luid), "LUID size mismatch");
     pyrowave_result result = pyrowave_create_device_by_compat(
-        0, 0, nullptr, nullptr, reinterpret_cast<const pyrowave_luid*>(luid), &impl->device);
+        0, 0, nullptr, nullptr, reinterpret_cast<const pyrowave_luid*>(luid), VK_QUEUE_GLOBAL_PRIORITY_MEDIUM, &impl->device);
     if (result != PYROWAVE_SUCCESS) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "PyroWave: no Vulkan device for the renderer's adapter: %s",

@@ -6,7 +6,9 @@
 class ComputerModel : public QAbstractListModel
 {
     Q_OBJECT
-    Q_PROPERTY(QVariantList onlineHosts READ onlineHosts NOTIFY onlineHostsChanged)
+    Q_PROPERTY(QVariantList calibrationHosts READ calibrationHosts NOTIFY calibrationHostsChanged)
+
+    Q_PROPERTY(QStringList hostsMissingCalibrationProtocol READ hostsMissingCalibrationProtocol NOTIFY calibrationHostsChanged)
 
     enum Roles
     {
@@ -48,12 +50,13 @@ public:
     Q_INVOKABLE int indexOfUuid(const QString& uuid) const;
     Q_INVOKABLE QString uuidAt(int computerIndex) const;
 
-    QVariantList onlineHosts() const;
+    QVariantList calibrationHosts() const;
+    QStringList hostsMissingCalibrationProtocol() const;
 
     Q_INVOKABLE Session* createSessionForCurrentGame(int computerIndex);
 
 signals:
-    void onlineHostsChanged();
+    void calibrationHostsChanged();
     void pairingCompleted(QVariant error);
     void connectionTestCompleted(int result, QString blockedPorts);
 

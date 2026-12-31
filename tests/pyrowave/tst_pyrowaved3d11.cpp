@@ -86,7 +86,7 @@ std::vector<uint8_t> encodeFrame(pyrowave_encoder encoder, Source& source, size_
 {
     auto input = source.buffer();
     pyrowave_rate_control rate = { budget };
-    if (pyrowave_encoder_encode_cpu_synchronous(encoder, &input, &rate) != PYROWAVE_SUCCESS) {
+    if (pyrowave_encoder_encode_cpu(encoder, &input, &rate) != PYROWAVE_SUCCESS) {
         return {};
     }
 

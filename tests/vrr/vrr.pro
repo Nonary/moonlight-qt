@@ -13,12 +13,16 @@ SUBDIRS += dxgipresent
 
 presentationclock.file = $$PWD/presentationclock.pro
 SUBDIRS += presentationclock
+captureclock.file = $$PWD/captureclock.pro
+SUBDIRS += captureclock
 tracemetrics.file = $$PWD/tracemetrics.pro
 SUBDIRS += tracemetrics
 compositionpresentpolicy.file = $$PWD/compositionpresentpolicy.pro
 SUBDIRS += compositionpresentpolicy
 
 win32 {
+    fsr.file = $$PWD/fsr.pro
+    SUBDIRS += fsr
     compositionprobe.file = $$PWD/compositionprobe.pro
     SUBDIRS += compositionprobe
 }
@@ -105,12 +109,17 @@ linux:packagesExist(wayland-client wayland-server) {
 
 phasetrajectory.file = $$PWD/phasetrajectory.pro
 SUBDIRS += phasetrajectory
+schedulednearrefresh.file = $$PWD/schedulednearrefresh.pro
+SUBDIRS += schedulednearrefresh
 inputgoalintegration.file = $$PWD/inputgoalintegration.pro
 SUBDIRS += inputgoalintegration
-# The adaptive-buffer regression gate. It was left out of this list, and stopped
-# compiling, when the goal-buffer policy was merged on 2026-10-29.
+# Synthetic buffer development gate and extended historical regression contracts.
+buffersim.file = $$PWD/buffersim.pro
 bufferregressions.file = $$PWD/bufferregressions.pro
-SUBDIRS += bufferregressions
+SUBDIRS += buffersim bufferregressions
+# Fixed-refresh presentation through the shared adaptive buffer.
+fixedrefresh.file = $$PWD/fixedrefresh.pro
+SUBDIRS += fixedrefresh
 
 performancestats.file = $$PWD/performancestats.pro
 SUBDIRS += performancestats

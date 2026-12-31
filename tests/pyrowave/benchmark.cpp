@@ -56,7 +56,7 @@ static Frame encode(pyrowave_encoder encoder, int w, int h, int pattern, int fra
     input.width=w; input.height=h; input.format=PYROWAVE_CPU_BUFFER_FORMAT_YUV444P;
     for(int p=0;p<3;++p) {input.data[p]=planes[p].data();input.row_stride_in_bytes[p]=w;input.plane_size_in_bytes[p]=planes[p].size();}
     pyrowave_rate_control rate={budget};
-    if(pyrowave_encoder_encode_cpu_synchronous(encoder,&input,&rate)!=PYROWAVE_SUCCESS)std::exit(5);
+    if(pyrowave_encoder_encode_cpu(encoder,&input,&rate)!=PYROWAVE_SUCCESS)std::exit(5);
     size_t count=0;
     if(pyrowave_encoder_compute_num_packets(encoder,1376,&count)!=PYROWAVE_SUCCESS)std::exit(6);
     std::vector<pyrowave_packet> packets(count);

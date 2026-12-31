@@ -77,6 +77,7 @@ private slots:
 signals:
     void computerLost();
     void appListStateChanged();
+    void artworkAvailable(int appId, const QUrl& image);
     void hostSleepAvailableChanged();
     void frameLimiterChanged();
     void hostSleepCompleted(QString error);

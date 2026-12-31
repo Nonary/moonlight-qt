@@ -1,3 +1,5 @@
+#include <QSignalSpy>
+#include "cli/commandlineparser.h"
 #include "settings/streamingpreferences.h"
 #include <QSettings>
 #include <QTemporaryDir>
@@ -33,6 +35,85 @@ private slots:
         QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, directory.path());
     }
     void init() { QSettings().clear(); }
+    void benqGr10RestartIsOptIn()
+    {
+        auto* prefs = StreamingPreferences::get();
+        QVERIFY(!prefs->benqGr10VrrRestart());
+        QSignalSpy changed(prefs, &StreamingPreferences::benqGr10VrrRestartChanged);
+        prefs->setBenqGr10VrrRestart(true);
+        prefs->save();
+        prefs->reload();
+        QVERIFY(prefs->benqGr10VrrRestart());
+        prefs->setBenqGr10VrrRestart(true);
+        QCOMPARE(changed.count(), 1);
+        prefs->setBenqGr10VrrRestart(false);
+        QVERIFY(!QSettings().value("benqgr10vrrrestart").toBool());
+        QCOMPARE(changed.count(), 2);
+    }
+
+    void fsrJudderRepairIsIndependent()
+    {
+        auto* prefs = StreamingPreferences::get();
+        prefs->reload();
+        QVERIFY(!prefs->fsrJudderRepair);
+        prefs->fsrJudderRepair = true;
+        prefs->smoothVrrFrameTiming = false;
+        prefs->save();
+        prefs->reload();
+        QVERIFY(prefs->fsrJudderRepair);
+        QVERIFY(!prefs->smoothVrrFrameTiming);
+    }
+
+    void framePacingMigration()
+    {
+        auto* prefs = StreamingPreferences::get();
+        prefs->reload();
+        QVERIFY(prefs->smoothVrrFrameTiming);
+        QSettings().setValue("framepacing", false);
+        prefs->reload();
+        QVERIFY(!prefs->smoothVrrFrameTiming);
+        prefs->smoothVrrFrameTiming = true;
+        prefs->save();
+        prefs->reload();
+        QVERIFY(prefs->smoothVrrFrameTiming);
+    }
+    void streamCommandLineOverrides()
+    {
+        auto* prefs = StreamingPreferences::get();
+        prefs->reload();
+        StreamCommandLineParser parser;
+        const QStringList command{"moonlight", "stream", "host", "game"};
+        parser.parse(command + QStringList{"--allow-tearing", "--vsync", "--no-frame-pacing",
+            "--vrr-smooth-frame-timing", "--vrr", "--fps", "120"}, prefs);
+        QVERIFY(!prefs->enableVsync);
+        QVERIFY(!prefs->smoothVrrFrameTiming);
+        QVERIFY(prefs->enableVrr);
+        QCOMPARE(prefs->resolvePresetFps(prefs->fps, 120), 120);
+        parser.parse(command + QStringList{"--no-allow-tearing", "--no-vsync", "--frame-pacing"}, prefs);
+        QVERIFY(prefs->enableVsync);
+        QVERIFY(prefs->smoothVrrFrameTiming);
+        prefs->reload();
+        QVERIFY(!prefs->customFps);
+        QVERIFY(!prefs->enableVrr);
+    }
+    void maximumPresetFollowsDisplay()
+    {
+        auto* prefs = StreamingPreferences::get();
+        prefs->reload();
+        prefs->fps = 120;
+        prefs->fpsPreset = StreamingPreferences::MaximumFpsPreset;
+        prefs->enableVrr = true;
+        prefs->save();
+        prefs->reload();
+        QCOMPARE(prefs->resolvePresetFps(120, 120), 116);
+        QCOMPARE(prefs->resolvePresetFps(120, 144), 138);
+        QCOMPARE(prefs->fpsAfterVrrToggle(144, false), 144);
+        prefs->fpsPreset = StreamingPreferences::ExplicitFpsPreset;
+        QCOMPARE(prefs->resolvePresetFps(120, 120), 120);
+        prefs->fpsPreset = StreamingPreferences::LegacyFpsPreset;
+        prefs->customFps = true;
+        QCOMPARE(prefs->resolvePresetFps(120, 120), 120);
+    }
     void retiredDxgiWaitablePreference()
     {
         auto* prefs = StreamingPreferences::get();
@@ -47,11 +128,25 @@ private slots:
             QCOMPARE(prefs->rendererSelection, renderer);
         }
     }
+    void retiredAbsorbMicrostutterPreference()
+    {
+        auto* prefs = StreamingPreferences::get();
+        for (bool reduceJudder : {false, true}) {
+            QSettings().setValue("smoothvrrframetiming", reduceJudder);
+            QSettings().setValue("absorbvrrmicrostutter", true);
+            prefs->reload();
+            QCOMPARE(prefs->smoothVrrFrameTiming, reduceJudder);
+            QVERIFY(!QSettings().contains("absorbvrrmicrostutter"));
+            prefs->save();
+            QVERIFY(!QSettings().contains("absorbvrrmicrostutter"));
+            QCOMPARE(QSettings().value("smoothvrrframetiming").toBool(), reduceJudder);
+        }
+    }
     void migration()
     {
         auto* prefs = StreamingPreferences::get();
         prefs->reload();
-        QCOMPARE(prefs->vrrBufferPerMille(), 1000);
+        QCOMPARE(prefs->vrrBufferPerMille(), 2000);
         QCOMPARE(prefs->vrrTargetHundredths(), 9950);
         QCOMPARE(prefs->vrrHistorySeconds(), 120);
         QCOMPARE(prefs->vrrToleranceUs(), 500);
@@ -71,12 +166,12 @@ private slots:
         prefs->reload();
         for (int mode : {0, 1, 2}) {
             prefs->applyVrrPreset(mode);
-            QCOMPARE(prefs->vrrTargetHundredths(), mode == 2 ? 9900 : mode == 1 ? 9950 : 9995);
-            QCOMPARE(prefs->vrrToleranceUs(), 500);
+            QCOMPARE(prefs->vrrTargetHundredths(), mode == 2 ? 9900 : mode == 1 ? 9950 : 9999);
+            QCOMPARE(prefs->vrrToleranceUs(), mode == 0 ? 200 : 500);
             prefs->save();
             prefs->reload();
-            QCOMPARE(prefs->vrrTargetHundredths(), mode == 2 ? 9900 : mode == 1 ? 9950 : 9995);
-            QCOMPARE(prefs->vrrToleranceUs(), 500);
+            QCOMPARE(prefs->vrrTargetHundredths(), mode == 2 ? 9900 : mode == 1 ? 9950 : 9999);
+            QCOMPARE(prefs->vrrToleranceUs(), mode == 0 ? 200 : 500);
         }
     }
     void oldSavedPresetsMigrateOnce()
@@ -100,7 +195,7 @@ private slots:
             QCOMPARE(prefs->vrrHistorySeconds(), expected.historySeconds);
             QCOMPARE(prefs->vrrToleranceUs(), expected.toleranceUs);
             QCOMPARE(QSettings().value("vrrtargethundredths").toInt(), expected.targetHundredths);
-            QCOMPARE(QSettings().value("vrrtimingpresetrevision").toInt(), 4);
+            QCOMPARE(QSettings().value("vrrtimingpresetrevision").toInt(), 5);
 
             // Explicitly choosing the former target after migration is custom.
             prefs->setVrrTargetHundredths(oldPreset.targetHundredths);
@@ -168,7 +263,7 @@ private slots:
         prefs->applyVrrPreset(2);
         prefs->save();
         prefs->reload();
-        QCOMPARE(prefs->vrrBufferPerMille(), 500);
+        QCOMPARE(prefs->vrrBufferPerMille(), 1000);
         QCOMPARE(prefs->vrrTargetHundredths(), 9900);
         QCOMPARE(prefs->vrrHistorySeconds(), 60);
         QCOMPARE(prefs->vrrToleranceUs(), 500);
@@ -195,7 +290,7 @@ private slots:
     {
         auto* prefs = StreamingPreferences::get();
         prefs->applyVrrPreset(0);
-        QCOMPARE(prefs->vrrToleranceUs(), 500);
+        QCOMPARE(prefs->vrrToleranceUs(), 200);
         prefs->setVrrToleranceUs(250);
         prefs->save();
         prefs->reload();
@@ -203,7 +298,7 @@ private slots:
         prefs->applyVrrPreset(0);
         prefs->save();
         prefs->reload();
-        QCOMPARE(prefs->vrrToleranceUs(), 500);
+        QCOMPARE(prefs->vrrToleranceUs(), 200);
     }
     void invalidSavedValues()
     {
@@ -217,12 +312,12 @@ private slots:
         QCOMPARE(prefs->vrrBufferPerMille(), 250);
         QCOMPARE(prefs->vrrTargetHundredths(), 9999);
         QCOMPARE(prefs->vrrHistorySeconds(), 120);
-        QCOMPARE(prefs->vrrToleranceUs(), 1500);
+        QCOMPARE(prefs->vrrToleranceUs(), 1600);
         prefs->setVrrToleranceUs(-1);
         prefs->setVrrTargetHundredths(12);
         prefs->setVrrHistorySeconds(99999);
         prefs->setVrrBufferPerMille(99999);
-        QCOMPARE(prefs->vrrToleranceUs(), 250);
+        QCOMPARE(prefs->vrrToleranceUs(), 200);
         QCOMPARE(prefs->vrrTargetHundredths(), 9000);
         QCOMPARE(prefs->vrrHistorySeconds(), 300);
         QCOMPARE(prefs->vrrBufferPerMille(), 4000);

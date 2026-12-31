@@ -1,6 +1,9 @@
 #pragma once
 
 #include "renderer.h"
+#ifdef HAS_WAYLAND
+#include "waylandfeedback/wayland.h"
+#endif
 
 #define SDL_USE_BUILTIN_OPENGL_DEFINITIONS 1
 #include <SDL_egl.h>
@@ -16,6 +19,7 @@ public:
     virtual void waitToRender() override;
     virtual void prepareToRender() override;
     virtual void renderFrame(AVFrame* frame) override;
+    void renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer) override;
     virtual bool testRenderFrame(AVFrame* frame) override;
     virtual void notifyOverlayUpdated(Overlay::OverlayType) override;
     virtual bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO) override;
@@ -23,6 +27,9 @@ public:
     virtual AVPixelFormat getPreferredPixelFormat(int videoFormat) override;
 
 private:
+#ifdef HAS_WAYLAND
+    Vrr13::WaylandFeedback m_CaptureFeedback;
+#endif
 
     void renderOverlay(Overlay::OverlayType type, int viewportWidth, int viewportHeight);
     unsigned compileShader(const char* vertexShaderSrc, const char* fragmentShaderSrc);

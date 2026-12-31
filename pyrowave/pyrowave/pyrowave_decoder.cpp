@@ -33,6 +33,8 @@ struct Decoder::Impl final : public WaveletBuffers
 
 	std::vector<uint32_t> dequant_offset_buffer_cpu;
 	std::vector<uint32_t> payload_data_cpu;
+	uint32_t previous_lowpass_mask = 0;
+	uint32_t lowpass_mask = 0;
 	int decoded_blocks = 0;
 	int total_blocks_in_sequence = 0;
 	uint32_t last_seq = UINT32_MAX;
@@ -337,6 +339,26 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd)
 		                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 	}
 
+	// Skipping different planes on alternating frames makes GPU completion
+	// alternate, which can lose updates at a fixed-refresh Mailbox compositor.
+	// Use the fast path once consecutive frames agree on the empty planes.
+	uint32_t empty_mask = 0;
+	if (chroma == ChromaSubsampling::Chroma444 && !fragment_path)
+	{
+		for (int component = 0; component < NumComponents; component++)
+		{
+			const auto &first = block_meta[component][0][1];
+			const auto &last = block_meta[component][0][3];
+			const auto begin = dequant_offset_buffer_cpu.cbegin();
+			if (std::all_of(begin + first.block_offset_32x32,
+			                begin + last.block_offset_32x32 + last.block_count_32x32,
+			                [](uint32_t offset) { return offset == UINT32_MAX; }))
+				empty_mask |= 1u << component;
+		}
+	}
+	lowpass_mask = empty_mask == previous_lowpass_mask ? empty_mask : 0;
+	previous_lowpass_mask = empty_mask;
+
 	// De-quantize
 	for (int level = 0; level < DecompositionLevels; level++)
 	{
@@ -344,6 +366,9 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd)
 		{
 			// Ignore top-level CbCr when doing 420 subsampling.
 			if (level == 0 && component != 0 && chroma == ChromaSubsampling::Chroma420)
+				continue;
+
+			if (level == 0 && (lowpass_mask & (1u << component)))
 				continue;
 
 			char label[128];
@@ -733,12 +758,14 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 		push.inv_resolution.x = 1.0f / float(push.resolution.x);
 		push.inv_resolution.y = 1.0f / float(push.resolution.y);
 		cmd.push_constants(&push, 0, sizeof(push));
-		cmd.set_specialization_constant_mask(1);
+		cmd.set_specialization_constant_mask(input_level == 0 && chroma == ChromaSubsampling::Chroma444 ? 7 : 3);
 		cmd.set_specialization_constant(0, false);
+		cmd.set_specialization_constant(1, 1.0f);
 
 		if (input_level == 0)
 		{
 			cmd.set_specialization_constant(0, true);
+			cmd.set_specialization_constant(1, views.range_scale);
 			if (chroma == ChromaSubsampling::Chroma444)
 			{
 				for (int c = 0; c < NumComponents; c++)
@@ -746,6 +773,7 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 					char label[64];
 					snprintf(label, sizeof(label), "iDWT final, component %u", c);
 					cmd.begin_region(label);
+					cmd.set_specialization_constant(2, bool(lowpass_mask & (1u << c)));
 					cmd.set_storage_texture(0, 1, *views.planes[c]);
 					cmd.set_texture(0, 0, *component_layer_views[c][input_level], *mirror_repeat_sampler);
 					cmd.dispatch((push.resolution.x + 15) / 16, (push.resolution.y + 15) / 16, 1);
@@ -771,6 +799,7 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 				{
 					cmd.set_storage_texture(0, 1, *views.planes[c]);
 					cmd.set_specialization_constant(0, true);
+					cmd.set_specialization_constant(1, views.range_scale);
 				}
 				else
 					cmd.set_storage_texture(0, 1, *component_ll_views[c][input_level - 1]);

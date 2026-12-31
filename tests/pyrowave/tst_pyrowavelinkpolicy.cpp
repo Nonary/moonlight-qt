@@ -249,7 +249,7 @@ int main() {
 
     using namespace pyrowave::bandwidth;
     // Budget inversion for all supported packet sizes, FEC settings and FPS.
-    for (int packet : {256, 1024, 1392}) for (int fec : {0, 20, 50, 100})
+    for (int packet : {256, 1024, 1392}) for (int fec : {0, 20, 50, 100, 101, 255})
         for (int fps : {30, 60, 120, 240}) for (int image : {5000, 100000, 765000, 2000000}) {
             transport_t t {packet, fec, 2, 0};
             const auto wire = total_kbps(image, fps, t);
@@ -261,6 +261,20 @@ int main() {
     CHECK(image_kbps(765000, 120, t) < 700000);
 
     namespace C = PyroWaveCalibration;
+    for (int fec : {0, 20, 101, 255}) {
+        const transport_t transport {1392, fec, 2};
+        for (int fps : {60, 116, 120, 480}) {
+            const int image = pyroWaveRecommendedImageKbps(1920, 1080, fps, false, false);
+            const int wire = C::defaultWireKbps(1920, 1080, fps, false, false, transport);
+            CHECK(wire == (std::min)(maximumKbps, C::wireKbps(image, fps, transport)));
+            if (C::wireKbps(image, fps, transport) > maximumKbps)
+                CHECK(C::imageCapacity(wire, fps, transport) < image);
+            else
+                CHECK(C::imageCapacity(wire, fps, transport) >= image);
+            CHECK(C::imageCapacity(wire - 5000, fps, transport) < image);
+        }
+    }
+    CHECK(C::defaultWireKbps(3840, 2160, 9999, true, true) == maximumKbps);
     CHECK(C::imageTarget(C::Minimum, 765000, 2000000) == 380000);
     CHECK(C::imageTarget(C::Recommended, 765000, 2000000) == 765000);
     CHECK(C::imageTarget(C::Recommended, 765000, 500000) == 500000);
@@ -303,7 +317,7 @@ int main() {
     }
     // Moderate's 60% allowance includes FEC and headers rather than adding
     // overhead after spending 60% on the image.
-    for (int packet : {256, 1024, 1392}) for (int fec : {0, 20, 50, 100})
+    for (int packet : {256, 1024, 1392}) for (int fec : {0, 20, 50, 100, 101, 255})
         for (int fps : {30, 60, 120, 240}) for (int wire : {5000, 500000, 950000, 3000000}) {
             transport_t transport {packet, fec, 2, 0};
             const int budget = C::wireTarget(C::Moderate, wire);

@@ -6,6 +6,7 @@
 #include <cassert>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <thread>
 #include <string>
 #include <vector>
@@ -22,6 +23,7 @@ extern "C" uint64_t LiGetMicroseconds()
 struct Server {
     wl_display* display = wl_display_create();
     std::vector<wl_resource*> pending;
+    std::vector<wl_resource*> frameCallbacks;
     std::atomic<bool> discard{false};
     std::atomic<unsigned> commits{0};
     std::atomic<uint32_t> clock{CLOCK_MONOTONIC};
@@ -29,6 +31,11 @@ struct Server {
     static void commit(wl_client*, wl_resource* surface) {
         auto& s = *static_cast<Server*>(wl_resource_get_user_data(surface));
         ++s.commits;
+        for (auto* callback : s.frameCallbacks) {
+            wl_callback_send_done(callback, unsigned(s.commits));
+            wl_resource_destroy(callback);
+        }
+        s.frameCallbacks.clear();
         const uint64_t ns = (LiGetMicroseconds() - 1000) * 1000;
         for (auto* r : s.pending) {
             if (s.discard) wl_resource_post_event(r, 2); // discarded
@@ -44,6 +51,10 @@ struct Server {
         static const struct wl_surface_interface impl = [] {
             struct wl_surface_interface v{};
             v.destroy = destroy;
+            v.frame = [](wl_client* c, wl_resource* surface, uint32_t id) {
+                auto& s = *static_cast<Server*>(wl_resource_get_user_data(surface));
+                s.frameCallbacks.push_back(wl_resource_create(c, &wl_callback_interface, 1, id));
+            };
             v.commit = commit;
             return v;
         }();
@@ -117,11 +128,21 @@ int main()
             assert(false && "feedback never arrived");
             return result;
         };
-        collector.request(41);
+        collector.request(41, true);
+        uint64_t paintedId;
+        Vrr13::Ns paintObserved;
         Vrr13::Feedback result;
         assert(!collector.poll(result) && server.commits == 0);
+        assert(!collector.pollPainted(paintedId, paintObserved));
         wl_surface_commit(surface);
+        assert(wl_display_flush(display) >= 0);
+        const auto beforeWait = LiGetMicroseconds();
+        assert(collector.waitForEvents(1000000));
+        assert(LiGetMicroseconds() - beforeWait < 1000000);
         result = receive();
+        assert(collector.pollPainted(paintedId, paintObserved) && paintedId == 41);
+        assert(paintObserved > 0 && paintObserved <= result.observed);
+        assert(!collector.pollPainted(paintedId, paintObserved));
         assert(result.id == 41 && result.outcome == Vrr13::Outcome::Presented);
         assert(result.refresh == 0 && result.presented <= result.observed);
         assert(result.observed - result.presented < 100000000);
@@ -132,15 +153,44 @@ int main()
         result = receive();
         assert(result.id == 42 && result.outcome == Vrr13::Outcome::Discarded);
         server.discard = false;
-        collector.request(43);
+        collector.request(43, true);
         collector.clear();
         wl_surface_commit(surface);
         assert(wl_display_roundtrip(display) >= 0);
         assert(!collector.poll(result));
+        assert(!collector.pollPainted(paintedId, paintObserved));
         collector.request(44);
         wl_surface_commit(surface);
         result = receive();
         assert(result.id == 44 && result.outcome == Vrr13::Outcome::Presented);
+        // Exercise the buffered SDL/EGL adapter with a real private surface
+        // commit. A rejected swap must not inherit a later presentation.
+        VrrPresentFeedback captured;
+        const std::function<void(const VrrPresentFeedback&)> observe =
+            [&](const VrrPresentFeedback& feedback) { captured = feedback; };
+        Vrr13::WaylandFeedback noProtocol;
+        noProtocol.swapWithFeedback([] {}, observe);
+        assert(captured.presented && captured.submissionTimeValid && !captured.latchSampleValid &&
+               captured.nativeBackend == VrrNativePresentationBackend::BufferedRenderer);
+        auto swap = [&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            wl_surface_commit(surface);
+            assert(wl_display_roundtrip(display) >= 0);
+        };
+        collector.swapWithFeedback(swap, observe);
+        assert(captured.presented && captured.submissionIdValid && captured.latchSampleValid);
+        assert(captured.latchTimeKind == Vrr13::PresentationTimeKind::DisplayEvent);
+        assert(captured.latchSubmissionId == captured.submissionId &&
+               captured.latchTimeUs >= captured.submissionTimeUs);
+        server.discard = true;
+        collector.swapWithFeedback(swap, observe);
+        assert(captured.presented && !captured.latchSampleValid);
+        assert(captured.captureDiscardThroughId == captured.submissionId);
+        server.discard = false;
+        collector.swapWithFeedback([] { SDL_SetError("test swap failure"); }, observe);
+        assert(!captured.presented && captured.captureTimingDiscontinuity);
+        collector.swapWithFeedback(swap, observe);
+        assert(captured.latchSampleValid && captured.latchSubmissionId == captured.submissionId);
         // Hidden surfaces must not accumulate unbounded protocol objects.
         for (uint64_t id = 100; id <= 132; ++id) collector.request(id);
         assert(collector.poll(result) && result.id == 100 &&

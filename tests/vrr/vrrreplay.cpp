@@ -48,6 +48,7 @@ constexpr uint64_t kNativeBackendDxgi = 1;
 constexpr uint64_t kNativeBackendVulkan = 2;
 constexpr uint64_t kNativeBackendComposition = 3;
 constexpr uint64_t kNativeBackendMetal = 4;
+constexpr uint64_t kBufferedRenderer = 5;
 constexpr uint64_t kSdlWindowFullscreenDesktop = 0x00001001ULL;
 constexpr uint64_t kDisplayConfigPathActive = 0x00000001ULL;
 constexpr uint64_t kDisplayConfigPathBoostRefreshRate = 0x00000010ULL;
@@ -1765,6 +1766,11 @@ struct Metrics {
     Vrr13::InputGoalBuffer::Stats simulatedInputPercentile;
     double simulatedInputBufferSumUs = 0;
     uint64_t simulatedInputBufferRows = 0;
+    uint64_t forecastGrowths = 0;
+    uint64_t lastPacingSampleUs = 0;
+    uint64_t qualifiedPacingUs = 0, pacingAtGoalUs = 0;
+    double closingPacingPercent = 0;
+    bool previousPacingQualified = false;
 
     uint64_t delivered = 0;
     uint64_t preparedAheadFrames = 0;
@@ -5717,6 +5723,13 @@ QJsonObject summaryObject(const Metrics& metrics, qint64 elapsedMs,
 
     QJsonObject simulation;
     simulation["model"] = kReplayModel;
+    if (metrics.lastPacingSampleUs) {
+        simulation["pacing_score"] = QJsonObject{
+            {"closing_percent", metrics.closingPacingPercent},
+            {"qualified_us", qint64(metrics.qualifiedPacingUs)},
+            {"at_goal_us", qint64(metrics.pacingAtGoalUs)},
+            {"forecast_growths", qint64(metrics.forecastGrowths)}};
+    }
     QJsonObject smoothnessFeedback;
     const auto& feedback = metrics.lastFeedbackDecision;
     smoothnessFeedback["protection_us"] = double(feedback.smoothnessProtectionUs);
@@ -10005,11 +10018,12 @@ int main(int argc, char* argv[])
             disposition == "presented" ||
             disposition == "output_dropped";
         if (metrics.nativeOutcomeTelemetryAvailable) {
+            const bool bufferedHandoff = nativeBackendDeclared && nativeBackend == kBufferedRenderer;
             const bool nativeBackendKnown =
                 nativeBackend == kNativeBackendDxgi ||
                 nativeBackend == kNativeBackendVulkan ||
                 nativeBackend == kNativeBackendComposition ||
-                nativeBackend == kNativeBackendMetal;
+                nativeBackend == kNativeBackendMetal || bufferedHandoff;
             const bool nativeDxgiPresentAttempt =
                 nativeBackendDeclared &&
                 nativeBackend == kNativeBackendDxgi;
@@ -10031,7 +10045,7 @@ int main(int argc, char* argv[])
             metrics.normalPresentAttemptRows +=
                 normalPresentAttempt ? 1 : 0;
             metrics.nativePresentAttemptRows +=
-                nativeBackendDeclared ? 1 : 0;
+                nativeBackendDeclared && !bufferedHandoff ? 1 : 0;
             metrics.nativeDxgiPresentAttemptRows +=
                 nativeDxgiPresentAttempt ? 1 : 0;
             metrics.nativeVulkanPresentAttemptRows +=
@@ -10062,7 +10076,7 @@ int main(int argc, char* argv[])
             metrics.presentedFrameStatsQueryResultValidRows +=
                 presented && frameStatsQueryResultDeclared ? 1 : 0;
             bool nativeOutcomeRelationshipValid =
-                nativeBackendDeclared == nativePresentResultDeclared &&
+                (nativeBackendDeclared && !bufferedHandoff) == nativePresentResultDeclared &&
                 (!nativeBackendDeclared || nativeBackendKnown) &&
                 (!nativePresentResultDeclared ||
                  nativePresentationAccepted == presented);
@@ -10121,7 +10135,8 @@ int main(int argc, char* argv[])
             else {
                 nativeOutcomeRelationshipValid =
                     nativeOutcomeRelationshipValid &&
-                    !presented &&
+                    (bufferedHandoff ? normalPresentAttempt && presented && !cancelled : !presented) &&
+                    !nativePresentParametersDeclared &&
                     !submissionIdValid &&
                     !latchSampleValid &&
                     !submissionIdQueryResultDeclared &&
@@ -11932,8 +11947,13 @@ int main(int argc, char* argv[])
             QJsonObject capturedControllerSnapshot;
             for (const QString& path : vrrReplayParameterNames()) {
                 if (!path.startsWith("controller.")) continue;
+                const QString name = path.section('.', 1, 1);
                 const auto column = columns.capturedParameterColumns.find(path);
                 if (column == columns.capturedParameterColumns.end()) {
+                    if (vrrCaptureDefaultsControllerFieldToZero(name)) {
+                        capturedControllerSnapshot.insert(name, 0);
+                        continue;
+                    }
                     std::fprintf(stderr, "Schema 6 trace is missing captured controller parameter: %s\n", qPrintable(path));
                     return 1;
                 }
@@ -11943,7 +11963,7 @@ int main(int argc, char* argv[])
                     std::fprintf(stderr, "Schema 6 trace has an inexact captured controller parameter: %s\n", qPrintable(path));
                     return 1;
                 }
-                capturedControllerSnapshot.insert(path.section('.', 1, 1), static_cast<double>(capturedValue));
+                capturedControllerSnapshot.insert(name, static_cast<double>(capturedValue));
             }
             if (!applyVrrReplayControllerSnapshot(capturedControllerSnapshot, capturedParameters, error)) {
                 std::fprintf(stderr, "Schema 6 trace has invalid captured parameters: %s\n", qPrintable(error));
@@ -11956,6 +11976,7 @@ int main(int argc, char* argv[])
             serializedStartSeedUs = capturedParameters.playoutDelayStartSeedUs;
             if (parser.isSet(restoredStartSeedOption)) {
                 capturedParameters.playoutDelayStartSeedUs = restoredStartSeedUs;
+                capturedParameters.playoutDelayStartSeedValid = capturedParameters.playoutVrr18IntervalFeedback >= Vrr18ZeroReserve;
                 std::fprintf(stderr,
                     "Startup input reconstructed explicitly: serialized start-delay seed=%llu us, restored=%llu us; original decision audits remain active\n",
                     (unsigned long long)serializedStartSeedUs,
@@ -11968,8 +11989,6 @@ int main(int argc, char* argv[])
             }
             capturedConfig.latencyMode = int(unsignedField(fields, latencyModeColumn));
             capturedConfig.smoothFrameTiming = capturedParameters.playoutSmoothingGainPerMille != 0;
-            capturedConfig.absorbMicrostutter =
-                capturedConfig.smoothFrameTiming && capturedParameters.smoothingMode == 7;
             if (capturedParameters.playoutIntervalToleranceUs != 0) {
                 // The explicit tolerance identifies customizable sessions. Replay
                 // their actual values rather than guessing the last preset name.
@@ -11980,6 +11999,7 @@ int main(int argc, char* argv[])
                     int(capturedParameters.playoutIntervalToleranceUs)
                 };
             }
+            capturedConfig.presentAtSourceDeadline = !capturedParameters.enforceScanoutSpacing();
             simulatedConfig = vrrProductionSessionConfig(capturedConfig);
             if (parser.isSet(displayOption)) {
                 simulatedConfig.displayRefreshHz = displayOverrideHz;
@@ -12003,6 +12023,7 @@ int main(int argc, char* argv[])
                 // The start seed came from this machine's cache, not policy.
                 scenario.controller.playoutDelayStartSeedUs =
                     capturedParameters.playoutDelayStartSeedUs;
+                scenario.controller.playoutDelayStartSeedValid = capturedParameters.playoutDelayStartSeedValid;
                 if (scenario.controllerFromSession &&
                         !scenario.controllerOverrides.isEmpty()) {
                     QString overrideError;
@@ -13338,10 +13359,22 @@ int main(int argc, char* argv[])
             simulatedController->rebase();
             ++metrics.capturedRebaseEventsReplayed;
         }
-        const VrrTimingDecision referenceDecision =
-            referenceController->schedule(frame, decisionUs);
-        const VrrTimingDecision simulatedDecision =
-            simulatedController->schedule(frame, simulatedDecisionUs);
+        const auto previousDisplayUs = traceContains("previous_display_us") ?
+            optionalUnsignedField(fields, traceColumn("previous_display_us")) : 0;
+        VrrTimingDecision referenceDecision =
+            referenceController->schedule(frame, decisionUs, previousDisplayUs);
+        VrrTimingDecision simulatedDecision =
+            simulatedController->schedule(frame, simulatedDecisionUs, previousDisplayUs);
+        // Replay the admitted repair proposal as input. Older traces lack it.
+        if (traceContains("fsr_period_us")) {
+            const auto period = optionalUnsignedField(fields, traceColumn("fsr_period_us"));
+            const auto target = optionalUnsignedField(fields, traceColumn("fsr_target_us"));
+            if (period || target) {
+                if (!referenceController->applyJudderSlot(referenceDecision, decisionUs, target, period))
+                    ++metrics.invalidControllerLifecycleRows;
+                simulatedController->applyJudderSlot(simulatedDecision, simulatedDecisionUs, target, period);
+            }
+        }
         if (traceContains("trajectory_resync_dropped")) {
             const bool resyncDrop=optionalUnsignedField(fields,traceColumn("trajectory_resync_dropped"))!=0;
             const bool resyncDeferred=optionalUnsignedField(fields,traceColumn("trajectory_resync_deferred"))!=0;
@@ -13936,6 +13969,7 @@ int main(int argc, char* argv[])
                             fields, columns.displayPeriodUs)) :
                     0;
             derivedSpacingGuardFeedbackUs =
+                referenceController->parameters().enforceScanoutSpacing() &&
                 spacingHadPriorSubmission &&
                     recordedSpacingRecheckUs < minimumUntornUs ?
                 minimumUntornUs - recordedSpacingRecheckUs : 0;
@@ -14102,7 +14136,7 @@ int main(int argc, char* argv[])
             const VrrSpacingLifecycleTimingAudit spacingTimingAudit =
                 evaluateVrrSpacingLifecycleTiming(
                     normalPresentationLifecycle,
-                    spacingHadPriorSubmission,
+                    spacingHadPriorSubmission && referenceController->parameters().enforceScanoutSpacing(),
                     spacingPriorSubmissionUs,
                     unsignedField(fields, columns.displayPeriodUs),
                     recordedTargetUs,
@@ -14272,6 +14306,11 @@ int main(int argc, char* argv[])
                     deviceRemovalSentinelAllowed) ? 0 : 1;
         }
         if (gpuReadyWaitOperationObserved) {
+            // Scheduled Composition can verify the render fence after the
+            // native call. Historical deferred waits completed before it.
+            const uint64_t compositionEnqueueEndUs =
+                nativeScheduledLifecycle && nativeBackendDeclared &&
+                nativeBackend == kNativeBackendComposition ? nativePresentEndUs : 0;
             bool gpuReadyOrderValid =
                 gpuReadyWaitStartUs != 0 &&
                 gpuReadyTimeUs >= gpuReadyWaitStartUs &&
@@ -14288,7 +14327,8 @@ int main(int argc, char* argv[])
                          nativePresentTimingDeclared &&
                              metrics.presentTimingIntegrityTelemetryAvailable &&
                              nativePresentStartUs != 0,
-                         nativePresentStartUs) :
+                         nativePresentStartUs,
+                         compositionEnqueueEndUs) :
                      gpuReadyTimeUs <= recordedPreparationEndUs);
             if (metrics.gpuReadyBoundsTelemetryAvailable &&
                     !gpuReadyNativeCompletion) {
@@ -15272,7 +15312,22 @@ int main(int argc, char* argv[])
             auditBufferUpdate();
         }
         {
-            const auto input = simulatedController->intervalStats().inputPercentile;
+            const auto stats = simulatedController->intervalStats();
+            const auto now = stats.update.atUs;
+            if (now && stats.evaluatedUs && now != metrics.lastPacingSampleUs) {
+                if (stats.averageValid && metrics.previousPacingQualified &&
+                        now > metrics.lastPacingSampleUs && now - metrics.lastPacingSampleUs < 1000000) {
+                    const auto elapsed = now - metrics.lastPacingSampleUs;
+                    metrics.qualifiedPacingUs += elapsed;
+                    if (metrics.closingPacingPercent >= scenario.controller.playoutOnTimeTargetPerMillion / 10000.0)
+                        metrics.pacingAtGoalUs += elapsed;
+                }
+                metrics.forecastGrowths += stats.update.action == Vrr13::IntervalBuffer::Action::ForecastGrow;
+                metrics.lastPacingSampleUs = now;
+                metrics.closingPacingPercent = stats.qualityPercent();
+                metrics.previousPacingQualified = stats.averageValid;
+            }
+            const auto input = stats.inputPercentile;
             metrics.simulatedInputPercentile = input;
             if (input.initialized) {
                 metrics.simulatedInputBufferSumUs += double(input.currentUs);

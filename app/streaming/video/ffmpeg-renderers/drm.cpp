@@ -1888,6 +1888,11 @@ bool DrmRenderer::drmFormatMatchesVideoFormat(uint32_t drmFormat, int videoForma
 
 void DrmRenderer::renderFrame(AVFrame* frame)
 {
+    renderFrameWithCaptureTiming(frame, {});
+}
+
+void DrmRenderer::renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer)
+{
     SDL_assert(m_OutputRect.w > 0 && m_OutputRect.h > 0);
 
     // Register a frame buffer object for this frame
@@ -1958,10 +1963,12 @@ void DrmRenderer::renderFrame(AVFrame* frame)
     // NB2: Pacer references the AVFrame (which also references the AVBuffers backing the frame
     // and the opaque_ref which may store our DRM-PRIME mapping) for frames backed by DMA-BUFs in
     // order to keep those from being reused by the decoder while they're still being scanned out.
-    m_PropSetter.flipPlane(m_VideoPlane, fbId, 0);
+    const auto startUs = observer ? LiGetMicroseconds() : 0;
+    const bool flipped = m_PropSetter.flipPlane(m_VideoPlane, fbId, 0);
 
-    // Apply pending atomic transaction (if in atomic mode)
-    m_PropSetter.apply();
+    // Always apply the pending transaction, even if the plane update failed.
+    const bool applied = m_PropSetter.apply();
+    if (flipped && applied) observeBufferedSubmission(observer, startUs);
 }
 
 bool DrmRenderer::testRenderFrame(AVFrame* frame) {

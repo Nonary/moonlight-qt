@@ -17,12 +17,25 @@ void ComputerModel::initialize(ComputerManager* computerManager)
     beginResetModel();
     m_Computers = m_ComputerManager->getComputers();
     endResetModel();
-    emit onlineHostsChanged();
+    emit calibrationHostsChanged();
 }
 
-QVariantList ComputerModel::onlineHosts() const
+QVariantList ComputerModel::calibrationHosts() const
 {
-    return onlineComputerEntries(m_Computers);
+    return calibrationHostEntries(m_Computers);
+}
+
+QStringList ComputerModel::hostsMissingCalibrationProtocol() const
+{
+    QStringList names;
+    for (const auto* computer : m_Computers) {
+        QReadLocker lock(&computer->lock);
+        if (computer->state == NvComputer::CS_ONLINE && computer->pairState == NvComputer::PS_PAIRED &&
+            (computer->serverCodecModeSupport & SCM_PYROWAVE) && !computer->pyrowaveCalibrationSupported) {
+            names.append(computer->name);
+        }
+    }
+    return names;
 }
 
 QVariant ComputerModel::data(const QModelIndex& index, int role) const
@@ -163,7 +176,7 @@ void ComputerModel::deleteComputer(int computerIndex)
     m_Computers.removeAt(computerIndex);
 
     endRemoveRows();
-    emit onlineHostsChanged();
+    emit calibrationHostsChanged();
 }
 
 class DeferredWakeHostTask : public QRunnable
@@ -257,7 +270,7 @@ void ComputerModel::handleComputerStateChanged(NvComputer* computer)
         int index = m_Computers.indexOf(computer);
         emit dataChanged(createIndex(index, 0), createIndex(index, 0));
     }
-    emit onlineHostsChanged();
+    emit calibrationHostsChanged();
 }
 
 #include "computermodel.moc"

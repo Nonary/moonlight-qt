@@ -35,6 +35,17 @@ int VrrRatePolicy::vrrRateForRefresh(int refreshHz)
     return protectedRateForRefresh(refreshHz);
 }
 
+int VrrRatePolicy::rateAfterVrrToggle(int selectedFps, int refreshHz, bool enabled)
+{
+    const int vrrFps = vrrRateForRefresh(refreshHz);
+    if (refreshHz < 60 || vrrFps == 0) {
+        return selectedFps;
+    }
+    const int from = enabled ? refreshHz : vrrFps;
+    const int to = enabled ? vrrFps : refreshHz;
+    return selectedFps == from ? to : selectedFps;
+}
+
 bool VrrRatePolicy::hasAdaptiveHeadroom(int streamRateHz, int displayRefreshHz)
 {
     if (streamRateHz <= 0 || displayRefreshHz <= 0) {
@@ -45,7 +56,8 @@ bool VrrRatePolicy::hasAdaptiveHeadroom(int streamRateHz, int displayRefreshHz)
 }
 
 std::vector<VrrFpsChoice> VrrRatePolicy::buildChoices(const std::vector<int>& refreshRates,
-                                                       int savedFps)
+                                                    int savedFps,
+                                                    bool belowRefresh)
 {
     std::map<int, VrrFpsChoiceKind> choices;
 
@@ -56,8 +68,9 @@ std::vector<VrrFpsChoice> VrrRatePolicy::buildChoices(const std::vector<int>& re
 
     // Native refresh remains a normal choice with VRR enabled. Insert all
     // native rates first so another display's recommendation cannot relabel one.
+    const int maximum = refreshRates.empty() ? 0 : *std::max_element(refreshRates.begin(), refreshRates.end());
     for (const int refreshHz : refreshRates) {
-        if (isUsableRefreshRate(refreshHz)) {
+        if (isUsableRefreshRate(refreshHz) && (!belowRefresh || refreshHz != maximum)) {
             addChoice(choices, refreshHz, VrrFpsChoiceKind::Fixed);
         }
     }
@@ -70,7 +83,11 @@ std::vector<VrrFpsChoice> VrrRatePolicy::buildChoices(const std::vector<int>& re
         addChoice(choices, vrrRateForRefresh(refreshHz), VrrFpsChoiceKind::Fixed);
     }
 
-    // Preserve manually saved values outside the built-in choices.
+    if (belowRefresh && vrrRateForRefresh(maximum) > 0) {
+        choices.erase(maximum);
+    }
+
+    // Preserve manually saved values, even above the recommended rate.
     if (savedFps > 0) {
         addChoice(choices, savedFps, VrrFpsChoiceKind::Custom);
     }

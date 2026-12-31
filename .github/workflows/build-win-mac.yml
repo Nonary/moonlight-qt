@@ -42,7 +42,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.build_macos && '["windows-2025", "macos-26"]' || '["windows-2025"]') }}
+        # The hosted ARM64 pool can time out before checkout. The DMG is
+        # still built and verified for both x86_64 and arm64 on Intel.
+        os: ${{ fromJSON(inputs.build_macos && '["windows-2025", "macos-26-intel"]' || '["windows-2025"]') }}
         qt_version: ['6.11.1']
 
     runs-on: ${{ matrix.os }}
@@ -86,9 +88,9 @@ jobs:
 
       - name: Install create-dmg (macOS)
         if: runner.os == 'macOS'
+        continue-on-error: true
         run: |
-          brew install node
-          npm install --global create-dmg
+          brew install create-dmg || true
 
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
@@ -145,6 +147,17 @@ jobs:
           $env:Path = "$deploy;$env:QT_PATH;$env:Path"
           & ./build/tests-vrr/updates/release/tst_autoupdatechecker.exe
           if ($LASTEXITCODE -ne 0) { throw "Nightly updater tests failed: $LASTEXITCODE" }
+
+      - name: Test adaptive buffer with virtual streams (Windows x64)
+        timeout-minutes: 2
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $deploy = (Resolve-Path build/deploy-x64-release).Path
+          $env:Path = "$deploy;$env:Path"
+          New-Item -ItemType Directory -Force build/trace-contracts | Out-Null
+          & ./build/tests-vrr/vrr/release/vrrbuffersim.exe --cpu-budget-ms 5000 --output build/trace-contracts/buffer-simulator.json
+          if ($LASTEXITCODE -ne 0) { throw "Buffer simulator failed with exit $LASTEXITCODE" }
 
       - name: Test VRR diagnostics (Windows x64)
         timeout-minutes: 10
@@ -281,6 +294,12 @@ jobs:
         shell: bash
         run: python3 -B -m unittest discover -s scripts/tests -p test_macos_bundle_signature.py -v
 
+      - name: Test macOS dependency cache reuse
+        if: runner.os == 'macOS'
+        timeout-minutes: 2
+        shell: bash
+        run: python3 -B -m unittest discover -s scripts/tests -p test_setup_deps.py -v
+
       - name: Build Package
         shell: pwsh
         run: |
@@ -290,40 +309,90 @@ jobs:
             bash scripts/generate-dmg.sh Release
           }
 
-      - name: Test nightly updater and macOS display timing
-        if: runner.os == 'macOS' && contains(inputs.ci_version, '-daily.')
+      - name: Test macOS updater and display timing
+        if: runner.os == 'macOS'
         timeout-minutes: 10
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build/nightly-tests-updates build/nightly-tests-timing
-          (cd build/nightly-tests-updates && qmake ../../tests/updates/updates.pro CONFIG+=release && make -j2 && ./tst_autoupdatechecker)
-          (cd build/nightly-tests-timing && qmake ../../tests/vrr/macdisplaytiming.pro CONFIG+=release && make -j2 && ./tst_macdisplaytiming)
+          mkdir -p build/tests-updates build/tests-timing
+          (cd build/tests-updates && qmake ../../tests/updates/updates.pro CONFIG+=release && make -j2 && ./tst_autoupdatechecker)
+          (cd build/tests-timing && qmake ../../tests/vrr/macdisplaytiming.pro CONFIG+=release && make -j2 && ./tst_macdisplaytiming)
 
-      - name: Verify nightly universal macOS DMG
-        if: runner.os == 'macOS' && contains(inputs.ci_version, '-daily.')
+      # Compiling the test tree can take nine minutes on Intel. Give the
+      # suites their full timeout even when the build runs slowly.
+      - name: Build macOS VRR diagnostics and settings tests
+        if: runner.os == 'macOS'
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/tests-macos
+          cd build/tests-macos
+          qmake ../../tests/tests.pro CONFIG+=tests CONFIG+=release QMAKE_APPLE_DEVICE_ARCHS="$(uname -m)"
+          make -j2
+
+      - name: Test macOS VRR diagnostics and settings
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        shell: bash
+        env:
+          DYLD_LIBRARY_PATH: ${{ github.workspace }}/libs/mac/lib
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -euo pipefail
+          build/tests-macos/vrr/tst_vrrtimingcontroller
+          build/tests-macos/vrr/tst_vrrratepolicy
+          build/tests-macos/vrr/tst_vrrreplayconfig
+          build/tests-macos/vrr/tst_vrrrenderpolicy
+          build/tests-macos/haptics/tst_dualsensehaptics
+          build/tests-macos/input/tst_toleranceinput
+          build/tests-macos/qml/tst_controllernavigation
+          build/tests-macos/qml/tst_calibrationhosts
+          build/tests-macos/pyrowave/tst_pyrowavesdp
+          build/tests-macos/pyrowave/tst_pyrowaveframing
+          build/tests-macos/pyrowave/tst_pyrowavelinkpolicy
+          build/tests-macos/pyrowave/tst_pyrowaveudpaddress
+
+      - name: Verify universal macOS DMG
+        if: runner.os == 'macOS'
         timeout-minutes: 5
         shell: bash
         run: |
           set -euo pipefail
           dmg="build/installer-Release/Moonlight-$CI_VERSION.dmg"
           test -s "$dmg"
-          mount="$RUNNER_TEMP/nightly-dmg-verification"
+          mount="$RUNNER_TEMP/dmg-verification"
           mkdir -p "$mount"
           hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
           trap 'hdiutil detach "$mount"' EXIT
           app="$mount/Moonlight.app"
           test -d "$app"
+          python3 - app/Info.plist "$app/Contents/Info.plist" <<'PY'
+          import plistlib
+          import sys
+
+          # A pinned source revision can predate the Bonjour declaration.
+          with open(sys.argv[1], "rb") as plist:
+              source_declares_bonjour = "NSBonjourServices" in plistlib.load(plist)
+          if source_declares_bonjour:
+              with open(sys.argv[2], "rb") as plist:
+                  services = plistlib.load(plist).get("NSBonjourServices")
+              if not isinstance(services, list) or "_nvstream._tcp" not in services:
+                  sys.exit("Packaged Moonlight.app is missing _nvstream._tcp in NSBonjourServices")
+          PY
           codesign --verify --deep --strict "$app"
           lipo "$app/Contents/MacOS/Moonlight" -verify_arch x86_64 arm64
           version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
           test "$version" = "$(cat app/version.txt)"
-          bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")
-          identity=$(/usr/libexec/PlistBuddy -c 'Print :MoonlightNightlyVersion' "$app/Contents/Info.plist")
-          source=$(/usr/libexec/PlistBuddy -c 'Print :MoonlightSourceCommit' "$app/Contents/Info.plist")
-          test "$bundle" = "6.2.${CI_VERSION##*-daily.}"
-          test "$identity" = "$CI_VERSION"
-          test "$source" = "$(git rev-parse HEAD)"
+          if [[ "$CI_VERSION" =~ -daily\. ]]; then
+            bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")
+            identity=$(/usr/libexec/PlistBuddy -c 'Print :MoonlightNightlyVersion' "$app/Contents/Info.plist")
+            source=$(/usr/libexec/PlistBuddy -c 'Print :MoonlightSourceCommit' "$app/Contents/Info.plist")
+            test "$bundle" = "6.2.${CI_VERSION##*-daily.}"
+            test "$identity" = "$CI_VERSION"
+            test "$source" = "$(git rev-parse HEAD)"
+          fi
           test -z "${SIGNING_IDENTITY:-}"
           test -z "${NOTARY_KEYCHAIN_PROFILE:-}"
           echo 'Universal x86_64/arm64 DMG identity verified; no Developer ID signing or notarization requested.'

@@ -68,7 +68,7 @@ public:
     {
         if (reason == Reason::None) return {};
         std::string text = reason == Reason::BufferLimit ?
-            "VRR buffer limit reached\nClient frames are missing presentation deadlines." :
+            "Adaptive buffer limit reached\nClient frames are missing presentation deadlines." :
             "Client processing cannot keep up\nMore buffering will not resolve this workload.";
         text += "\nTry lowering bitrate.";
         if (av1 && hevcSupported) text += " Try HEVC instead of AV1.";
