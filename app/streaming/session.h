@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QPointer>
 #include <QSemaphore>
 #include <QQuickWindow>
 
@@ -178,7 +179,7 @@ signals:
 private:
     void exec();
 
-    bool startConnectionAsync();
+    bool startConnectionAsync(const ClientHdrPeakReport& hdrReport);
 
     bool validateLaunch(SDL_Window* testWindow);
     void applyAutoPyroWaveBitrate(int packetSize);
@@ -345,8 +346,8 @@ private:
     QString m_HostLaunchWarning;
     bool m_ShouldExit;
 
-    bool m_SendClientHdrPeak = false;
-    ClientHdrPeak m_ClientHdrPeak;
+    QPointer<QScreen> m_HdrProbeScreen;
+    int m_HdrProbeDisplay = -1;
 
     bool m_AsyncConnectionSuccess;
     int m_PortTestResults;

@@ -32,8 +32,6 @@ private:
     bool pendingQuit;
 
 public:
-    static constexpr int kClientHdrPeakVersion = 1;
-
     NvComputer() = default;
 
     // Caller is responsible for synchronizing read access to the other host

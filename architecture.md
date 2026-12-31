@@ -370,6 +370,20 @@ For Amaterasu, the launch-scoped DESCRIBE must offer a compatible PyroWave
 bitstream even when the host advertises PyroWave in `/serverinfo`. A missing
 or incompatible offer leaves the standard codec negotiation available.
 
+For a 10-bit HDR launch or resume, the client can also report the peak
+luminance of the launch display in integer nits. The host must advertise
+`ClientHdrPeakVersion=1` in its current `/serverinfo`. The capability is
+cleared on host mismatch or offline transition and is never saved to settings.
+The GUI thread checks that the hidden SDL decoder probe and the Qt screen
+agree on a unique display origin, allowing for DPI-scaled dimensions. It
+passes the report by value to the connection worker.
+
+Windows reports `clientHdrPeakCalibrated` from the WCS Extended default
+profile's MHC2 tag and independently reports `clientHdrPeakEdid` from DXGI.
+Linux reports `clientHdrPeakEdid` from the HDR static metadata of one
+matching connected DRM connector. Missing or invalid values are omitted.
+The report does not affect codec or presentation selection.
+
 Packet size is aligned down to a 16-byte multiple for FEC. Connection setup
 also applies route-dependent packet-size limits. These are transport decisions,
 not VRR scheduling parameters.

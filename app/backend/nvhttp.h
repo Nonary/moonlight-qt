@@ -193,8 +193,7 @@ public:
              int playStationGamepadMask,
              bool persistGameControllersOnDisconnect,
              bool clientVrrRequested,
-             bool sendClientHdrPeak,
-             const ClientHdrPeak& clientHdrPeak,
+             const ClientHdrPeakReport& clientHdrPeak,
              QString& rtspSessionUrl,
              LaunchWarning::Warning& launchWarning);
 

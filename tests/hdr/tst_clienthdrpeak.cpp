@@ -16,36 +16,47 @@ void putBe32(QByteArray& buf, qsizetype off, quint32 v)
 
 QByteArray makeMhc2Icc(double peakNits)
 {
-    QByteArray b(180, '\0');
+    QByteArray b(228, '\0');
     putBe32(b, 0, quint32(b.size()));
+    b[8] = 4;
+    std::memcpy(b.data() + 12, "mntrRGB XYZ ", 12);
     std::memcpy(b.data() + 36, "acsp", 4);
     putBe32(b, 128, 1);
     std::memcpy(b.data() + 132, "MHC2", 4);
     putBe32(b, 136, 144);
-    putBe32(b, 140, 36);
+    putBe32(b, 140, 84);
     std::memcpy(b.data() + 144, "MHC2", 4);
+    putBe32(b, 152, 2);
+    for (int i = 0; i < 3; ++i) {
+        putBe32(b, 168 + i * 4, 36 + i * 16);
+        std::memcpy(b.data() + 180 + i * 16, "sf32", 4);
+        putBe32(b, 192 + i * 16, 65536);
+    }
     putBe32(b, 160, quint32(qint32(std::lround(peakNits * 65536.0))));
     return b;
 }
 
+void finishBlock(QByteArray& bytes, int start = 0)
+{
+    uchar sum = 0;
+    for (int i = 0; i < 127; ++i) sum = uchar(sum + uchar(bytes[start + i]));
+    bytes[start + 127] = char(uchar(0 - sum));
+}
+
 QByteArray makeEdid(uchar eotf, uchar sm, uchar maxLumCode)
 {
-    auto finish = [](QByteArray& blk) {
-        uchar sum = 0;
-        for (int i = 0; i < 127; ++i) sum = uchar(sum + uchar(blk[i]));
-        blk[127] = char(uchar(0 - sum));
-    };
     QByteArray base(128, '\0');
     static constexpr uchar hdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
     std::memcpy(base.data(), hdr, 8);
+    base[18] = 1; base[19] = 4;
     base[126] = 1;
-    finish(base);
+    finishBlock(base);
 
     QByteArray ext(128, '\0');
     ext[0] = 0x02; ext[1] = 0x03; ext[2] = 11;
     ext[4] = char((7 << 5) | 6); ext[5] = 0x06;
     ext[6] = char(eotf); ext[7] = char(sm); ext[8] = char(maxLumCode);
-    finish(ext);
+    finishBlock(ext);
     return base + ext;
 }
 }
@@ -72,6 +83,96 @@ private slots:
         QCOMPARE(ClientHdrPeak::queryArgs("quit", 1, true, {1600, 766}), QString());
     }
 
+    void requiresExactServerAdvertisement()
+    {
+        const QString field = "<ClientHdrPeakVersion>1</ClientHdrPeakVersion>";
+        const auto version = [](const QString& fields) {
+            return ClientHdrPeak::versionFromServerInfo("<root status_code=\"200\">" + fields + "</root>");
+        };
+        QCOMPARE(version("<hostname>pc</hostname>" + field + "<other/>"), 1);
+        QCOMPARE(version(""), 0);
+        QCOMPARE(version(field + field), 0);
+        QCOMPARE(version("<ClientHdrPeakVersion xmlns='other'>1</ClientHdrPeakVersion>"), 0);
+        QCOMPARE(version("<nested>" + field + "</nested>"), 0);
+        QCOMPARE(version("<ClientHdrPeakVersion>2</ClientHdrPeakVersion>"), 0);
+        QCOMPARE(version("<ClientHdrPeakVersion>+1</ClientHdrPeakVersion>"), 0);
+        QCOMPARE(ClientHdrPeak::versionFromServerInfo("<root>" + field), 0);
+    }
+
+    void launchAndResumeHdrFields()
+    {
+        const QString legacy = QStringLiteral("&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0"
+                                              "&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0");
+        for (const auto verb : {"launch", "resume"}) {
+            ClientHdrPeakReport report{1, {1600, 766}};
+            QCOMPARE(report.launchHdrArgs(verb, true), legacy + "&clientHdrPeakCalibrated=1600&clientHdrPeakEdid=766");
+            QCOMPARE(report.launchHdrArgs(verb, false), QString());
+            for (int version : {0, 2}) {
+                report.hostVersion = version;
+                QCOMPARE(report.launchHdrArgs(verb, true), legacy);
+            }
+            report.hostVersion = 1;
+            report.peak = {0, 0};
+            QCOMPARE(report.launchHdrArgs(verb, true), legacy);
+            report.peak = {-1, 100000};
+            QCOMPARE(report.launchHdrArgs(verb, true), legacy + "&clientHdrPeakEdid=100000");
+            report.peak = {1, 100001};
+            QCOMPARE(report.launchHdrArgs(verb, true), legacy + "&clientHdrPeakCalibrated=1");
+        }
+    }
+
+    void matchesOnlyUniqueProbedOrigin()
+    {
+        const QRect scaled(-3840, 12, 1920, 1080);
+        QVector<QRect> displays{{0, 0, 1920, 1080}, {-3840, 12, 3840, 2160}};
+        QVERIFY(ClientHdrPeak::matchesProbe(scaled, displays, 1));
+        QVERIFY(!ClientHdrPeak::matchesProbe(scaled, displays, 0));
+        QVERIFY(!ClientHdrPeak::matchesProbe(scaled, displays, -1));
+        QVERIFY(!ClientHdrPeak::matchesProbe(scaled, displays, 2));
+        QVERIFY(!ClientHdrPeak::matchesProbe(scaled.translated(0, 1), displays, 1));
+        displays.append(scaled);
+        QVERIFY(!ClientHdrPeak::matchesProbe(scaled, displays, 1));
+    }
+
+    void requiresUniqueConnectedDrmConnector()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QDir drm(root.path());
+        auto write = [&](const QString& path, const QByteArray& bytes) {
+            QFile f(drm.filePath(path));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(bytes), qint64(bytes.size()));
+        };
+        QVERIFY(drm.mkdir("card0-DP-1"));
+        write("card0-DP-1/status", "connected\n");
+        write("card0-DP-1/enabled", "enabled\n");
+        write("card0-DP-1/edid", makeEdid(0x04, 1, 126));
+        QCOMPARE(ClientHdrPeak::linuxPeakNits("DisplayPort-1", drm), std::optional<int>{766});
+        QVERIFY(!ClientHdrPeak::linuxPeakNits("DP-2", drm));
+        QVERIFY(!ClientHdrPeak::linuxPeakNits("card1-DP-1", drm));
+        QVERIFY(!ClientHdrPeak::linuxPeakNits("", drm));
+        QVERIFY(drm.mkdir("card1-DP-1"));
+        write("card1-DP-1/status", "connected\n");
+        write("card1-DP-1/edid", makeEdid(0x04, 1, 138));
+        QVERIFY(!ClientHdrPeak::linuxPeakNits("DP-1", drm));
+        QCOMPARE(ClientHdrPeak::linuxPeakNits("card1-DP-1", drm), std::optional<int>{993});
+        write("card1-DP-1/status", "disconnected\n");
+        QCOMPARE(ClientHdrPeak::linuxPeakNits("DP-1", drm), std::optional<int>{766});
+        write("card0-DP-1/edid", "invalid");
+        QVERIFY(!ClientHdrPeak::linuxPeakNits("DP-1", drm));
+    }
+
+    void restrictsProfileToSafeBasename()
+    {
+        QVERIFY(ClientHdrPeak::isSafeProfileName("Display 1 - HDR.icc"));
+        for (const auto name : {"", ".", "..", "C:\\screen.icc", "../test", "dir\\file", "a:b",
+                                "AUX.icm", "com1.icc", "NUL", "a.", "a ", "a*", "a\n.icc"}) {
+            QVERIFY2(!ClientHdrPeak::isSafeProfileName(name), name);
+        }
+        QVERIFY(!ClientHdrPeak::isSafeProfileName(QStringLiteral("a\0b")));
+    }
+
     void parsesMhc2IccProfiles()
     {
         QCOMPARE(ClientHdrPeak::parseMhc2PeakNits(makeMhc2Icc(1000.0)), std::optional<int>{1000});
@@ -79,6 +180,60 @@ private slots:
         bad[36] = 'X';
         QVERIFY(!ClientHdrPeak::parseMhc2PeakNits(bad).has_value());
         QVERIFY(!ClientHdrPeak::parseMhc2PeakNits(QByteArray(100, '\0')).has_value());
+    }
+
+    void rejectsMalformedProfiles_data()
+    {
+        QTest::addColumn<int>("offset");
+        QTest::addColumn<quint32>("value");
+        QTest::newRow("wrong length") << 0 << 224u;
+        QTest::newRow("invalid version") << 8 << 0u;
+        QTest::newRow("non-display") << 12 << 0x70727472u;
+        QTest::newRow("invalid color space") << 16 << 0u;
+        QTest::newRow("invalid PCS") << 20 << 0u;
+        QTest::newRow("tag in directory") << 136 << 132u;
+        QTest::newRow("truncated header") << 140 << 32u;
+        QTest::newRow("truncated last LUT") << 140 << 80u;
+        QTest::newRow("reserved bits") << 148 << 1u;
+        QTest::newRow("overflowing LUT size") << 152 << 0xffffffffu;
+        QTest::newRow("truncated matrix") << 164 << 68u;
+        QTest::newRow("missing LUT") << 168 << 0u;
+        QTest::newRow("LUT in header") << 172 << 8u;
+        QTest::newRow("invalid curve signature") << 180 << 0u;
+    }
+
+    void rejectsMalformedProfiles()
+    {
+        QFETCH(int, offset);
+        QFETCH(quint32, value);
+        auto icc = makeMhc2Icc(1000);
+        putBe32(icc, offset, value);
+        QVERIFY(!ClientHdrPeak::parseMhc2PeakNits(icc));
+    }
+
+    void rejectsInvalidEdidAfterValidPeak_data()
+    {
+        QTest::addColumn<QByteArray>("bytes");
+        auto edid = makeEdid(0x04, 1, 126);
+        edid[126] = 2;
+        finishBlock(edid);
+        QTest::newRow("missing extension") << edid;
+        edid.append(edid.mid(128));
+        edid[264] = char(138);
+        QTest::newRow("bad later checksum") << edid;
+        finishBlock(edid, 256);
+        QTest::newRow("conflicting peaks") << edid;
+        edid = makeEdid(0x04, 1, 126);
+        edid[130] = 12;
+        edid[139] = 5;
+        finishBlock(edid, 128);
+        QTest::newRow("truncated data block") << edid;
+    }
+
+    void rejectsInvalidEdidAfterValidPeak()
+    {
+        QFETCH(QByteArray, bytes);
+        QVERIFY(!ClientHdrPeak::parseEdidPeakNits(bytes));
     }
 
     void parsesEdidAndNormalizesLinuxConnectors()

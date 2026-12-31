@@ -13,6 +13,7 @@
 #include <QScopedValueRollback>
 #include <QQuickWindow>
 #include <QQuickItem>
+#include <QQuickStyle>
 #include <QDir>
 #include <QKeyEvent>
 #include <QTemporaryDir>
@@ -71,6 +72,10 @@ public:
 
 class ControllerNavigationTest : public QObject {
     Q_OBJECT
+public:
+    enum class OptionsInput { WindowAction, Footer, Controller, LongPress, DesktopButton };
+    Q_ENUM(OptionsInput)
+private:
     QTemporaryDir config;
     KeyWindow window;
     StreamingPreferences* prefs = nullptr;
@@ -97,6 +102,23 @@ class ControllerNavigationTest : public QObject {
         QCoreApplication::processEvents();
         polishItems(root->contentItem());
     }
+    QQuickWindow* loadPcView(QQmlApplicationEngine& engine) {
+        prefs->uiLastHostUuid.clear();
+        engine.addImportPath(QStringLiteral(CONSOLE_MOCKS_PATH));
+        engine.rootContext()->setContextProperty("initialView", QString("qrc:/gui/PcView.qml"));
+        engine.rootContext()->setContextProperty("runConfigChecks", false);
+        engine.load(QUrl("qrc:/gui/main.qml"));
+        return qobject_cast<QQuickWindow*>(engine.rootObjects().value(0));
+    }
+    static QObject* focusedOpenMenu(QQuickWindow* root) {
+        auto* action = root->activeFocusItem();
+        auto* menu = action ? action->property("menu").value<QObject*>() : nullptr;
+        return menu && menu->property("opened").toBool() ? menu : nullptr;
+    }
+    static QPoint menuPosition(const QObject* menu) {
+        // Match the logical pixels used by QTest after fractional display scaling.
+        return QPointF(menu->property("x").toReal(), menu->property("y").toReal()).toPoint();
+    }
     void button(Uint32 type, Uint8 button, Sint32 controller = 1) {
         SDL_Event event {};
         event.type = type;
@@ -109,6 +131,7 @@ class ControllerNavigationTest : public QObject {
     }
 private slots:
     void initTestCase() {
+        QQuickStyle::setStyle("Material");
         QFontDatabase::addApplicationFont(":/fonts/Inter.ttf");
         QGuiApplication::setFont(QFont("Inter"));
         qmlRegisterType<MutableConsoleHostModel>("ComputerModel",1,0,"ComputerModel");
@@ -1049,6 +1072,191 @@ private slots:
         model->reverseHosts();
         QTRY_COMPARE(grid->property("selectedHost").toMap().value("name").toString(), QString("Gaming PC"));
         prefs->uiLastHostUuid.clear();
+    }
+    void pcOptionsMenuOpensWithUsableWidth_data() {
+        QTest::addColumn<OptionsInput>("input");
+        QTest::addColumn<bool>("pauseLoading");
+        QTest::newRow("on-demand") << OptionsInput::WindowAction << false;
+        QTest::newRow("still-loading") << OptionsInput::WindowAction << true;
+        QTest::newRow("footer") << OptionsInput::Footer << false;
+        QTest::newRow("controller") << OptionsInput::Controller << false;
+        QTest::newRow("controller-still-loading") << OptionsInput::Controller << true;
+        QTest::newRow("long-press") << OptionsInput::LongPress << false;
+        QTest::newRow("desktop-button") << OptionsInput::DesktopButton << false;
+    }
+    void pcOptionsMenuOpensWithUsableWidth() {
+        QFETCH(OptionsInput, input);
+        QFETCH(bool, pauseLoading);
+        QQmlIncubationController paused;
+        QQmlApplicationEngine engine;
+        if (pauseLoading) engine.setIncubationController(&paused);
+        auto* root = loadPcView(engine);
+        QVERIFY(root);
+        // A 1x window would also pass if the menu couldn't resolve its host window.
+        root->showNormal();
+        root->resize(960, 540);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        constexpr qreal scale = 0.75;
+        QTRY_COMPARE(root->property("uiScale").toReal(), scale);
+        auto* grid = root->findChild<QQuickItem*>("Computers");
+        QVERIFY(grid);
+
+        QQuickItem* host = nullptr;
+        QTRY_VERIFY((host = grid->property("currentItem").value<QQuickItem*>()));
+        if (!pauseLoading) settleLayout(engine, root);
+        QTRY_VERIFY(host->hasActiveFocus());
+        auto* tileContext = qmlContext(host);
+        QVERIFY(tileContext);
+        auto* loader = tileContext->contextProperty("pcContextMenuLoader").value<QObject*>();
+        QVERIFY(loader);
+        QVERIFY(!loader->property("active").toBool());
+        QVERIFY(!loader->property("item").value<QObject*>());
+        if (pauseLoading) {
+            // Force an in-flight load. Pausing incubation alone has no effect
+            // on the normally synchronous first use of a lazy menu.
+            QVERIFY(loader->setProperty("asynchronous", true));
+            QVERIFY(loader->setProperty("active", true));
+            QVERIFY(!loader->property("item").value<QObject*>());
+            QVERIFY(paused.incubatingObjectCount() > 0);
+        }
+
+        const QPoint offset(72, 24);
+        switch (input) {
+        case OptionsInput::WindowAction:
+            QVERIFY(QMetaObject::invokeMethod(root, "activateOptions"));
+            break;
+        case OptionsInput::Footer: {
+            auto* hint = visualItem(root->contentItem(), "footerHint_options");
+            auto* back = visualItem(root->contentItem(), "footerHint_back");
+            QVERIFY(hint && back);
+            // On Qt 6.2 the footer can become visible before its layout settles.
+            QTRY_VERIFY(hint->isVisible() && !hint->boundingRect().isEmpty());
+            QTRY_VERIFY(!hint->mapRectToItem(back, hint->boundingRect()).intersects(back->boundingRect()));
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                              hint->mapToScene(hint->boundingRect().center()).toPoint());
+            break;
+        }
+        case OptionsInput::Controller:
+            // The first poll after focus returns discards pending button events.
+            QVERIFY(QMetaObject::invokeMethod(navigation.get(), "onPollingTimerFired"));
+            button(SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_X);
+            button(SDL_CONTROLLERBUTTONUP, SDL_CONTROLLER_BUTTON_X);
+            break;
+        case OptionsInput::LongPress: {
+            const QPointF cardOrigin(0, grid->property("cardY").toReal());
+            const auto point = host->mapToScene(cardOrigin + offset).toPoint();
+            QTest::mousePress(root, Qt::LeftButton, Qt::NoModifier, point);
+            const bool opened = QTest::qWaitFor([&] { return focusedOpenMenu(root) != nullptr; });
+            QTest::mouseRelease(root, Qt::LeftButton, Qt::NoModifier, point);
+            QVERIFY(opened);
+            break;
+        }
+        case OptionsInput::DesktopButton: {
+            auto* options = tileContext->contextProperty("pcOptionsButton").value<QQuickItem*>();
+            QVERIFY(options && options->isVisible());
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                              options->mapToScene(options->boundingRect().center()).toPoint());
+            break;
+        }
+        }
+        QTRY_VERIFY(focusedOpenMenu(root));
+        auto* menu = focusedOpenMenu(root);
+        QCOMPARE(loader->property("item").value<QObject*>(), menu);
+        QCOMPARE(menu->property("initiator").value<QQuickItem*>(), host);
+        if (input == OptionsInput::LongPress)
+            QCOMPARE(menuPosition(menu), offset);
+        QCOMPARE(menu->property("width").toReal(), 280 * scale);
+        auto* content = menu->property("contentItem").value<QQuickItem*>();
+        QVERIFY(content);
+        QVERIFY(content->width() > 100);
+        auto* action = root->activeFocusItem();
+        QVERIFY(action && action->isVisible());
+        QVERIFY(action->width() > 100);
+        QCOMPARE(action->height(), 48 * scale);
+        if (input == OptionsInput::Controller) {
+            QCOMPARE(action->property("text").toString(), QString("View All Apps"));
+            button(SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+            button(SDL_CONTROLLERBUTTONUP, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+            QTRY_VERIFY(root->activeFocusItem() &&
+                        root->activeFocusItem()->property("text").toString() == "Test Network");
+            button(SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_B);
+            button(SDL_CONTROLLERBUTTONUP, SDL_CONTROLLER_BUTTON_B);
+            QTRY_VERIFY(host->hasActiveFocus());
+        }
+    }
+    void pcMenuKeyReturnsToTileAfterRightClick() {
+        QQmlApplicationEngine engine;
+        auto* root = loadPcView(engine);
+        QVERIFY(root);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        auto* grid = root->findChild<QQuickItem*>("Computers");
+        QVERIFY(grid);
+        QTRY_VERIFY(grid->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Right);
+        QTRY_COMPARE(grid->property("currentIndex").toInt(), 1);
+        auto* host = grid->property("currentItem").value<QQuickItem*>();
+        QVERIFY(host);
+        QTRY_VERIFY(host->hasActiveFocus());
+
+        const QPoint offset(72, 24);
+        const QPointF cardOrigin(0, grid->property("cardY").toReal());
+        QTest::mouseClick(root, Qt::RightButton, Qt::NoModifier, host->mapToScene(cardOrigin + offset).toPoint());
+        QTRY_VERIFY(focusedOpenMenu(root));
+        QPointer<QObject> menu = focusedOpenMenu(root);
+        QCOMPARE(menu->property("initiator").value<QQuickItem*>(), host);
+        QCOMPARE(menuPosition(menu), offset);
+
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(menu && !menu->property("visible").toBool());
+        QTRY_VERIFY(host->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Menu);
+        QTRY_VERIFY(menu && focusedOpenMenu(root) == menu);
+        QCOMPARE(menuPosition(menu), QPoint(0, 0));
+    }
+    void pcOptionsRemainReachableAfterHostReset_data() {
+        QTest::addColumn<bool>("dismiss");
+        QTest::addColumn<bool>("inactive");
+        QTest::newRow("open") << false << false;
+        QTest::newRow("closing") << true << false;
+        QTest::newRow("inactive") << false << true;
+    }
+    void pcOptionsRemainReachableAfterHostReset() {
+        QFETCH(bool, dismiss);
+        QFETCH(bool, inactive);
+        QQmlApplicationEngine engine;
+        auto* root = loadPcView(engine);
+        QVERIFY(root);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        auto* grid = root->findChild<QQuickItem*>("Computers");
+        QVERIFY(grid);
+        auto* model = qobject_cast<MutableConsoleHostModel*>(grid->property("computerModel").value<QObject*>());
+        QVERIFY(model);
+        QTRY_VERIFY(grid->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Menu);
+        QTRY_VERIFY(focusedOpenMenu(root));
+        QPointer<QObject> oldMenu = focusedOpenMenu(root);
+        if (dismiss) QTest::keyClick(root, Qt::Key_Escape);
+        if (inactive) {
+            window.requestActivate();
+            QTRY_COMPARE(QGuiApplication::focusWindow(), &window);
+        }
+
+        // Discovery replaces the delegates, including the one that owns the open menu.
+        model->reverseHosts();
+        QTRY_VERIFY(oldMenu.isNull());
+        if (inactive) {
+            QCOMPARE(QGuiApplication::focusWindow(), &window);
+            root->requestActivate();
+            QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        }
+        QTRY_VERIFY(grid->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Menu);
+        QTRY_VERIFY(focusedOpenMenu(root));
+        QCOMPARE(focusedOpenMenu(root)->property("initiator").value<QQuickItem*>(),
+                 grid->property("currentItem").value<QQuickItem*>());
     }
     void recentGameActionsFollowIdentityAfterCatalogueRowsMove() {
         QSettings().remove("ui/selectedApps/host-one");

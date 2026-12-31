@@ -930,11 +930,24 @@ private:
             Q_ASSERT(http.httpsPort() != 0);
             serverInfo = fetchServerInfo(http);
             if (serverInfo.isEmpty()) {
+                delete newComputer;
                 return;
             }
 
-            // Update the polled computer with the HTTPS information
+            // The pinned response must describe the same host as the initial discovery.
             NvComputer httpsComputer(http, serverInfo);
+            if (httpsComputer.uuid != newComputer->uuid) {
+                {
+                    QReadLocker hosts(&m_ComputerManager->m_Lock);
+                    if (auto* known = m_ComputerManager->m_KnownHosts.value(newComputer->uuid)) {
+                        QWriteLocker lock(&known->lock);
+                        known->clientHdrPeakVersion = 0;
+                    }
+                }
+                delete newComputer;
+                if (!m_Mdns) emit computerAddCompleted(false, false);
+                return;
+            }
             newComputer->update(httpsComputer);
         }
 

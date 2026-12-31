@@ -910,7 +910,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
     m_StreamConfig.height = m_RequestedVideo.resolution.height();
 
     int x, y, width, height;
-    getWindowDimensions(x, y, width, height);
+    const int selectedDisplay = getWindowDimensions(x, y, width, height);
 
     // Create a hidden window to use for decoder initialization tests
     SDL_Window* testWindow = StreamUtils::createTestWindow();
@@ -927,6 +927,15 @@ bool Session::initialize(QQuickWindow* qtWindow)
     // refresh rate, otherwise a multi-monitor session could qualify VRR using
     // the wrong panel's refresh.
     SDL_SetWindowPosition(testWindow, x, y);
+
+    // A hidden window can stay on the primary display despite a move request.
+    // Keep presentation policy unchanged, but omit the peak if that happens.
+    m_HdrProbeScreen.clear();
+    m_HdrProbeDisplay = -1;
+    if (m_RequestedVideo.hdr && qtWindow && SDL_GetWindowDisplayIndex(testWindow) == selectedDisplay) {
+        m_HdrProbeScreen = qtWindow->screen();
+        m_HdrProbeDisplay = selectedDisplay;
+    }
 
     qInfo() << "Server GPU:" << m_Computer->gpuModel;
     qInfo() << "Server GFE version:" << m_Computer->gfeVersion;
@@ -2043,23 +2052,25 @@ void Session::notifyMouseEmulationMode(bool enabled)
 class AsyncConnectionStartThread : public QThread
 {
 public:
-    AsyncConnectionStartThread(Session* session) :
+    AsyncConnectionStartThread(Session* session, const ClientHdrPeakReport& hdrReport) :
         QThread(nullptr),
-        m_Session(session)
+        m_Session(session),
+        m_HdrReport(hdrReport)
     {
         setObjectName("Async Conn Start");
     }
 
     void run() override
     {
-        m_Session->m_AsyncConnectionSuccess = m_Session->startConnectionAsync();
+        m_Session->m_AsyncConnectionSuccess = m_Session->startConnectionAsync(m_HdrReport);
     }
 
     Session* m_Session;
+    const ClientHdrPeakReport m_HdrReport;
 };
 
 // Called in a non-main thread
-bool Session::startConnectionAsync()
+bool Session::startConnectionAsync(const ClientHdrPeakReport& hdrReport)
 {
     m_HostLaunchWarning.clear();
     // The UI should have ensured the old game was already quit
@@ -2104,8 +2115,7 @@ bool Session::startConnectionAsync()
                       m_InputHandler->getAttachedPlayStationGamepadMask(),
                       !m_Preferences->multiController,
                       m_PresentationSettings.hostAdaptiveHint,
-                      m_SendClientHdrPeak,
-                      m_ClientHdrPeak,
+                      hdrReport,
                       rtspSessionUrl,
                       launchWarning);
     } catch (const GfeHttpResponseException& e) {
@@ -2311,24 +2321,6 @@ void Session::start()
     }
 #endif
 
-    // Snapshot ephemeral host capability before handing off to the connection worker.
-    {
-        QReadLocker lock(&m_Computer->lock);
-        m_SendClientHdrPeak =
-            m_Computer->clientHdrPeakVersion == NvComputer::kClientHdrPeakVersion;
-    }
-    m_ClientHdrPeak = {};
-    if (m_SendClientHdrPeak && m_Preferences->enableHdr &&
-            (m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) &&
-            m_QtWindow && m_QtWindow->screen()) {
-        m_ClientHdrPeak = ClientHdrPeak::collect(m_QtWindow->screen());
-        if (m_ClientHdrPeak.calibratedNits > 0 || m_ClientHdrPeak.edidNits > 0) {
-            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                        "HDR display peak report: calibrated=%d nits, EDID=%d nits",
-                        m_ClientHdrPeak.calibratedNits,
-                        m_ClientHdrPeak.edidNits);
-        }
-    }
     if (m_Preferences->traceVrrFrames) {
         Utils::flushLogs();
         const QJsonObject metadata{
@@ -2365,8 +2357,26 @@ void Session::start()
     // NB: m_InputHandler must be initialize before starting the connection.
     m_InputHandler = new SdlInputHandler(*m_Preferences, m_StreamConfig.width, m_StreamConfig.height);
 
+    ClientHdrPeakReport hdrReport;
+    {
+        QReadLocker lock(&m_Computer->lock);
+        if (m_Computer->state == NvComputer::CS_ONLINE) {
+            hdrReport.hostVersion = m_Computer->clientHdrPeakVersion;
+        }
+    }
+    if (hdrReport.hostVersion == ClientHdrPeak::kVersion && m_RequestedVideo.hdr &&
+            (m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) &&
+            m_HdrProbeScreen && m_QtWindow && m_QtWindow->screen() == m_HdrProbeScreen.data()) {
+        hdrReport.peak = ClientHdrPeak::collect(m_HdrProbeScreen.data(), m_HdrProbeDisplay);
+        if (hdrReport.peak.calibratedNits || hdrReport.peak.edidNits) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "HDR display peak report: calibrated=%d nits, EDID=%d nits",
+                        hdrReport.peak.calibratedNits, hdrReport.peak.edidNits);
+        }
+    }
+
     // Kick off the async connection thread then return to the caller to pump the event loop
-    auto thread = new AsyncConnectionStartThread(this);
+    auto thread = new AsyncConnectionStartThread(this, hdrReport);
     QObject::connect(thread, &QThread::finished, this, &Session::exec);
     QObject::connect(thread, &QThread::finished, thread, &QThread::deleteLater);
     thread->start();

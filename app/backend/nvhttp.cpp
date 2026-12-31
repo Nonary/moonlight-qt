@@ -352,8 +352,7 @@ NvHTTP::startApp(QString verb,
                  int playStationGamepadMask,
                  bool persistGameControllersOnDisconnect,
                  bool clientVrrRequested,
-                 bool sendClientHdrPeak,
-                 const ClientHdrPeak& clientHdrPeak,
+                 const ClientHdrPeakReport& clientHdrPeak,
                  QString& rtspSessionUrl,
                  LaunchWarning::Warning& launchWarning)
 {
@@ -362,12 +361,6 @@ NvHTTP::startApp(QString verb,
 
     memcpy(&riKeyId, streamConfig->remoteInputAesIv, sizeof(riKeyId));
     riKeyId = qFromBigEndian(riKeyId);
-
-    const QString clientHdrPeakArguments = ClientHdrPeak::queryArgs(
-        verb,
-        sendClientHdrPeak ? NvComputer::kClientHdrPeakVersion : 0,
-        (streamConfig->supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) != 0,
-        clientHdrPeak);
 
     QString response =
             openConnectionToString(m_BaseUrlHttps,
@@ -383,10 +376,7 @@ NvHTTP::startApp(QString verb,
                                    "&additionalStates=1&sops="+QString::number(sops ? 1 : 0)+
                                    "&rikey="+QByteArray(streamConfig->remoteInputAesKey, sizeof(streamConfig->remoteInputAesKey)).toHex()+
                                    "&rikeyid="+QString::number(riKeyId)+
-                                   ((streamConfig->supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) ?
-                                       "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0" :
-                                        "")+
-                                   clientHdrPeakArguments+
+                                   clientHdrPeak.launchHdrArgs(verb, (streamConfig->supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) != 0)+
                                    "&localAudioPlayMode="+QString::number(localAudio ? 1 : 0)+
                                    "&surroundAudioInfo="+QString::number(SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(streamConfig->audioConfiguration))+
                                    "&remoteControllersBitmap="+QString::number(gamepadMask)+

@@ -10,6 +10,7 @@ import StreamingPreferences 1.0
 import SystemProperties 1.0
 import SdlGamepadKeyNavigation 1.0
 import "ConsoleStyle.js" as Style
+import "PopupFocus.js" as PopupFocus
 
 CenteredGridView {
     property ComputerModel computerModel : createModel()
@@ -73,7 +74,7 @@ CenteredGridView {
         if (count === 0 || addingPc) addPcDialog.open()
         else if (currentItem) currentItem.activateHost()
     }
-    function optionsAction() { if (currentItem && !addingPc) currentItem.openOptions(false) }
+    function optionsAction() { if (currentItem && !addingPc) currentItem.openOptions() }
     Keys.onMenuPressed: optionsAction()
     function refreshHost() { selectedHost = computerModel.get(currentIndex) }
     function refreshAfterModelChange() {
@@ -205,14 +206,15 @@ CenteredGridView {
         containmentMask: pcCard
         hoverEnabled: true
         Accessible.name: model.name
-        function openOptions(atPointer) {
+        function openOptions(position) {
             pcGrid.startupRestorePending = false
             pcGrid.currentIndex = index
             forceActiveFocus()
+            // Finish a pending load only when this tile's menu is requested.
+            pcContextMenuLoader.asynchronous = false
             pcContextMenuLoader.active = true
-            var menu = pcContextMenuLoader.item
-            if (atPointer && menu.popup) menu.popup()
-            else menu.open()
+            // Anchor non-pointer input to the card, even after a right-click.
+            pcContextMenuLoader.item.popup(position || Qt.point(0, 0))
         }
         background: Item { }
         Rectangle {
@@ -229,6 +231,7 @@ CenteredGridView {
                 ConsoleText { role: "caption"; text: model.statusUnknown ? qsTr("Checking…") : !model.online ? qsTr("Offline") : !model.paired ? qsTr("Pairing required") : qsTr("Online") }
             }
             ToolButton {
+                id: pcOptionsButton
                 anchors.right: parent.right; anchors.top: parent.top
                 anchors.margins: Style.px(6, pcGrid.Window.window)
                 visible: !!pcGrid.Window.window && pcGrid.Window.window.desktopBrowsing === true
@@ -238,7 +241,7 @@ CenteredGridView {
                 ToolTip.text: Accessible.name
                 ToolTip.visible: hovered
                 ToolTip.delay: 500
-                onClicked: pcTile.openOptions(false)
+                onClicked: pcTile.openOptions()
             }
             ConsoleText {
                 anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
@@ -265,6 +268,17 @@ CenteredGridView {
                 initiator: pcTile
                 // Finish restoring focus before a click can navigate to the library.
                 exit: Transition { }
+                Connections {
+                    target: pcContextMenu.visible ? pcGrid.computerModel : null
+                    function onModelAboutToBeReset() {
+                        // Discovery destroys the menu before it can restore focus.
+                        // Focus rests on the root during exit and is null while inactive.
+                        if (pcGrid.StackView.status !== StackView.Active || PopupFocus.hasVisibleModal()) return
+                        var focused = pcGrid.Window.activeFocusItem
+                        if (pcContextMenu.activeFocus || !focused || focused === pcGrid.Window.contentItem)
+                            pcGrid.forceActiveFocus()
+                    }
+                }
                 MenuItem {
                     text: qsTr("PC Status: %1").arg(model.online ? qsTr("Online") : qsTr("Offline"))
                     font.bold: true
@@ -349,23 +363,24 @@ CenteredGridView {
                     pairDialog.open()
                 }
             } else if (!model.online) {
-                // Using open() here because it may be activated by keyboard
                 if (model.wakeable) computerModel.wakeComputer(index)
-                else openOptions(false)
+                else openOptions()
             }
         }
 
-        onPressAndHold: openOptions(true)
+        onPressAndHold: openOptions(mapToItem(pcContextMenuLoader, pressX, pressY))
 
         MouseArea {
             parent: pcCard
             anchors.fill: parent
             acceptedButtons: Qt.RightButton
             cursorShape: Qt.PointingHandCursor
-            onClicked: pcTile.openOptions(true)
+            onClicked: function(mouse) {
+                pcTile.openOptions(mapToItem(pcContextMenuLoader, mouse.x, mouse.y))
+            }
         }
 
-        Keys.onMenuPressed: openOptions(false)
+        Keys.onMenuPressed: openOptions()
 
         Keys.onDeletePressed: {
             deletePcDialog.pcIndex = index
