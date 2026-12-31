@@ -1849,7 +1849,7 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
             // until the preceding refresh with Frame Pacing. Its
             // deadline is the cutoff of the refresh it is planned on.
             const auto plan = m_RefreshSlots.plan(readyTargetUs, decision.sourceTimeUs, nowUs,
-                                                 frame.frameNumber(), cadence.phaseDiscontinuity);
+                                                 frame.frameNumber(), cadence.phaseDiscontinuity, m_SourcePeriodUs);
             decision.trajectory.resyncRecommended = plan.valid &&
                 plan.release != Vrr13::RefreshSlots::Release::None;
             decision.replacementWaitUs = 0;

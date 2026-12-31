@@ -236,9 +236,10 @@ public:
     }
 
     // Plan a frame expected to be ready for submission at readyUs. Use its
-    // source clock position when continuous, and frame numbers to detect skips.
+    // source clock position when continuous, the fitted source period to
+    // distinguish multi-refresh cadence, and frame numbers to detect skips.
     Plan plan(uint64_t readyUs, uint64_t sourceUs, uint64_t nowUs, int frameNumber = -1,
-              bool sourceDiscontinuity = false)
+              bool sourceDiscontinuity = false, uint64_t sourcePeriodUs = 0)
     {
         Plan p;
         m_PendingValid = false;
@@ -288,13 +289,18 @@ public:
             }
             if (m_ReleasePending && steps > 1) --steps;
             uint64_t cadence = (trackPhase ? m_LastCadenceUs : m_LastShownUs) + steps * period;
+            const bool singleRefreshCadence = sourcePeriodUs && sourcePeriodUs < period + period / 2;
             p.holdUntilUs = m_LastShownUs + m_Config.guardUs;
             if (unsettledSource) {
                 // Start at the first free refresh when the source phase jumps.
                 cadence = std::max(p.earliestRefreshUs, m_LastShownUs + period);
             }
-            else if (m_Config.cadencePolicy == CadencePolicy::BoundAllIntervals) {
-                // Replay of the policy that bounded every interval by readiness.
+            else if (m_Config.cadencePolicy == CadencePolicy::BoundAllIntervals ||
+                     (reconcileOccupancy && !skipped && singleRefreshCadence)) {
+                // When the fitted interval rounds to one refresh, a long
+                // interval followed by a phase reset can repeatedly leave
+                // a usable slot empty. Let readiness account for any extra
+                // slots. Historical BoundAllIntervals did this at every rate.
                 cadence = std::min(cadence, std::max(m_LastShownUs + period, p.earliestRefreshUs));
             }
             else if (trackPhase || m_Config.cadencePolicy == CadencePolicy::SkippedFrames) {

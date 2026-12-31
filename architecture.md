@@ -1343,8 +1343,11 @@ intermediate revisions (4–6).
   readiness. Rendering starts immediately; nothing is retimed within a refresh.
 - With Frame Pacing, consecutive frames carry the rounding error across
   source intervals. This preserves fractional rates and lets a short interval
-  offset a longer one. Submission waits for the refresh before the intended
-  slot and for the previous frame's occupied refresh to pass. After skipped
+  offset a longer one. When the fitted source interval rounds to one refresh,
+  a long interval can use an earlier free slot if the frame is ready.
+  This prevents repeated phase resets from adding a refresh each cycle.
+  For slower cadences submission waits for the refresh before the intended
+  slot. Both paths wait for the previous occupied refresh to pass. After skipped
   frames, the survivor can take the first available slot. The original source
   phase still governs whether the next frame is late. A source discontinuity
   starts a new phase. Without Frame Pacing the worker submits when ready.

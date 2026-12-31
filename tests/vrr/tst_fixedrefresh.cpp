@@ -655,6 +655,30 @@ void testDxgiVariableCadence(size_t halfCycle, uint32_t stepTicks)
           halfCycle, outcome.dropped, maxResidenceUs);
 }
 
+void testDxgiRecurringDiscontinuity(bool irregular)
+{
+    // A cycle of 30 ms, 3 1/3 ms, 16 2/3 ms restarts the cadence fit
+    // every three frames. Varying the offset also exercises fits just
+    // below 60 FPS. Decode follows RTP and the average stays at 60 FPS.
+    const Policy paced{irregular ? "DXGI variable offsets" : "DXGI recurring discontinuity", true, true, true};
+    std::vector<FrameResult> results;
+    const auto outcome = run(paced, 1, Queue::Fifo, irregular ? 13000 : 2000, [irregular](size_t i, Rng& rng) {
+        Input input;
+        input.extraRtpTicks = irregular ? uint32_t(rng.below(1400)) : (i % 3 == 0 ? 1200 : 0);
+        input.readyDelayUs = input.extraRtpTicks * 100 / 9;
+        return input;
+    }, 1800, 60, 60, 60, &results);
+    uint64_t maxResidenceUs = 0;
+    for (const auto& frame : results) {
+        if (frame.submissionUs)
+            maxResidenceUs = std::max(maxResidenceUs, frame.submissionUs - frame.decodedUs);
+    }
+    check(outcome.dropped == 0 && outcome.events == 0 && maxResidenceUs < 33334, paced.name,
+          "show each frame on a consecutive refresh without building a worker backlog",
+          "%.0f drops, %.0f uneven intervals, max residence %" PRIu64 " us",
+          outcome.dropped, outcome.events, maxResidenceUs);
+}
+
 void testReturnAfterSourceGap(bool twoEarly = false, bool dxgi = false)
 {
     const Policy paced{"60-on-60/source-gap", true, true, dxgi};
@@ -764,6 +788,10 @@ int main(int argc, char** argv)
         {"extended-source-gap", [] { testReturnAfterSourceGap(true); }},
         {"dxgi-source-gap", [] { testReturnAfterSourceGap(true, true); }},
         {"dxgi-60hz", [] { testLongIntegralCadence(60, 60, 9000, 60000, true); }},
+        {"dxgi-discontinuity", [] {
+            testDxgiRecurringDiscontinuity(false);
+            testDxgiRecurringDiscontinuity(true);
+        }},
         {"dxgi-variable", [] {
             testDxgiVariableCadence(1, 900);
             testDxgiVariableCadence(4, 450);
