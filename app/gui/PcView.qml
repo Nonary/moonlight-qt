@@ -10,6 +10,7 @@ import StreamingPreferences 1.0
 import SystemProperties 1.0
 import SdlGamepadKeyNavigation 1.0
 import "ConsoleStyle.js" as Style
+import "PopupFocus.js" as PopupFocus
 
 CenteredGridView {
     property ComputerModel computerModel : createModel()
@@ -233,7 +234,19 @@ CenteredGridView {
             id: pcContextMenuLoader
             asynchronous: true
             sourceComponent: NavigableMenu {
+                id: pcContextMenu
                 initiator: pcContextMenuLoader.parent
+                Connections {
+                    target: pcContextMenu.visible ? pcGrid.computerModel : null
+                    function onModelAboutToBeReset() {
+                        // Discovery destroys the menu before it can restore focus.
+                        // Focus rests on the root during exit and is null while inactive.
+                        if (pcGrid.StackView.status !== StackView.Active || PopupFocus.hasVisibleModal()) return
+                        var focused = pcGrid.Window.activeFocusItem
+                        if (pcContextMenu.activeFocus || !focused || focused === pcGrid.Window.contentItem)
+                            pcGrid.forceActiveFocus()
+                    }
+                }
                 MenuItem {
                     text: qsTr("PC Status: %1").arg(model.online ? qsTr("Online") : qsTr("Offline"))
                     font.bold: true

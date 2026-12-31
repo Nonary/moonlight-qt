@@ -103,6 +103,11 @@ class ControllerNavigationTest : public QObject {
         engine.load(QUrl("qrc:/gui/main.qml"));
         return qobject_cast<QQuickWindow*>(engine.rootObjects().value(0));
     }
+    static QObject* focusedOpenMenu(QQuickWindow* root) {
+        auto* action = root->activeFocusItem();
+        auto* menu = action ? action->property("menu").value<QObject*>() : nullptr;
+        return menu && menu->property("opened").toBool() ? menu : nullptr;
+    }
     void button(Uint32 type, Uint8 button, Sint32 controller = 1) {
         SDL_Event event {};
         event.type = type;
@@ -514,11 +519,9 @@ private slots:
         QTRY_VERIFY(host->hasActiveFocus());
 
         QVERIFY(QMetaObject::invokeMethod(root, "activateOptions"));
-        QObject* menu = nullptr;
-        QTRY_VERIFY(root->activeFocusItem() &&
-                    (menu = root->activeFocusItem()->property("menu").value<QObject*>()));
+        QTRY_VERIFY(focusedOpenMenu(root));
+        auto* menu = focusedOpenMenu(root);
         QCOMPARE(menu->property("initiator").value<QQuickItem*>(), host);
-        QTRY_VERIFY(menu->property("opened").toBool());
         QCOMPARE(menu->property("width").toReal(), 280 * scale);
         auto* content = menu->property("contentItem").value<QQuickItem*>();
         QVERIFY(content);
@@ -545,21 +548,62 @@ private slots:
 
         const QPoint offset(72, 160);
         QTest::mouseClick(root, Qt::RightButton, Qt::NoModifier, host->mapToScene(offset).toPoint());
-        QObject* menu = nullptr;
-        QTRY_VERIFY(root->activeFocusItem() &&
-                    (menu = root->activeFocusItem()->property("menu").value<QObject*>()));
+        QTRY_VERIFY(focusedOpenMenu(root));
+        QPointer<QObject> menu = focusedOpenMenu(root);
         QCOMPARE(menu->property("initiator").value<QQuickItem*>(), host);
-        QTRY_VERIFY(menu->property("opened").toBool());
         QCOMPARE(menu->property("x").toReal(), offset.x());
         QCOMPARE(menu->property("y").toReal(), offset.y());
 
         QTest::keyClick(root, Qt::Key_Escape);
-        QTRY_VERIFY(!menu->property("visible").toBool());
+        QTRY_VERIFY(menu && !menu->property("visible").toBool());
         QTRY_VERIFY(host->hasActiveFocus());
         QTest::keyClick(root, Qt::Key_Menu);
-        QTRY_VERIFY(menu->property("opened").toBool());
+        QTRY_VERIFY(menu && focusedOpenMenu(root) == menu);
         QCOMPARE(menu->property("x").toReal(), 0);
         QCOMPARE(menu->property("y").toReal(), 0);
+    }
+    void pcOptionsRemainReachableAfterHostReset_data() {
+        QTest::addColumn<bool>("dismiss");
+        QTest::addColumn<bool>("inactive");
+        QTest::newRow("open") << false << false;
+        QTest::newRow("closing") << true << false;
+        QTest::newRow("inactive") << false << true;
+    }
+    void pcOptionsRemainReachableAfterHostReset() {
+        QFETCH(bool, dismiss);
+        QFETCH(bool, inactive);
+        QQmlApplicationEngine engine;
+        auto* root = loadPcView(engine);
+        QVERIFY(root);
+        root->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        auto* grid = root->findChild<QQuickItem*>("Computers");
+        QVERIFY(grid);
+        auto* model = qobject_cast<MutableConsoleHostModel*>(grid->property("computerModel").value<QObject*>());
+        QVERIFY(model);
+        QTRY_VERIFY(grid->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Menu);
+        QTRY_VERIFY(focusedOpenMenu(root));
+        QPointer<QObject> oldMenu = focusedOpenMenu(root);
+        if (dismiss) QTest::keyClick(root, Qt::Key_Escape);
+        if (inactive) {
+            window.requestActivate();
+            QTRY_COMPARE(QGuiApplication::focusWindow(), &window);
+        }
+
+        // Discovery replaces the delegates, including the one that owns the open menu.
+        model->reverseHosts();
+        QTRY_VERIFY(oldMenu.isNull());
+        if (inactive) {
+            QCOMPARE(QGuiApplication::focusWindow(), &window);
+            root->requestActivate();
+            QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        }
+        QTRY_VERIFY(grid->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Menu);
+        QTRY_VERIFY(focusedOpenMenu(root));
+        QCOMPARE(focusedOpenMenu(root)->property("initiator").value<QQuickItem*>(),
+                 grid->property("currentItem").value<QQuickItem*>());
     }
     void recentGameActionsFollowIdentityAfterCatalogueRowsMove() {
         QSettings().remove("ui/selectedApps/host-one");
