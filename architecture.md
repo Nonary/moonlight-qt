@@ -2249,8 +2249,11 @@ the sum of the measured device pull and host burst sizes plus a safety margin.
 The margin starts at `ML_AUDIO_MARGIN_MS` (default 5 ms, range 1–20 ms), grows
 on empty queues during streaming and decays after 15 minutes without one.
 The renderer compensates for clock drift by occasionally resampling a packet
-to one frame more or less. It drops packets when SDL exceeds the target by
-over 30 ms and primes with silence at startup and after gaps over 100 ms.
+to one frame more or less. It normally drops packets when SDL exceeds the
+target by over 30 ms. For larger periods it allows enough room for the
+regular queue swing and startup fill, using SDL's reported period until
+it measures actual pulls. The monitor and submitter both treat gaps over
+100 ms as silence. Playback starts and resumes with silence up to the target.
 Once a minute it logs queue levels, rate correction and frame counts. These queue
 measurements exclude downstream device buffering and video scheduling.
 

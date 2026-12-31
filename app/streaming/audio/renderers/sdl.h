@@ -22,7 +22,7 @@ public:
 
 private:
     bool submitAudioLegacy(int bytesWritten);
-    void trackBurst(int frames, Uint64 gapUs, Uint64 now);
+    void trackBurst(int frames, bool sameBurst, Uint64 now);
     void queueSilence(int frames);
 
     static int SDLCALL driftMonitorThreadProc(void* context);
@@ -38,6 +38,7 @@ private:
     int m_SampleRate;
     int m_Channels;
     int m_BytesPerFrame;
+    int m_ReportedPullFrames;
     int m_InitialMarginFrames;
     float* m_GlideBuffer;
     void* m_SilenceBuffer;
@@ -47,6 +48,7 @@ private:
 
     // Written by submitAudio(), read by the monitor thread
     std::atomic<Uint64> m_LastPacketTime;
+    std::atomic<bool> m_QueueWritePending;
     std::atomic<Uint32> m_SubmittedFrames;
     std::atomic<int> m_BurstFrames;
     std::atomic<bool> m_RestartWindow;
@@ -57,6 +59,7 @@ private:
 
     // Written by the monitor thread, read by submitAudio()
     std::atomic<int> m_TargetFrames;
+    std::atomic<int> m_QueueLimitFrames;
     std::atomic<float> m_CorrectionPpm;
 
     // Used only by submitAudio()

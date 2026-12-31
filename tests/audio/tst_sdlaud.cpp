@@ -15,6 +15,7 @@ struct Simulation {
     int packet = 240;
     int burst = 480;
     int pull = 480;
+    int reportedPull = 0;
     int ppm = 0;
     int seconds = 120;
     bool legacy = false;
@@ -30,6 +31,7 @@ struct Simulation {
     int queued = 0;
     int inserted = 0;
     int removed = 0;
+    int dropped = 0;
     int underruns = 0;
     int lateUnderruns = 0;
     int reports = 0;
@@ -45,7 +47,9 @@ struct Simulation {
     void submitBurst() {
         ++bursts;
         for (int i = 0; i < burst; i += packet) {
+            const int before = queued;
             if (!renderer->submitAudio(packet * bytesPerFrame)) std::abort();
+            if (before == queued) ++dropped;
         }
     }
 
@@ -55,7 +59,8 @@ struct Simulation {
         if (tick > (seconds - 60) * 1000) last += queued / (48.0 * 60000);
         if (++tick > seconds * 1000) throw EndSimulation{};
         now = 1000000 + Uint64(tick) * 1000;
-        if ((tick - 1) * 48 % pull == 0 && tick > 1) {
+        // A power-of-two device period need not span an integer number of milliseconds.
+        if (tick > 1 && (tick - 1) * 48 / pull != (tick - 2) * 48 / pull) {
             if (queued < pull) {
                 ++underruns;
                 if (tick > (seconds - 60) * 1000) ++lateUnderruns;
@@ -109,6 +114,11 @@ void check(bool passed, const char* message) {
 }
 
 int LiGetPendingAudioDuration() { return sim.pendingMs; }
+SDL_AudioDeviceID SDL_OpenAudioDevice(const char*, int, SDL_AudioSpec* want, SDL_AudioSpec* have, int) {
+    *have = *want;
+    have->samples = sim.reportedPull ? sim.reportedPull : sim.pull;
+    return 1;
+}
 const char* SDL_getenv(const char* name) {
     if (!std::strcmp(name, "ML_AUDIO_MARGIN_MS")) return sim.margin;
     return sim.legacy ? "0" : nullptr;
@@ -217,6 +227,7 @@ int main() {
     sim = {};
     sim.burst = sim.packet;
     sim.pull = 720;
+    sim.reportedPull = 1440;
     sim.run("coincident pulls");
     check(std::abs(sim.last - 15) < 0.5 &&
           std::strstr(sim.report, "device pulls 720 frames, host bursts 240 frames"), "pull and burst sizes");
@@ -227,6 +238,23 @@ int main() {
     sim.ppm = 150;
     sim.run("10 ms packets");
     check(!sim.underruns && std::abs(sim.last - 26.5) < 1, "30 ms device with long packets");
+
+    for (int pull : {48, 2048, 2880, 4096, 8192, 16384}) {
+        sim = {};
+        sim.pull = pull;
+        sim.ppm = -15;
+        sim.run("device period");
+        const double target = (pull + sim.burst) / 96.0 + 5;
+        check(!sim.underruns && !sim.dropped && std::abs(sim.last - target) < 0.5,
+              "regular device pulls must fit without backlog drops or margin growth");
+    }
+
+    sim = {};
+    sim.packet = sim.burst = 2880;
+    sim.ppm = 150;
+    sim.run("60 ms packets");
+    check(sim.reports && sim.removed > sim.inserted && std::abs(sim.last - 41.5) < 1,
+          "continuous packets below the restart interval keep the monitor running");
 
     sim = {};
     sim.burst = sim.packet;

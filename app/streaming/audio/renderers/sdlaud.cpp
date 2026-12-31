@@ -39,10 +39,10 @@
 // low point sweeps through a whole device period every several minutes (about every 11 at a 15 ppm
 // mismatch), so a raised margin has to outlast that cycle to protect the next low point.
 //
-// A queue more than 30 ms above target (a backlog after a network stall) is cut back by dropping
-// whole packets, since gliding would take too long. When packets resume after more than 100 ms
-// without any (the host stops sending during silence), the queue is primed with silence up to the
-// target so the first pulls cannot underrun.
+// Cut back a backlog by dropping whole packets, since gliding it away would take too long.
+// Allow 30 ms above target or enough for the normal queue swing on large-period devices.
+// When packets resume after more than 100 ms without any (the host stops sending during silence),
+// prime the queue with silence up to the target to protect the first pulls.
 //
 // ML_AUDIO_DRIFT_CONTROL=0 restores the previous behavior.
 // ------------------------------------------------------------------------------------------------
@@ -56,11 +56,12 @@ constexpr int kMarginStepMs = 2;
 constexpr int kMaxMarginMs = 20;
 constexpr int kMarginHoldSeconds = 900;
 constexpr int kMarginDecaySeconds = 300;
-constexpr int kHardCapAboveTargetMs = 30;
+constexpr int kBacklogMs = 30;
+constexpr int kFallbackPeriodMs = 10;
 constexpr int kHistorySeconds = 600;
 constexpr int kStatsSeconds = 60;
-constexpr Uint64 kRestartGapUs = 100000;
-constexpr Uint64 kSameBurstGapUs = 2000;
+constexpr Uint64 kRestartGapMs = 100;
+constexpr Uint64 kSameBurstGapMs = 2;
 
 // Resamples one packet of interleaved float audio from inFrames to inFrames + delta frames
 // (delta is +1 or -1) by sweeping the read position evenly from the first input frame to the
@@ -110,6 +111,7 @@ SdlAudioRenderer::SdlAudioRenderer()
       m_SampleRate(0),
       m_Channels(0),
       m_BytesPerFrame(0),
+      m_ReportedPullFrames(0),
       m_InitialMarginFrames(0),
       m_GlideBuffer(nullptr),
       m_SilenceBuffer(nullptr),
@@ -117,6 +119,7 @@ SdlAudioRenderer::SdlAudioRenderer()
       m_DriftMonitorThread(nullptr),
       m_StopDriftMonitor(false),
       m_LastPacketTime(0),
+      m_QueueWritePending(false),
       m_SubmittedFrames(0),
       m_BurstFrames(0),
       m_RestartWindow(false),
@@ -125,6 +128,7 @@ SdlAudioRenderer::SdlAudioRenderer()
       m_FramesInserted(0),
       m_PacketsDropped(0),
       m_TargetFrames(0),
+      m_QueueLimitFrames(0),
       m_CorrectionPpm(0.0f),
       m_GlideAccumulator(0.0),
       m_PrevPacketTime(0),
@@ -208,10 +212,16 @@ bool SdlAudioRenderer::prepareForPlayback(const OPUS_MULTISTREAM_CONFIGURATION* 
         }
         m_InitialMarginFrames = marginMs * m_SampleRate / 1000;
 
-        // Until the monitor has measured them, assume 10 ms device pulls and 10 ms host
-        // bursts (the usual shared-mode device period and host capture period).
-        // Keep the fallback out of the monitor's history until a real burst is measured.
-        m_TargetFrames = m_SampleRate / 100 + m_InitialMarginFrames;
+        // Use typical 10 ms periods for the initial prime. SDL's reported
+        // buffer size can differ from the actual device pulls.
+        const int fallback = kFallbackPeriodMs * m_SampleRate / 1000;
+        m_ReportedPullFrames = have.samples ? have.samples : fallback;
+        const int target = fallback + m_InitialMarginFrames;
+        m_TargetFrames = target;
+        // The first pull can come a full device period after priming, just
+        // after a host burst. The queue check excludes the incoming packet.
+        const int startupSwing = m_ReportedPullFrames + SDL_max(0, fallback - opusConfig->samplesPerFrame);
+        m_QueueLimitFrames = target + SDL_max(startupSwing, kBacklogMs * m_SampleRate / 1000);
 
         m_GlideBuffer = (float*)SDL_malloc(m_FrameSize + m_BytesPerFrame);
         m_SilenceFrames = m_SampleRate * 60 / 1000;
@@ -312,20 +322,20 @@ bool SdlAudioRenderer::submitAudio(int bytesWritten)
     }
 
     const Uint64 now = SDL_GetPerformanceCounter();
-    const Uint64 gapUs = m_PrevPacketTime == 0 ?
-        UINT64_MAX : (now - m_PrevPacketTime) * 1000000 / SDL_GetPerformanceFrequency();
+    const Uint64 freq = SDL_GetPerformanceFrequency();
+    const Uint64 gap = m_PrevPacketTime == 0 ? UINT64_MAX : now - m_PrevPacketTime;
     m_PrevPacketTime = now;
 
     const int frames = bytesWritten / m_BytesPerFrame;
     const int queued = (int)(SDL_GetQueuedAudioSize(m_AudioDevice) / (Uint32)m_BytesPerFrame);
-    const int target = m_TargetFrames.load(std::memory_order_relaxed);
 
-    trackBurst(frames, gapUs, now);
+    trackBurst(frames, gap < freq * kSameBurstGapMs / 1000, now);
 
-    if (gapUs > kRestartGapUs) {
+    if (gap > freq * kRestartGapMs / 1000) {
         // First packet, or audio resumed after the host stopped sending (it does during
         // silence). Prime the queue to the target so the first pulls can't run dry, and
         // have the monitor start a fresh measurement.
+        const int target = m_TargetFrames.load(std::memory_order_relaxed);
         if (queued < target) {
             queueSilence(target - queued);
         }
@@ -336,7 +346,7 @@ bool SdlAudioRenderer::submitAudio(int bytesWritten)
         // SDL used up everything we had while packets were still flowing
         m_Underruns++;
     }
-    else if (queued > target + kHardCapAboveTargetMs * m_SampleRate / 1000) {
+    else if (queued > m_QueueLimitFrames.load(std::memory_order_relaxed)) {
         // A backlog, typically right after a network stall. Gliding it away would take too long.
         m_PacketsDropped++;
         m_LastPacketTime = now;
@@ -372,6 +382,9 @@ bool SdlAudioRenderer::submitAudio(int bytesWritten)
         }
     }
 
+    // SDL can expose the new level before SDL_QueueAudio returns. Mark that
+    // interval until the matching frame count is visible to the monitor.
+    m_QueueWritePending = true;
     if (SDL_QueueAudio(m_AudioDevice, data, (Uint32)bytes) < 0) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "Failed to queue audio sample: %s",
@@ -380,6 +393,7 @@ bool SdlAudioRenderer::submitAudio(int bytesWritten)
     else {
         m_SubmittedFrames += bytes / m_BytesPerFrame;
     }
+    m_QueueWritePending = false;
 
     return true;
 }
@@ -413,10 +427,10 @@ bool SdlAudioRenderer::submitAudioLegacy(int bytesWritten)
     return true;
 }
 
-void SdlAudioRenderer::trackBurst(int frames, Uint64 gapUs, Uint64 now)
+void SdlAudioRenderer::trackBurst(int frames, bool sameBurst, Uint64 now)
 {
     // Packets that arrive within 2 ms of each other came from the same host capture period
-    if (gapUs < kSameBurstGapUs) {
+    if (sameBurst) {
         m_CurrentBurstFrames += frames;
     }
     else {
@@ -469,8 +483,11 @@ void SdlAudioRenderer::driftMonitorLoop()
     std::vector<int> pullHistory(kHistorySeconds, 0);
     std::vector<int> burstHistory(kHistorySeconds, 0);
     int historyPos = 0;
-    int pullFrames = m_SampleRate / 100;
-    int burstFrames = m_SampleRate / 100;
+    const int fallback = kFallbackPeriodMs * m_SampleRate / 1000;
+    // Use SDL's period if there are too few pulls to measure. Neither
+    // fallback should enter the history and outlive a real measurement.
+    int pullFrames = m_ReportedPullFrames;
+    int burstFrames = fallback;
 
     std::vector<int> pulls;
     pulls.reserve(1024);
@@ -522,7 +539,7 @@ void SdlAudioRenderer::driftMonitorLoop()
 
         // The host stops sending during silence. Don't let the empty queue that leaves
         // behind count toward the average.
-        if (lastPacket == 0 || now - lastPacket > freq / 20) {
+        if (lastPacket == 0 || now - lastPacket > freq * kRestartGapMs / 1000) {
             m_CorrectionPpm = 0.0f;
             resetWindow(now);
             continue;
@@ -536,11 +553,12 @@ void SdlAudioRenderer::driftMonitorLoop()
         levelMax = SDL_max(levelMax, level);
         // A device pull can coincide with a packet on every tick for minutes. Add
         // back successful writes (including glides) to recover the actual pull.
-        // Skip ambiguous snapshots if the submitter advanced during the SDL read.
-        if (submitted == m_SubmittedFrames) {
+        // Check for an unfinished write first, then for a completed write
+        // since the initial counter read. The next clean sample spans both.
+        if (!m_QueueWritePending && submitted == m_SubmittedFrames) {
             if (prevLevel >= 0) {
                 const int pulled = prevLevel + (int)(submitted - prevSubmitted) - level;
-                if (pulled >= 64) {
+                if (pulled > 0) {
                     pulls.push_back(pulled);
                 }
             }
@@ -554,7 +572,9 @@ void SdlAudioRenderer::driftMonitorLoop()
 
         // Once a second: update the size estimates, the margin, the target and the correction
         int pullMedian = 0;
-        if (pulls.size() >= 20) {
+        // Three samples suffice to reject a single outlier. An 8192-frame
+        // period at 48 kHz yields only five or six pulls per window.
+        if (pulls.size() >= 3) {
             std::nth_element(pulls.begin(), pulls.begin() + pulls.size() / 2, pulls.end());
             pullMedian = pulls[pulls.size() / 2];
         }
@@ -593,8 +613,12 @@ void SdlAudioRenderer::driftMonitorLoop()
                         (int)((now - lastUnderrun) / freq / 60), marginFrames / framesPerMs);
         }
 
-        const int target = (pullFrames + burstFrames) / 2 + marginFrames;
+        const int halfSwing = (pullFrames + burstFrames) / 2;
+        const int target = halfSwing + marginFrames;
         m_TargetFrames = target;
+        // A peak can still include the startup fill while the controller
+        // glides toward the measured target. Don't trim it as a backlog.
+        m_QueueLimitFrames = target + SDL_max(halfSwing + fallback, kBacklogMs * m_SampleRate / 1000);
 
         const double average = levelSum / levelCount;
         const double correction = SDL_clamp(kGainPpmPerMs * (average - target) / framesPerMs,

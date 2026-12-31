@@ -36,10 +36,7 @@ constexpr int SDL_LOG_CATEGORY_APPLICATION = 0;
 inline int SDL_WasInit(int) { return 0; }
 inline int SDL_InitSubSystem(int) { return 0; }
 inline void SDL_QuitSubSystem(int) {}
-inline SDL_AudioDeviceID SDL_OpenAudioDevice(const char*, int, SDL_AudioSpec* want, SDL_AudioSpec* have, int) {
-    *have = *want;
-    return 1;
-}
+SDL_AudioDeviceID SDL_OpenAudioDevice(const char*, int, SDL_AudioSpec* want, SDL_AudioSpec* have, int);
 inline void SDL_CloseAudioDevice(SDL_AudioDeviceID) {}
 inline void SDL_PauseAudioDevice(SDL_AudioDeviceID, int) {}
 inline const char* SDL_GetError() { return ""; }
