@@ -26,11 +26,20 @@ bool vrrDecodeReadinessOrderValid(uint64_t decoderOutputUs, uint64_t readyUs,
                                   bool readinessExcludesQueue,
                                   bool readinessUsesPostWaitClock,
                                   bool completionObserved,
-                                  bool readinessStateAvailable)
+                                  bool readinessStateAvailable,
+                                  bool completionExact)
 {
     if (!decoderOutputUs || decoderOutputUs > arrivalUs || readyUs < decoderOutputUs)
         return false;
     if (decisionValid && readyUs > decisionUs) return false;
+    if (completionExact) {
+        // The backend's own completion timestamp may precede the dequeue: the
+        // decode finished while the frame waited for the worker. A worker
+        // that did wait saw it complete during that wait.
+        return completionObserved && decisionValid && dequeueUs >= arrivalUs &&
+            decisionUs >= dequeueUs && decodeWaitUs <= decisionUs - dequeueUs &&
+            (decodeWaitUs == 0 || readyUs >= dequeueUs);
+    }
     if (completionObserved) {
         return decisionValid && dequeueUs >= arrivalUs && readyUs >= dequeueUs &&
             decodeWaitUs <= readyUs - dequeueUs;
@@ -635,24 +644,47 @@ bool vrrPeriodPicosecondsFromRefreshRational(
     refreshNumerator /= divisor;
     refreshDenominator /= divisor;
     constexpr uint64_t picosecondsPerSecond = 1000000000000ULL;
-    if (refreshDenominator >
-            std::numeric_limits<uint64_t>::max() /
-                picosecondsPerSecond) {
+    constexpr uint64_t maximum = std::numeric_limits<uint64_t>::max();
+    const uint64_t wholeSeconds = refreshDenominator / refreshNumerator;
+    if (wholeSeconds > maximum / picosecondsPerSecond) {
         return false;
     }
-    const uint64_t scaledDenominator =
-        refreshDenominator * picosecondsPerSecond;
-    periodPicoseconds = scaledDenominator / refreshNumerator;
-    const uint64_t remainder =
-        scaledDenominator % refreshNumerator;
-    if (remainder >=
-            refreshNumerator / 2 + refreshNumerator % 2) {
-        if (periodPicoseconds ==
-                std::numeric_limits<uint64_t>::max()) {
-            return false;
-        }
-        ++periodPicoseconds;
+
+    uint64_t remainder = refreshDenominator % refreshNumerator;
+    uint64_t fraction = 0;
+    if (remainder <= maximum / picosecondsPerSecond) {
+        const uint64_t scaled = remainder * picosecondsPerSecond;
+        fraction = scaled / refreshNumerator;
+        remainder = scaled % refreshNumerator;
     }
+    else {
+        // Generate the fractional digits without forming a scaled product
+        // that can overflow even when the final period fits.
+        for (uint64_t place = picosecondsPerSecond; place > 1; place /= 10) {
+            const uint64_t previousRemainder = remainder;
+            remainder = 0;
+            unsigned digit = 0;
+            for (unsigned i = 0; i < 10; ++i) {
+                if (remainder >= refreshNumerator - previousRemainder) {
+                    remainder -= refreshNumerator - previousRemainder;
+                    ++digit;
+                }
+                else {
+                    remainder += previousRemainder;
+                }
+            }
+            fraction = fraction * 10 + digit;
+        }
+    }
+    if (remainder >= refreshNumerator / 2 + refreshNumerator % 2) {
+        ++fraction;
+    }
+
+    const uint64_t whole = wholeSeconds * picosecondsPerSecond;
+    if (fraction > maximum - whole) {
+        return false;
+    }
+    periodPicoseconds = whole + fraction;
     return periodPicoseconds != 0;
 }
 
@@ -1052,7 +1084,8 @@ bool isVrrDeferredGpuReadyOrderValid(
     uint64_t preparationEndUs,
     uint64_t presentStartUs, uint64_t presentEndUs,
     bool nativePresentTimingValid,
-    uint64_t nativePresentStartUs)
+    uint64_t nativePresentStartUs,
+    uint64_t compositionEnqueueEndUs)
 {
     // The current D3D11 final poll runs inside Present/cancellation and its
     // end is the start of the residual wait. Older preparation polls retain
@@ -1069,7 +1102,10 @@ bool isVrrDeferredGpuReadyOrderValid(
         waitReturnUs <= presentEndUs &&
         (!nativePresentTimingValid ||
          (nativePresentStartUs != 0 &&
-         waitReturnUs <= nativePresentStartUs));
+          (compositionEnqueueEndUs != 0 ?
+               nativePresentStartUs <= compositionEnqueueEndUs &&
+                   compositionEnqueueEndUs <= pollStartUs :
+               waitReturnUs <= nativePresentStartUs)));
 }
 
 bool isVrrGpuFencePollRelationshipValid(

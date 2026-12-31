@@ -31,7 +31,7 @@
 //
 //     target = (device pull size + host burst size) / 2 + safety margin
 //
-// Both sizes are measured: pulls by the monitor (each drop in the queue level), bursts by
+// Both sizes are measured: pulls by the monitor (queue drops adjusted for submissions), bursts by
 // submitAudio() (packets that arrive within 2 ms of each other). The margin covers network and
 // scheduling jitter. It starts at ML_AUDIO_MARGIN_MS (default 5 ms) and grows by 2 ms whenever the
 // queue runs dry while packets are flowing. After 15 minutes without that happening, it steps back
@@ -117,6 +117,7 @@ SdlAudioRenderer::SdlAudioRenderer()
       m_DriftMonitorThread(nullptr),
       m_StopDriftMonitor(false),
       m_LastPacketTime(0),
+      m_SubmittedFrames(0),
       m_BurstFrames(0),
       m_RestartWindow(false),
       m_Underruns(0),
@@ -209,7 +210,7 @@ bool SdlAudioRenderer::prepareForPlayback(const OPUS_MULTISTREAM_CONFIGURATION* 
 
         // Until the monitor has measured them, assume 10 ms device pulls and 10 ms host
         // bursts (the usual shared-mode device period and host capture period).
-        m_BurstFrames = m_SampleRate / 100;
+        // Keep the fallback out of the monitor's history until a real burst is measured.
         m_TargetFrames = m_SampleRate / 100 + m_InitialMarginFrames;
 
         m_GlideBuffer = (float*)SDL_malloc(m_FrameSize + m_BytesPerFrame);
@@ -294,6 +295,9 @@ bool SdlAudioRenderer::submitAudio(int bytesWritten)
     // Don't queue if there's already more than 30 ms of audio data waiting
     // in Moonlight's audio queue.
     if (LiGetPendingAudioDuration() > 30) {
+        if (m_DriftControl) {
+            m_PacketsDropped++;
+        }
         return true;
     }
 
@@ -345,9 +349,10 @@ bool SdlAudioRenderer::submitAudio(int bytesWritten)
     int bytes = bytesWritten;
 
     // Apply the speed correction the monitor asked for, at most one frame per packet
-    m_GlideAccumulator += m_CorrectionPpm.load(std::memory_order_relaxed) * 1e-6 * frames;
-    m_GlideAccumulator = SDL_clamp(m_GlideAccumulator, -1.5, 1.5);
     if (frames >= 32) {
+        // Limit the increment for long packets without losing the fractional carry.
+        const double adjustment = m_CorrectionPpm.load(std::memory_order_relaxed) * 1e-6 * frames;
+        m_GlideAccumulator += SDL_clamp(adjustment, -1.0, 1.0);
         int delta = 0;
         if (m_GlideAccumulator >= 1.0) {
             delta = -1;
@@ -371,6 +376,9 @@ bool SdlAudioRenderer::submitAudio(int bytesWritten)
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "Failed to queue audio sample: %s",
                      SDL_GetError());
+    }
+    else {
+        m_SubmittedFrames += bytes / m_BytesPerFrame;
     }
 
     return true;
@@ -457,9 +465,7 @@ void SdlAudioRenderer::driftMonitorLoop()
     const int marginDecay = m_SampleRate / 2000;
 
     // Per-second medians of the device pull size and the host burst size over the last
-    // 10 minutes. The estimate is their maximum: a packet arriving in the same millisecond as
-    // a pull hides part of that pull, which can only make it look smaller, and with two
-    // nearly equal clocks that alignment can persist for minutes.
+    // 10 minutes. Keep the largest typical sizes across changes in burst and pull cadence.
     std::vector<int> pullHistory(kHistorySeconds, 0);
     std::vector<int> burstHistory(kHistorySeconds, 0);
     int historyPos = 0;
@@ -473,6 +479,7 @@ void SdlAudioRenderer::driftMonitorLoop()
     int levelMin = INT_MAX;
     int levelMax = 0;
     int prevLevel = -1;
+    Uint32 prevSubmitted = 0;
 
     int marginFrames = m_InitialMarginFrames;
     Uint32 seenUnderruns = 0;
@@ -502,6 +509,9 @@ void SdlAudioRenderer::driftMonitorLoop()
 
     while (!m_StopDriftMonitor) {
         SDL_Delay(1);
+        // Read the packet timestamp first. A newer packet arriving between reads must
+        // not make unsigned subtraction below look like a long silence.
+        const Uint64 lastPacket = m_LastPacketTime;
         const Uint64 now = SDL_GetPerformanceCounter();
 
         if (m_RestartWindow.exchange(false)) {
@@ -512,23 +522,31 @@ void SdlAudioRenderer::driftMonitorLoop()
 
         // The host stops sending during silence. Don't let the empty queue that leaves
         // behind count toward the average.
-        const Uint64 lastPacket = m_LastPacketTime;
         if (lastPacket == 0 || now - lastPacket > freq / 20) {
+            m_CorrectionPpm = 0.0f;
             resetWindow(now);
             continue;
         }
 
+        const Uint32 submitted = m_SubmittedFrames;
         const int level = (int)(SDL_GetQueuedAudioSize(m_AudioDevice) / (Uint32)m_BytesPerFrame);
         levelSum += level;
         levelCount++;
         levelMin = SDL_min(levelMin, level);
         levelMax = SDL_max(levelMax, level);
-        if (prevLevel >= 0 && prevLevel - level >= 64) {
-            // SDL pulled a device period (part of it may be hidden by a packet that
-            // arrived in the same millisecond)
-            pulls.push_back(prevLevel - level);
+        // A device pull can coincide with a packet on every tick for minutes. Add
+        // back successful writes (including glides) to recover the actual pull.
+        // Skip ambiguous snapshots if the submitter advanced during the SDL read.
+        if (submitted == m_SubmittedFrames) {
+            if (prevLevel >= 0) {
+                const int pulled = prevLevel + (int)(submitted - prevSubmitted) - level;
+                if (pulled >= 64) {
+                    pulls.push_back(pulled);
+                }
+            }
+            prevSubmitted = submitted;
+            prevLevel = level;
         }
-        prevLevel = level;
 
         if (now - windowStart < freq) {
             continue;
@@ -554,11 +572,12 @@ void SdlAudioRenderer::driftMonitorLoop()
 
         const Uint32 underruns = m_Underruns;
         if (underruns != seenUnderruns) {
+            const Uint32 newUnderruns = underruns - seenUnderruns;
             seenUnderruns = underruns;
             lastUnderrun = now;
             lastMarginChange = now;
             if (marginFrames < marginMax) {
-                marginFrames = SDL_min(marginFrames + marginStep, marginMax);
+                marginFrames = SDL_min(marginFrames + (int)newUnderruns * marginStep, marginMax);
                 SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                             "Audio queue ran dry while streaming; raising the drift control margin to %.1f ms",
                             marginFrames / framesPerMs);

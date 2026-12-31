@@ -63,7 +63,7 @@ struct Encoder {
         input.plane_size_in_bytes[0] = y.size();
         input.plane_size_in_bytes[1] = u.size(); input.plane_size_in_bytes[2] = v.size();
         pyrowave_rate_control rate = { size_t(width) * height };
-        if (pyrowave_encoder_encode_cpu_synchronous(encoder, &input, &rate) != PYROWAVE_SUCCESS) return {};
+        if (pyrowave_encoder_encode_cpu(encoder, &input, &rate) != PYROWAVE_SUCCESS) return {};
         size_t count = 0;
         if (pyrowave_encoder_compute_num_packets(encoder, 1024, &count) != PYROWAVE_SUCCESS) return {};
         std::vector<pyrowave_packet> packets(count);

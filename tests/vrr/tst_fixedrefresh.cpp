@@ -1,0 +1,410 @@
+// Fixed-refresh contracts for the shared adaptive buffer.
+//
+// A fixed-refresh compositor latches the newest (mailbox) or oldest (FIFO)
+// submission at a cutoff before each refresh and shows it on that refresh. A
+// submission anywhere inside one refresh window therefore reaches the screen
+// at the same instant: the compositor absorbs it. Crossing a cutoff costs a
+// whole refresh. These scenarios drive the production controller through that
+// display, feed back its presentation reports the way the Vulkan presenter
+// does, and compare what reaches the screen with the source cadence.
+//
+// The comparison policy is the unified buffer as it ran on fixed refresh
+// before RefreshSlots: the VRR controller with a synchronized presenter.
+
+#include "vrrproductionsession.h"
+
+#include <algorithm>
+#include <cinttypes>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <deque>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_Failures = 0;
+int g_Checks = 0;
+
+void check(bool ok, const std::string& name, const char* contract, const char* format, ...)
+{
+    ++g_Checks;
+    if (ok) return;
+    ++g_Failures;
+    char detail[512];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(detail, sizeof(detail), format, args);
+    va_end(args);
+    std::printf("FAIL %s: %s (%s)\n", name.c_str(), contract, detail);
+}
+
+struct Rng {
+    uint64_t state;
+    uint64_t next() { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return state; }
+    uint64_t below(uint64_t n) { return n ? next() % n : 0; }
+};
+
+constexpr uint64_t kOriginUs = 50000000;
+constexpr uint64_t kBaseLatencyUs = 3000;
+constexpr int kDisplayHz = 120;
+constexpr double kRefreshUs = 1000000.0 / kDisplayHz;
+constexpr uint64_t kCutoffLeadUs = 1800;
+
+enum class Queue { Mailbox, Fifo };
+
+struct Input {
+    uint64_t readyDelayUs = 0;  // decode completion after the steady pipeline
+    uint64_t prepareUs = 1500;  // render preparation
+    uint64_t handoffUs = 0;     // worker wake and present-call delay after the target
+};
+
+struct Report { uint64_t id = 0, displayUs = 0, observedUs = 0; };
+
+class Display {
+public:
+    Display(uint64_t phaseUs, Queue queue) : m_PhaseUs(phaseUs), m_Queue(queue) {}
+
+    uint64_t refreshUs(uint64_t index) const { return m_PhaseUs + uint64_t(std::llround(double(index) * kRefreshUs)); }
+
+    void advance(uint64_t toUs)
+    {
+        // Each refresh latches what was submitted before its cutoff.
+        while (refreshUs(m_Next) <= toUs + kCutoffLeadUs) {
+            const uint64_t refresh = refreshUs(m_Next++);
+            if (m_Pending.empty()) continue;
+            const auto shown = m_Pending.front();
+            m_Pending.pop_front();
+            m_Shown.push_back({shown.first, refresh});
+            m_Reports.push_back({shown.second, refresh, refresh + 300});
+        }
+    }
+
+    void submit(uint64_t atUs, size_t frame, uint64_t id)
+    {
+        advance(atUs);
+        // A mailbox keeps only the newest image for the next refresh.
+        if (m_Queue == Queue::Mailbox && !m_Pending.empty()) {
+            ++m_Replaced;
+            m_Pending.clear();
+        }
+        m_Pending.push_back({frame, id});
+    }
+
+    std::optional<Report> poll(uint64_t nowUs)
+    {
+        if (m_Reports.empty() || m_Reports.front().observedUs > nowUs) return std::nullopt;
+        const auto report = m_Reports.front();
+        m_Reports.pop_front();
+        return report;
+    }
+
+    const std::vector<std::pair<size_t, uint64_t>>& shown() const { return m_Shown; }
+    size_t replaced() const { return m_Replaced; }
+
+private:
+    uint64_t m_PhaseUs;
+    Queue m_Queue;
+    uint64_t m_Next = 0;
+    std::deque<std::pair<size_t, uint64_t>> m_Pending;
+    std::vector<std::pair<size_t, uint64_t>> m_Shown;
+    std::deque<Report> m_Reports;
+    size_t m_Replaced = 0;
+};
+
+struct Outcome {
+    double events = 0, latencyUs = 0, p95LatencyUs = 0, score = 0;
+    double dropped = 0;
+};
+
+struct Policy {
+    const char* name;
+    bool fixedRefresh;
+    bool framePacing;
+};
+
+template<class MakeInput>
+Outcome run(const Policy& policy, int latencyMode, Queue queue, uint64_t phaseUs, MakeInput makeInput,
+            size_t frames, size_t scoreFrom, double sourceHz = 120.0)
+{
+    auto session = vrrProductionSession(latencyMode, kDisplayHz, kDisplayHz, policy.framePacing);
+    session.fixedRefresh = policy.fixedRefresh;
+    // Mailbox and FIFO both latch every present; neither is natively scheduled.
+    const auto parameters = vrrTimingParametersForSession(session, true, false);
+    VrrTimingController controller(session, true, parameters);
+    Display display(kOriginUs + kBaseLatencyUs + phaseUs, queue);
+    Rng rng{0x9E3779B97F4A7C15ull ^ (phaseUs * 2654435761ull) ^ uint64_t(latencyMode)};
+
+    std::vector<Input> inputs(frames + 1);
+    std::vector<uint64_t> source(frames + 1), decoded(frames + 1);
+    for (size_t i = 0; i <= frames; ++i) {
+        inputs[i] = makeInput(i, rng);
+        source[i] = kOriginUs + uint64_t(std::llround(double(i) * 1000000.0 / sourceHz));
+        decoded[i] = source[i] + kBaseLatencyUs + inputs[i].readyDelayUs;
+    }
+    std::vector<bool> submitted(frames, false);
+    uint64_t workerFreeUs = 0, nextId = 1;
+    for (size_t i = 0; i < frames; ++i) {
+        const auto& input = inputs[i];
+        PacedFrame frame(nullptr, int(i), uint32_t(i * 750 + 0xFFF00000u), true, decoded[i]);
+        uint64_t now = std::max(decoded[i], workerFreeUs);
+        const auto d = controller.schedule(frame, now);
+        if (d.trajectory.resyncRecommended) {
+            const uint64_t waitUs = (((d.replacementWaitUs ? d.replacementWaitUs :
+                std::min<uint64_t>(20000, 2 * d.sourcePeriodUs)) + 999) / 1000) * 1000;
+            if (decoded[i + 1] <= now + waitUs) {
+                controller.noteTrajectoryResyncDrop();
+                controller.noteSubmission(false, false, 0);
+                workerFreeUs = std::max(now, decoded[i + 1]);
+                continue;
+            }
+            now += waitUs;
+            controller.noteTrajectoryDeferred();
+        }
+        const uint64_t ready = std::max(now, d.renderStartUs) + input.prepareUs;
+        controller.notePreparationDuration(input.prepareUs, 0, ready);
+        controller.noteSchedulerDelays(0, 0, true);
+        uint64_t submitUs = std::max(ready, d.targetUs) + input.handoffUs;
+        submitUs = std::max(submitUs, controller.earliestSubmissionUs());
+        const uint64_t id = nextId++;
+        display.submit(submitUs, i, id);
+        submitted[i] = true;
+        controller.noteSubmission(true, false, submitUs, submitUs);
+        Vrr13::PresentationObservation observation;
+        observation.smoothness = controller.smoothnessSample(d);
+        observation.submitted = true;
+        observation.idValid = true;
+        observation.id = id;
+        observation.submission = submitUs;
+        observation.ready = ready;
+        observation.deadline = d.originalScanoutUs;
+        observation.observed = submitUs;
+        if (const auto report = display.poll(submitUs)) {
+            observation.sampleValid = true;
+            observation.sampleId = report->id;
+            observation.sampleTime = report->displayUs;
+            observation.timeKind = Vrr13::PresentationTimeKind::DisplayEvent;
+            observation.uncertainty = 50;
+        }
+        controller.notePresentation(observation);
+        workerFreeUs = submitUs;
+    }
+    display.advance(workerFreeUs + 100000);
+
+    // What a viewer sees after the warm-up: every shown frame should follow
+    // its predecessor by the source interval rounded to whole refreshes.
+    std::vector<int64_t> shownAt(frames, -1);
+    for (const auto& [frame, at] : display.shown()) shownAt[frame] = int64_t(at);
+    Outcome outcome;
+    std::vector<uint64_t> latencies;
+    size_t previous = SIZE_MAX, dropped = 0;
+    for (size_t i = scoreFrom; i < frames; ++i) {
+        if (shownAt[i] < 0) { ++dropped; continue; }
+        latencies.push_back(uint64_t(shownAt[i]) - source[i]);
+        if (previous != SIZE_MAX) {
+            const double sourceSteps = std::max(1.0, std::round(double(source[i] - source[previous]) / kRefreshUs));
+            const double shownSteps = std::round(double(shownAt[i] - shownAt[previous]) / kRefreshUs);
+            outcome.events += (i - previous > 1) || shownSteps != sourceSteps;
+        }
+        previous = i;
+    }
+    std::sort(latencies.begin(), latencies.end());
+    double total = 0;
+    for (auto value : latencies) total += double(value);
+    outcome.latencyUs = latencies.empty() ? 0 : total / double(latencies.size());
+    outcome.p95LatencyUs = latencies.empty() ? 0 : double(latencies[latencies.size() * 95 / 100]);
+    outcome.dropped = double(dropped);
+    outcome.score = controller.intervalStats().qualityPercent();
+    return outcome;
+}
+
+struct Scenario {
+    const char* name;
+    Input (*make)(size_t frame, Rng& rng);
+};
+
+const Scenario kScenarios[] = {
+    {"clean", [](size_t, Rng& rng) { return Input{rng.below(300), 1500, 0}; }},
+    // Worker wake-up and present-call jitter inside the refresh window. The
+    // compositor absorbs it: nothing about it is visible.
+    {"handoff-jitter-2.5ms", [](size_t, Rng& rng) { return Input{rng.below(300), 1500, rng.below(2500)}; }},
+    // Network and decode delivery jitter, often across a cutoff.
+    {"delivery-jitter-4ms", [](size_t, Rng& rng) { return Input{rng.below(4000), 1500, 0}; }},
+    // One 4 ms late frame every 5 s.
+    {"late-4ms-every-5s", [](size_t i, Rng& rng) {
+        return Input{rng.below(300) + (i % 600 == 300 ? 4000 : 0), 1500, 0}; }},
+    // A late frame followed by an on-time one: the pair bunches.
+    {"bunched-every-0.4s", [](size_t i, Rng& rng) {
+        return Input{rng.below(300) + (i % 50 == 25 ? 6000 : 0), 1500, 0}; }},
+    // Slow GPU preparation close to a refresh.
+    {"slow-preparation", [](size_t, Rng& rng) { return Input{rng.below(300), 5000 + rng.below(2500), 0}; }},
+};
+
+struct Summary { Outcome average; double worstEvents = 0; };
+
+template<class MakeInput>
+Summary sweep(const Policy& policy, int mode, Queue queue, MakeInput make, double sourceHz = 120.0)
+{
+    constexpr int kPhases = 8;
+    constexpr size_t kFrames = 120 * 60, kFrom = 120 * 20;
+    Summary summary;
+    for (int phase = 0; phase < kPhases; ++phase) {
+        const auto o = run(policy, mode, queue, uint64_t(phase) * 8333 / kPhases, make, kFrames, kFrom, sourceHz);
+        summary.average.events += o.events / kPhases;
+        summary.average.latencyUs += o.latencyUs / kPhases;
+        summary.average.p95LatencyUs += o.p95LatencyUs / kPhases;
+        summary.average.score += o.score / kPhases;
+        summary.average.dropped += o.dropped / kPhases;
+        summary.worstEvents = std::max(summary.worstEvents, o.events);
+    }
+    return summary;
+}
+
+const char* modeName(int mode) { return mode == 0 ? "smooth" : mode == 1 ? "balanced" : "low-latency"; }
+
+void report(const std::string& name, const Summary& s)
+{
+    std::printf("%-72s events %6.1f (worst %4.0f) drops %5.1f latency %6.0f p95 %6.0f score %7.3f%%\n",
+                name.c_str(), s.average.events, s.worstEvents, s.average.dropped,
+                s.average.latencyUs, s.average.p95LatencyUs, s.average.score);
+}
+
+void testAgainstUnifiedBuffer()
+{
+    const Policy slotsOn{"refresh-slots/frame-pacing", true, true};
+    const Policy slotsOff{"refresh-slots/no-frame-pacing", true, false};
+    const Policy unifiedOn{"unified-buffer/frame-pacing", false, true};
+    const Policy unifiedOff{"unified-buffer/no-frame-pacing", false, false};
+    for (const auto queue : {Queue::Mailbox, Queue::Fifo}) {
+        for (int mode : {0, 1, 2}) {
+            for (const auto& scenario : kScenarios) {
+                const std::string base = std::string(queue == Queue::Mailbox ? "mailbox/" : "fifo/") +
+                    modeName(mode) + "/" + scenario.name;
+                const auto on = sweep(slotsOn, mode, queue, scenario.make);
+                const auto off = sweep(slotsOff, mode, queue, scenario.make);
+                const auto oldOn = sweep(unifiedOn, mode, queue, scenario.make);
+                const auto oldOff = sweep(unifiedOff, mode, queue, scenario.make);
+                report(base + "/" + slotsOn.name, on);
+                report(base + "/" + slotsOff.name, off);
+                report(base + "/" + unifiedOn.name, oldOn);
+                report(base + "/" + unifiedOff.name, oldOff);
+
+                // Point 2: Frame Pacing must not buy latency the compositor
+                // would absorb. Against the unified buffer's Frame Pacing it
+                // is never slower and never less smooth.
+                // Never worse on both: latency it spends must remove
+                // disturbances the unified buffer showed.
+                check(on.average.latencyUs <= oldOn.average.latencyUs + 250 ||
+                      on.average.events + 1.0 < oldOn.average.events, base,
+                      "fixed-refresh Frame Pacing spends latency only to remove disturbances",
+                      "%.0f us vs %.0f us, %.1f vs %.1f events", on.average.latencyUs, oldOn.average.latencyUs,
+                      on.average.events, oldOn.average.events);
+                // The timing target bounds visible disturbances. Each event
+                // here is at most two scored intervals of 40 seconds.
+                const double allowedEvents = 4800.0 * (mode == 0 ? 0.0005 : mode == 1 ? 0.005 : 0.01);
+                check(on.average.events <= std::max(allowedEvents, oldOn.average.events), base,
+                      "fixed-refresh Frame Pacing keeps disturbances within the timing target",
+                      "%.1f events, target allows %.1f", on.average.events, allowedEvents);
+                // Point 4: the buffer spends whole refreshes only when they
+                // remove disturbances; without Frame Pacing it spends nothing.
+                // A FIFO queue keeps a bunched frame's extra refresh, which
+                // only Frame Pacing releases; a mailbox replaces it.
+                if (queue == Queue::Mailbox)
+                    check(off.average.latencyUs <= oldOff.average.latencyUs + 250, base,
+                          "without Frame Pacing the buffer adds no latency on fixed refresh",
+                          "%.0f us vs %.0f us", off.average.latencyUs, oldOff.average.latencyUs);
+                else
+                    check(off.average.events <= oldOff.average.events + 1.0, base,
+                          "without Frame Pacing a FIFO shows no more disturbances than the unified buffer",
+                          "%.1f vs %.1f events", off.average.events, oldOff.average.events);
+                // Frame Pacing holds only a frame that would otherwise replace
+                // or queue behind its predecessor, and keeps a refresh of lead
+                // only while readiness needs it.
+                check(on.average.latencyUs <= off.average.latencyUs + kRefreshUs / 2 ||
+                      on.average.events + 1.0 < off.average.events, base,
+                      "Frame Pacing's extra latency on fixed refresh buys fewer disturbances",
+                      "%.0f us vs %.0f us without, %.1f vs %.1f events",
+                      on.average.latencyUs, off.average.latencyUs, on.average.events, off.average.events);
+                if (std::string(scenario.name) == "clean") {
+                    // Point 3: timing the compositor absorbs is not a pacing loss.
+                    check(on.average.events == 0, base, "absorbed timing shows nothing on screen",
+                          "%.1f events", on.average.events);
+                    check(on.average.score >= 99.99, base,
+                          "the pacing score does not charge timing the compositor absorbs",
+                          "%.3f%%", on.average.score);
+                    check(on.average.latencyUs <= double(kBaseLatencyUs) + 1500 + kRefreshUs + kCutoffLeadUs + 300, base,
+                          "clean delivery never buys a refresh of latency",
+                          "%.0f us", on.average.latencyUs);
+                }
+                if (std::string(scenario.name) == "handoff-jitter-2.5ms") {
+                    // Point 3: handoff jitter the compositor absorbs costs no
+                    // score; jitter that crosses a cutoff is a real miss.
+                    check(on.average.events > 0 || on.average.score >= 99.99, base,
+                          "the pacing score does not charge timing the compositor absorbs",
+                          "%.3f%% with %.1f events", on.average.score, on.average.events);
+                    check(on.average.score + 1.0 >= oldOn.average.score, base,
+                          "the pacing score reflects the screen, not the handoff",
+                          "%.3f%% vs unified %.3f%%", on.average.score, oldOn.average.score);
+                }
+            }
+        }
+    }
+}
+
+void testSourceDrift()
+{
+    // A host slightly faster or slower than the display must slip a refresh
+    // occasionally. Each slip is one disturbance, never a standing burst.
+    const Policy slotsOn{"refresh-slots/frame-pacing", true, true};
+    for (const auto queue : {Queue::Mailbox, Queue::Fifo}) {
+        for (double hz : {120.024, 119.976}) {
+            const std::string name = std::string(queue == Queue::Mailbox ? "mailbox" : "fifo") +
+                "/balanced/drift-" + (hz > 120 ? "fast" : "slow");
+            const auto s = sweep(slotsOn, 1, queue, kScenarios[0].make, hz);
+            report(name, s);
+            // 200 ppm over 40 scored seconds accrues about one refresh.
+            check(s.worstEvents <= 4, name, "source drift costs about one disturbance per slipped refresh",
+                  "%.0f events", s.worstEvents);
+            check(s.average.latencyUs <= double(kBaseLatencyUs) + 1500 + 2 * kRefreshUs + kCutoffLeadUs, name,
+                  "source drift does not accumulate standing latency",
+                  "%.0f us", s.average.latencyUs);
+        }
+    }
+}
+
+void testRefreshGrid()
+{
+    // The grid follows display reports, refines the period and recovers from
+    // a phase change; the cutoff lead is bounded by made and missed reports.
+    Vrr13::RefreshSlots slots;
+    Vrr13::RefreshSlots::Config config;
+    config.periodUs = 8333;
+    slots.configure(config);
+    const double period = 1000000.0 / 119.88;
+    for (int i = 0; i < 400; ++i) slots.observeRefresh(1000000 + uint64_t(std::llround(i * period)));
+    check(slots.gridValid(), "grid", "refresh reports establish the grid", "invalid");
+    check(std::llabs(int64_t(slots.periodUs()) - int64_t(std::llround(period))) <= 2, "grid",
+          "the refresh period is learned from reports", "%" PRIu64 " us", slots.periodUs());
+    const uint64_t next = slots.refreshAtOrAfter(1000000 + uint64_t(std::llround(500.2 * period)));
+    check(std::llabs(int64_t(next) - (1000000 + int64_t(std::llround(501 * period)))) <= 60, "grid",
+          "the predicted refresh matches the display", "%" PRIu64, next);
+    for (int i = 0; i < 64; ++i) slots.observeRefresh(5000000 + 3000 + uint64_t(std::llround(i * period)));
+    const uint64_t shifted = slots.refreshAtOrAfter(5000000 + 3000 + uint64_t(std::llround(70.5 * period)));
+    check(std::llabs(int64_t(shifted) - (5000000 + 3000 + int64_t(std::llround(71 * period)))) <= 60, "grid",
+          "a new output phase replaces the old grid", "%" PRIu64, shifted);
+    check(slots.cutoffLeadUs() == Vrr13::RefreshSlots::DefaultCutoffLeadUs, "grid",
+          "without matched reports the cutoff lead is the prior", "%" PRIu64, slots.cutoffLeadUs());
+}
+
+} // namespace
+
+int main()
+{
+    testRefreshGrid();
+    testAgainstUnifiedBuffer();
+    testSourceDrift();
+    std::printf("Fixed-refresh contracts: %d checks, %d failed\n", g_Checks, g_Failures);
+    return g_Failures ? 1 : 0;
+}

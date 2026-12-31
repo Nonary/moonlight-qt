@@ -2,6 +2,7 @@
 
 #include "pyrowavebitrate.h"
 #include "pyrowavebandwidth.h"
+#include "pyrowavelinkpolicy.h"
 
 namespace PyroWaveCalibration {
 enum Target { Minimum, Recommended, Moderate, Maximum };
@@ -43,23 +44,49 @@ inline Quality imageQuality(Target target, int imageKbps, int recommendedKbps)
     return imageKbps >= minimum ? ReducedQuality : BelowMinimum;
 }
 
+// SDP rounds the requested packet size down to 16 bytes and deducts a
+// 32-byte header if video encryption is negotiated. Budget for either layout
+// before connecting, including the optional 8-byte capture timestamp.
+inline pyrowave::bandwidth::transport_t packetLayout(pyrowave::bandwidth::transport_t transport, bool encrypted)
+{
+    transport.packetsize -= transport.packetsize % 16;
+    if (encrypted) transport.packetsize -= 32;
+    transport.envelope_bytes += 8;
+    return transport;
+}
+
+inline int wireKbps(int imageKbps, int fps, const pyrowave::bandwidth::transport_t& transport)
+{
+    const double plain = pyrowave::bandwidth::total_kbps(imageKbps, fps, packetLayout(transport, false));
+    const double encrypted = pyrowave::bandwidth::total_kbps(imageKbps, fps, packetLayout(transport, true));
+    return roundUp((std::max)(plain, encrypted));
+}
+
+inline int defaultWireKbps(int width, int height, int fps, bool chroma444, bool hdr,
+                           const pyrowave::bandwidth::transport_t& transport = {})
+{
+    const int image = pyroWaveRecommendedImageKbps(width, height, fps, chroma444, hdr);
+    return (std::min)(PyroWaveLink::maximumKbps, wireKbps(image, fps, transport));
+}
+
 inline int qualityProbeCeiling(int imageKbps, int fps, const pyrowave::bandwidth::transport_t& transport)
 {
     // First reserve the applied slider rounding, then reserve the search's
     // 5% margin. Rounding only after division can undershoot the target.
-    return roundUp(roundUp(pyrowave::bandwidth::total_kbps(imageKbps, fps, transport)) / 0.95);
+    return roundUp(wireKbps(imageKbps, fps, transport) / 0.95);
 }
 
 inline int imageCapacity(int wireKbps, int fps, const pyrowave::bandwidth::transport_t& transport)
 {
     // Match Vibeshine max_frame_bytes(): reserve one block for critical FEC.
-    const int frameBytes = (transport.critical_fec_percentage > 0 ? 3000 : 4000) *
-                           (transport.packetsize - 16) - 8;
-    int image = roundDown((std::min)(pyrowave::bandwidth::image_kbps(wireKbps, fps, transport),
-                                    frameBytes * fps / 125.0));
-    while (image >= stepKbps &&
-           roundUp(pyrowave::bandwidth::total_kbps(image, fps, transport)) > wireKbps) image -= stepKbps;
-    return image;
+    wireKbps = roundDown(wireKbps);
+    const auto encrypted = packetLayout(transport, true);
+    const auto plain = packetLayout(transport, false);
+    const double frameBytes = (transport.critical_fec_percentage > 0 ? 3000.0 : 4000.0) *
+                              (encrypted.packetsize - 16) - pyrowave::bandwidth::frame_header - encrypted.envelope_bytes;
+    return roundDown((std::min)({pyrowave::bandwidth::image_kbps(wireKbps, fps, plain),
+                                 pyrowave::bandwidth::image_kbps(wireKbps, fps, encrypted),
+                                 frameBytes * fps / 125.0}));
 }
 
 template<class Cost> struct DeviceResult {

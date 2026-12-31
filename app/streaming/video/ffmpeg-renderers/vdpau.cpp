@@ -531,6 +531,11 @@ void VDPAURenderer::waitToRender()
 
 void VDPAURenderer::renderFrame(AVFrame* frame)
 {
+    renderFrameWithCaptureTiming(frame, {});
+}
+
+void VDPAURenderer::renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer)
+{
     VdpStatus status;
     VdpVideoSurface videoSurface = (VdpVideoSurface)(uintptr_t)frame->data[3];
 
@@ -637,6 +642,7 @@ void VDPAURenderer::renderFrame(AVFrame* frame)
     }
 
     // Queue the frame for display immediately
+    const auto startUs = observer ? LiGetMicroseconds() : 0;
     status = m_VdpPresentationQueueDisplay(m_PresentationQueue, chosenSurface, 0, 0, 0);
     if (status != VDP_STATUS_OK) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
@@ -644,4 +650,5 @@ void VDPAURenderer::renderFrame(AVFrame* frame)
                      m_VdpGetErrorString(status));
         return;
     }
+    observeBufferedSubmission(observer, startUs);
 }

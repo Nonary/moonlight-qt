@@ -20,6 +20,7 @@ run_suite() {
         fi
     )
 }
+run_suite vrr/gr10recovery tst_gr10recovery
 run_suite vrr/preferences tst_vrrpreferences
 run_suite vrr/timingcontroller tst_vrrtimingcontroller
 run_suite vrr/pacingworker tst_vrrpacingworker
@@ -27,6 +28,7 @@ run_suite vrr/vrrcacheidentity tst_vrrcacheidentity
 run_suite vrr/phasetrajectory tst_phasetrajectory
 run_suite vrr/inputgoalintegration tst_inputgoalintegration
 run_suite vrr/performancestats tst_performancestats
+run_suite vrr/captureclock tst_captureclock
 run_suite vrr/overlay tst_overlay
 run_suite input/tolerance tst_toleranceinput
 run_suite qml/calibration-hosts tst_calibrationhosts

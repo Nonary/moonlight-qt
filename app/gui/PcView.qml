@@ -1,6 +1,7 @@
-import QtQuick 2.9
-import QtQuick.Controls 2.2
+import QtQuick 2.11
+import QtQuick.Controls 2.5
 import QtQuick.Layouts 1.3
+import QtQuick.Window 2.2
 
 import ComputerModel 1.0
 
@@ -8,29 +9,143 @@ import ComputerManager 1.0
 import StreamingPreferences 1.0
 import SystemProperties 1.0
 import SdlGamepadKeyNavigation 1.0
+import "ConsoleStyle.js" as Style
+import "PopupFocus.js" as PopupFocus
 
 CenteredGridView {
     property ComputerModel computerModel : createModel()
 
+    property bool startupRestorePending: true
+    readonly property string rememberedStatus: selectedHost.uuid === StreamingPreferences.uiLastHostUuid && !selectedHost.online ?
+        qsTr("%1 is unavailable. Use Options to wake it, or choose another PC.").arg(selectedHost.name) : ""
+    function openHost(row, allApps, automatic) {
+        var host = computerModel.get(row)
+        if (!host.online || !host.paired || !host.serverSupported) return false
+        startupRestorePending = false
+        StreamingPreferences.rememberUiSelection(host.uuid, 0)
+        var component = Qt.createComponent("AppView.qml")
+        stackView.push(component.createObject(stackView, {
+            "computerIndex": row, "hostUuid": host.uuid, "objectName": host.name,
+            "showHiddenGames": allApps, "showGames": automatic
+        }))
+        return true
+    }
+    function openRememberedHost() {
+        var row = computerModel.indexOfUuid(StreamingPreferences.uiLastHostUuid)
+        if (row < 0) return false
+        currentIndex = row
+        return openHost(row, false, true)
+    }
+    function tryStartupRestore() {
+        if (!startupRestorePending || StackView.status !== StackView.Active) return
+        if (typeof window !== "undefined" && window.popupHasFocus()) return
+        var row = computerModel.indexOfUuid(StreamingPreferences.uiLastHostUuid)
+        if (row >= 0 && !computerModel.get(row).statusUnknown) {
+            openRememberedHost()
+            startupRestorePending = false
+        }
+    }
+    Connections {
+        target: pcGrid.computerModel
+        function onDataChanged() { pcGrid.refreshHost(); Qt.callLater(pcGrid.tryStartupRestore) }
+        function onRowsInserted() { Qt.callLater(pcGrid.refreshAfterModelChange) }
+        function onRowsRemoved() { Qt.callLater(pcGrid.refreshAfterModelChange) }
+        function onModelReset() { Qt.callLater(pcGrid.refreshAfterModelChange) }
+        function onLayoutChanged() { Qt.callLater(pcGrid.refreshAfterModelChange) }
+    }
+    Timer { interval: 200; running: true; onTriggered: pcGrid.tryStartupRestore() }
+    ConsoleBackdrop { parent: pcGrid; anchors.fill: parent; z: -1 }
+    readonly property real uiScale: Style.windowScale(Window.window)
+    property var selectedHost: ({})
+    readonly property bool optionsAvailable: count > 0 && !addingPc
+    readonly property bool addingPc: footerItem && footerItem.button.activeFocus
+    readonly property string primaryVerb: count === 0 || addingPc ? qsTr("Add PC") : !selectedHost.online ? qsTr("Wake") : !selectedHost.paired ? qsTr("Pair") : qsTr("Open")
+    function focusContent() {
+        if (count === 0 && footerItem) footerItem.button.forceActiveFocus()
+        else if (currentItem) currentItem.forceActiveFocus()
+    }
+    onCountChanged: Qt.callLater(function() {
+        // Discovery continues while another page or the navigation rail owns focus.
+        if (pcGrid.StackView.status !== StackView.Active || !pcGrid.visible || !pcGrid.activeFocus) return
+        if (typeof window !== "undefined" && window.popupHasFocus()) return
+        pcGrid.focusContent()
+    })
+    function primaryAction() {
+        if (count === 0 || addingPc) addPcDialog.open()
+        else if (currentItem) currentItem.activateHost()
+    }
+    function optionsAction() { if (currentItem && !addingPc) currentItem.openOptions() }
+    Keys.onMenuPressed: optionsAction()
+    function refreshHost() { selectedHost = computerModel.get(currentIndex) }
+    function refreshAfterModelChange() {
+        // A reset or reorder can replace the host at an unchanged row number.
+        refreshHost()
+        tryStartupRestore()
+    }
+    onCurrentIndexChanged: refreshHost()
+    Column {
+        parent: pcGrid
+        x: Style.px(64, pcGrid.Window.window)
+        y: pcGrid.cardY + Style.px(176 + 24, pcGrid.Window.window)
+        width: parent.width - 2 * x; spacing: Style.px(12, pcGrid.Window.window)
+        ConsoleText { width: parent.width; role: "display"; text: pcGrid.count === 0 || pcGrid.addingPc ? qsTr("Add a PC") : pcGrid.selectedHost.name || qsTr("PCs"); elide: Text.ElideRight }
+        ConsoleText {
+            width: parent.width; role: "secondary"; wrapMode: Text.Wrap
+            text: pcGrid.count === 0 ? qsTr("PCs on your network will appear here. You can also enter an address.") : pcGrid.addingPc ? qsTr("Enter the address of your gaming PC.") : pcGrid.rememberedStatus || (pcGrid.selectedHost.online ? qsTr("Ready to connect") : qsTr("Wake your PC, or choose another host."))
+        }
+    }
+    readonly property real cardY: Math.max(Style.px(24, Window.window), Math.min(Style.px(178, Window.window), height - Style.px(300, Window.window)))
+    footer: Item {
+        width: pcGrid.cellWidth; height: pcGrid.height
+        property alias button: addPcTile
+        ConsoleButton {
+            id: addPcTile; focus: false; objectName: "addPcTile"
+            width: Style.px(296, pcGrid.Window.window); height: Style.px(176, pcGrid.Window.window)
+            y: pcGrid.cardY; text: qsTr("+ Add PC"); textOnly: true
+            background: Rectangle {
+                color: addPcTile.focusVisible || addPcTile.hovered ? Style.control : Style.surface
+                radius: Style.px(6, pcGrid.Window.window); border.width: 1; border.color: Style.outline
+                ConsoleFocus { focused: addPcTile.activeFocus; radius: parent.radius }
+            }
+            Keys.onMenuPressed: { }
+            onClicked: addPcDialog.open()
+            Keys.onLeftPressed: pcGrid.focusContent()
+            Keys.onUpPressed: { if (typeof window !== "undefined") window.focusNavigation() }
+        }
+    }
+    Rectangle {
+        parent: pcGrid; anchors.fill: parent; color: Style.background; z: 10
+        visible: pcGrid.startupRestorePending && StreamingPreferences.uiLastHostUuid.length > 0 && pcGrid.computerModel.indexOfUuid(StreamingPreferences.uiLastHostUuid) >= 0
+        ConsoleText { anchors.centerIn: parent; role: "title"; text: qsTr("Connecting to your PC…") }
+    }
+    Keys.onPressed: startupRestorePending = false
     id: pcGrid
     focus: true
     activeFocusOnTab: true
-    topMargin: 20
-    bottomMargin: 5
-    cellWidth: 310; cellHeight: 330;
+    topMargin: 0; bottomMargin: 0
+    minMargin: Style.px(64, Window.window)
+    horizontalMargin: minMargin
+    flow: GridView.FlowTopToBottom
+    cellWidth: Style.px(320, Window.window); cellHeight: height
+    boundsBehavior: Flickable.StopAtBounds
     objectName: qsTr("Computers")
 
     Component.onCompleted: {
         // Don't show any highlighted item until interacting with them.
         // We do this here instead of onActivated to avoid losing the user's
         // selection when backing out of a different page of the app.
-        currentIndex = -1
+        currentIndex = 0
     }
 
     // Note: Any initialization done here that is critical for streaming must
     // also be done in CliStartStreamSegue.qml, since this code does not run
     // for command-line initiated streams.
     StackView.onActivated: {
+        Qt.callLater(function() {
+            if (pcGrid.StackView.status !== StackView.Active || !pcGrid.visible) return
+            if (typeof window !== "undefined" && window.popupHasFocus()) return
+            pcGrid.focusContent()
+        })
         // Setup signals on CM
         ComputerManager.computerAddCompleted.connect(addComplete)
 
@@ -41,6 +156,7 @@ CenteredGridView {
     }
 
     StackView.onDeactivating: {
+        startupRestorePending = false
         ComputerManager.computerAddCompleted.disconnect(addComplete)
     }
 
@@ -82,90 +198,87 @@ CenteredGridView {
         return model
     }
 
-    Row {
-        anchors.centerIn: parent
-        spacing: 5
-        visible: pcGrid.count === 0
-
-        BusyIndicator {
-            id: searchSpinner
-            visible: StreamingPreferences.enableMdns
-            running: visible
-        }
-
-        Label {
-            height: searchSpinner.height
-            elide: Label.ElideRight
-            text: StreamingPreferences.enableMdns ? qsTr("Searching for compatible hosts on your local network...")
-                                                  : qsTr("Automatic PC discovery is disabled. Add your PC manually.")
-            font.pointSize: 20
-            verticalAlignment: Text.AlignVCenter
-            wrapMode: Text.Wrap
-        }
-    }
-
     model: computerModel
 
-    delegate: NavigableItemDelegate {
-        width: 300; height: 320;
-        grid: pcGrid
-
-        property alias pcContextMenu : pcContextMenuLoader.item
-
-        Image {
-            id: pcIcon
-            anchors.horizontalCenter: parent.horizontalCenter
-            source: "qrc:/res/desktop_windows-48px.svg"
-            sourceSize {
-                width: 200
-                height: 200
+    delegate: ItemDelegate {
+        width: pcGrid.cellWidth; height: pcGrid.height
+        id: pcTile
+        containmentMask: pcCard
+        hoverEnabled: true
+        Accessible.name: model.name
+        function openOptions(position) {
+            pcGrid.startupRestorePending = false
+            pcGrid.currentIndex = index
+            forceActiveFocus()
+            // Finish a pending load only when this tile's menu is requested.
+            pcContextMenuLoader.asynchronous = false
+            pcContextMenuLoader.active = true
+            // Anchor non-pointer input to the card, even after a right-click.
+            pcContextMenuLoader.item.popup(position || Qt.point(0, 0))
+        }
+        background: Item { }
+        Rectangle {
+            id: pcCard
+            x: 0; y: pcGrid.cardY
+            width: Style.px(296, pcGrid.Window.window); height: Style.px(176, pcGrid.Window.window)
+            radius: Style.px(6, pcGrid.Window.window)
+            color: pcTile.hovered ? Style.control : Style.surface
+            border.width: 1
+            border.color: pcGrid.currentIndex === index && !pcGrid.addingPc ? Style.muted : Style.outline
+            Row {
+                x: Style.px(24, pcGrid.Window.window); y: Style.px(24, pcGrid.Window.window); spacing: Style.px(8, pcGrid.Window.window)
+                Rectangle { width: Style.px(8, pcGrid.Window.window); height: width; radius: width/2; color: model.online ? Style.ok : Style.caption; anchors.verticalCenter: parent.verticalCenter }
+                ConsoleText { role: "caption"; text: model.statusUnknown ? qsTr("Checking…") : !model.online ? qsTr("Offline") : !model.paired ? qsTr("Pairing required") : qsTr("Online") }
             }
-        }
-
-        Image {
-            // TODO: Tooltip
-            id: stateIcon
-            anchors.horizontalCenter: pcIcon.horizontalCenter
-            anchors.verticalCenter: pcIcon.verticalCenter
-            anchors.verticalCenterOffset: !model.online ? -18 : -16
-            visible: !model.statusUnknown && (!model.online || !model.paired)
-            source: !model.online ? "qrc:/res/warning_FILL1_wght300_GRAD200_opsz24.svg" : "qrc:/res/baseline-lock-24px.svg"
-            sourceSize {
-                width: !model.online ? 75 : 70
-                height: !model.online ? 75 : 70
+            ToolButton {
+                id: pcOptionsButton
+                anchors.right: parent.right; anchors.top: parent.top
+                anchors.margins: Style.px(6, pcGrid.Window.window)
+                visible: !!pcGrid.Window.window && pcGrid.Window.window.desktopBrowsing === true
+                focusPolicy: Qt.NoFocus
+                text: "⋯"
+                Accessible.name: qsTr("Options for %1").arg(model.name)
+                ToolTip.text: Accessible.name
+                ToolTip.visible: hovered
+                ToolTip.delay: 500
+                onClicked: pcTile.openOptions()
             }
+            ConsoleText {
+                anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                anchors.margins: Style.px(24, pcGrid.Window.window)
+                role: "heading"; text: model.name; maximumLineCount: 2; wrapMode: Text.Wrap; elide: Text.ElideRight
+            }
+            ConsoleFocus { focused: pcGrid.currentItem && pcGrid.currentItem.activeFocus && pcGrid.currentIndex === index; radius: parent.radius }
         }
-
-        BusyIndicator {
-            id: statusUnknownSpinner
-            anchors.horizontalCenter: pcIcon.horizontalCenter
-            anchors.verticalCenter: pcIcon.verticalCenter
-            anchors.verticalCenterOffset: -15
-            width: 75
-            height: 75
-            visible: model.statusUnknown
-            running: visible
+        Keys.onUpPressed: if (typeof window !== "undefined") window.focusNavigation()
+        Keys.onLeftPressed: pcGrid.moveCurrentIndexLeft()
+        Keys.onRightPressed: {
+            if (index === pcGrid.count - 1 && pcGrid.footerItem) {
+                pcGrid.positionViewAtEnd()
+                pcGrid.footerItem.button.forceActiveFocus()
+            }
+            else pcGrid.moveCurrentIndexRight()
         }
-
-        Label {
-            id: pcNameText
-            text: model.name
-
-            width: parent.width
-            anchors.top: pcIcon.bottom
-            anchors.bottom: parent.bottom
-            font.pointSize: 36
-            horizontalAlignment: Text.AlignHCenter
-            wrapMode: Text.Wrap
-            elide: Text.ElideRight
-        }
-
         Loader {
             id: pcContextMenuLoader
-            asynchronous: true
+            active: false
+            y: pcGrid.cardY
             sourceComponent: NavigableMenu {
                 id: pcContextMenu
-                initiator: pcContextMenuLoader.parent
+                initiator: pcTile
+                // Finish restoring focus before a click can navigate to the library.
+                exit: Transition { }
+                Connections {
+                    target: pcContextMenu.visible ? pcGrid.computerModel : null
+                    function onModelAboutToBeReset() {
+                        // Discovery destroys the menu before it can restore focus.
+                        // Focus rests on the root during exit and is null while inactive.
+                        if (pcGrid.StackView.status !== StackView.Active || PopupFocus.hasVisibleModal()) return
+                        var focused = pcGrid.Window.activeFocusItem
+                        if (pcContextMenu.activeFocus || !focused || focused === pcGrid.Window.contentItem)
+                            pcGrid.forceActiveFocus()
+                    }
+                }
                 MenuItem {
                     text: qsTr("PC Status: %1").arg(model.online ? qsTr("Online") : qsTr("Offline"))
                     font.bold: true
@@ -174,9 +287,7 @@ CenteredGridView {
                 NavigableMenuItem {
                     text: qsTr("View All Apps")
                     onTriggered: {
-                        var component = Qt.createComponent("AppView.qml")
-                        var appView = component.createObject(stackView, {"computerIndex": index, "objectName": model.name, "showHiddenGames": true})
-                        stackView.push(appView)
+                        pcGrid.openHost(index, true, true)
                     }
                     visible: model.online && model.paired
                 }
@@ -220,6 +331,17 @@ CenteredGridView {
         }
 
         onClicked: {
+            pcGrid.currentIndex = index
+            forceActiveFocus()
+            if (pcGrid.Window.window && pcGrid.Window.window.desktopBrowsing) activateHost()
+        }
+        onDoubleClicked: if (!pcGrid.Window.window || !pcGrid.Window.window.desktopBrowsing) activateHost()
+        Keys.onReturnPressed: activateHost()
+        Keys.onEnterPressed: activateHost()
+        Keys.onSpacePressed: activateHost()
+        function activateHost() {
+            pcGrid.startupRestorePending = false
+            pcGrid.currentIndex = index
             if (model.online) {
                 if (!model.serverSupported) {
                     errorDialog.text = qsTr("The version of GeForce Experience on %1 is not supported by this build of Moonlight. You must update Moonlight to stream from %1.").arg(model.name)
@@ -228,9 +350,7 @@ CenteredGridView {
                 }
                 else if (model.paired) {
                     // go to game view
-                    var component = Qt.createComponent("AppView.qml")
-                    var appView = component.createObject(stackView, {"computerIndex": index, "objectName": model.name})
-                    stackView.push(appView)
+                    pcGrid.openHost(index, false, false)
                 }
                 else {
                     var pin = computerModel.generatePinString()
@@ -243,35 +363,24 @@ CenteredGridView {
                     pairDialog.open()
                 }
             } else if (!model.online) {
-                // Using open() here because it may be activated by keyboard
-                pcContextMenu.open()
+                if (model.wakeable) computerModel.wakeComputer(index)
+                else openOptions()
             }
         }
 
-        onPressAndHold: {
-            // popup() ensures the menu appears under the mouse cursor
-            if (pcContextMenu.popup) {
-                pcContextMenu.popup()
-            }
-            else {
-                // Qt 5.9 doesn't have popup()
-                pcContextMenu.open()
-            }
-        }
+        onPressAndHold: openOptions(mapToItem(pcContextMenuLoader, pressX, pressY))
 
         MouseArea {
+            parent: pcCard
             anchors.fill: parent
-            acceptedButtons: Qt.RightButton;
-            onClicked: {
-                parent.pressAndHold()
+            acceptedButtons: Qt.RightButton
+            cursorShape: Qt.PointingHandCursor
+            onClicked: function(mouse) {
+                pcTile.openOptions(mapToItem(pcContextMenuLoader, mouse.x, mouse.y))
             }
         }
 
-        Keys.onMenuPressed: {
-            // We must use open() here so the menu is positioned on
-            // the ItemDelegate and not where the mouse cursor is
-            pcContextMenu.open()
-        }
+        Keys.onMenuPressed: openOptions()
 
         Keys.onDeletePressed: {
             deletePcDialog.pcIndex = index
@@ -288,25 +397,31 @@ CenteredGridView {
         helpUrl: "https://github.com/moonlight-stream/moonlight-docs/wiki/Setup-Guide"
     }
 
-    NavigableMessageDialog {
+    NavigableDialog {
         id: pairDialog
-        closePolicy: Popup.CloseOnEscape
-
-        // don't allow edits to the rest of the window while open
-        property string pin : "0000"
-        text:qsTr("Please enter %1 on your host PC. This dialog will close when pairing is completed.").arg(pin)+"\n\n"+
-             qsTr("If your host PC is running Sunshine, navigate to the Sunshine web UI to enter the PIN.")
+        objectName: "pairingDialog"
+        property string pin: "0000"
+        title: qsTr("Pair PC")
         standardButtons: Dialog.Cancel
-        onRejected: {
-            // FIXME: We should interrupt pairing here
+        closePolicy: Popup.CloseOnEscape
+        ColumnLayout {
+            width: Math.min(Style.px(496, pairDialog.hostWindow), (Overlay.overlay ? Overlay.overlay.width : 800) - 2 * pairDialog.padding)
+            spacing: Style.px(24, pairDialog.hostWindow)
+            ConsoleText { Layout.fillWidth: true; text: qsTr("Enter this PIN on your host PC."); wrapMode: Text.Wrap }
+            ConsoleText { text: pairDialog.pin; font.pixelSize: Style.typePx(56, pairDialog.hostWindow); font.weight: Font.DemiBold; font.letterSpacing: Style.px(8, pairDialog.hostWindow) }
+            ConsoleText { Layout.fillWidth: true; role: "secondary"; text: qsTr("For Sunshine, open the PIN page in its web interface."); wrapMode: Text.Wrap }
+            ConsoleText { role: "secondary"; text: qsTr("Waiting for host…") }
         }
     }
 
     NavigableMessageDialog {
         id: deletePcDialog
+        acceptText: qsTr("Remove PC")
+        rejectText: qsTr("Keep PC")
         // don't allow edits to the rest of the window while open
         property int pcIndex : -1
         property string pcName : ""
+        initialFocusButton: Dialog.No
         text: qsTr("Are you sure you want to remove '%1'?").arg(pcName)
         standardButtons: Dialog.Yes | Dialog.No
 
@@ -375,18 +490,20 @@ CenteredGridView {
                 font.bold: true
             }
 
-            TextField {
+            ConsoleTextField {
                 id: editText
                 placeholderText: renamePcDialog.originalName
                 Layout.fillWidth: true
                 focus: true
 
                 Keys.onReturnPressed: {
-                    renamePcDialog.accept()
+                    if (controllerEditing) openKeyboard()
+                    else renamePcDialog.accept()
                 }
 
                 Keys.onEnterPressed: {
-                    renamePcDialog.accept()
+                    if (controllerEditing) openKeyboard()
+                    else renamePcDialog.accept()
                 }
             }
         }
@@ -400,5 +517,5 @@ CenteredGridView {
         standardButtons: Dialog.Ok
     }
 
-    ScrollBar.vertical: ScrollBar {}
+    ScrollBar.horizontal: ScrollBar {}
 }

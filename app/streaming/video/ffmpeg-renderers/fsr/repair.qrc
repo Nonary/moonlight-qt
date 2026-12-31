@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/fsr">
+        <file>video.hlsl</file>
+        <file>ffx_frameinterpolation.h</file>
+    </qresource>
+</RCC>

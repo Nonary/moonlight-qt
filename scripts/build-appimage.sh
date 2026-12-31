@@ -51,6 +51,13 @@ pushd $BUILD_FOLDER
 compiler_args=()
 if [ -n "${CC:-}" ]; then compiler_args+=("QMAKE_CC=$CC"); fi
 if [ -n "${CXX:-}" ]; then compiler_args+=("QMAKE_CXX=$CXX"); fi
+if [ -n "${MOONLIGHT_VULKAN_INCLUDE:-}" ]; then
+  compiler_args+=("MOONLIGHT_VULKAN_INCLUDE=$MOONLIGHT_VULKAN_INCLUDE")
+fi
+if [ -n "${SOURCE_SHA:-}" ]; then
+  [ "$(git -C "$SOURCE_ROOT" rev-parse HEAD)" = "$SOURCE_SHA" ] || fail "Source checkout differs from SOURCE_SHA"
+  compiler_args+=("MOONLIGHT_PACKAGE_SOURCE=$SOURCE_SHA")
+fi
 qmake6 $SOURCE_ROOT/moonlight-qt.pro CONFIG+=disable-libdrm PREFIX=$DEPLOY_FOLDER/usr DEFINES+=APP_IMAGE "${compiler_args[@]}" || fail "Qmake failed!"
 popd
 
@@ -64,10 +71,21 @@ echo Deploying to staging directory
 pushd $BUILD_FOLDER
 make install || fail "Make install failed!"
 popd
+if [ -n "${SOURCE_SHA:-}" ]; then
+  contract="$DEPLOY_FOLDER/usr/share/moonlight/linux-release-contract.json"
+  mkdir -p "$(dirname "$contract")" || fail "Unable to stage release contract"
+  python3 scripts/linux_release_contract.py --source "$SOURCE_SHA" --version "$VERSION" > "$contract" ||
+    fail "Unable to create release contract"
+fi
 
 export QML_SOURCES_PATHS=$SOURCE_ROOT/app/gui
 export QMAKE=qmake6
-export EXTRA_PLATFORM_PLUGINS='libqwayland-egl.so;libqwayland-generic.so'
+qt_plugins=$(qmake6 -query QT_INSTALL_PLUGINS)
+if [ -f "$qt_plugins/platforms/libqwayland.so" ]; then
+  export EXTRA_PLATFORM_PLUGINS='libqwayland.so'
+else
+  export EXTRA_PLATFORM_PLUGINS='libqwayland-egl.so;libqwayland-generic.so'
+fi
 export EXTRA_QT_MODULES='waylandclient;waylandcompositor'
 
 echo Creating AppImage
@@ -77,11 +95,13 @@ host_libraries=(--exclude-library='libwayland-*.so*' --exclude-library='libEGL*.
 # when the main deployer excludes them. Remove only host ABI libraries in this
 # known staging directory, then maintain exclusions during final AppDir scanning.
 $LINUXDEPLOY --appdir $DEPLOY_FOLDER \
-  --library=/usr/local/lib/libSDL3.so.0 \
+  --custom-apprun="$SOURCE_ROOT/app/deploy/linux/appimage/AppRun" \
+  --library="$(pkg-config --variable=libdir sdl2)/libSDL3.so.0" \
   "${host_libraries[@]}" --plugin qt || fail "linuxdeploy Qt staging failed!"
 find "$DEPLOY_FOLDER/usr/lib" -maxdepth 1 \
   \( -name 'libwayland-*.so*' -o -name 'libEGL*.so*' -o -name 'libGLX_mesa.so*' \) -delete
 VERSION=$VERSION $LINUXDEPLOY --appdir $DEPLOY_FOLDER \
+  --custom-apprun="$SOURCE_ROOT/app/deploy/linux/appimage/AppRun" \
   "${host_libraries[@]}" --output appimage || fail "linuxdeploy AppImage creation failed!"
 popd
 

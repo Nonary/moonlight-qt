@@ -354,9 +354,9 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     parser.addFlagOption("4K", "3840x2160 resolution");
     parser.addValueOption("resolution", "custom <width>x<height> resolution");
     parser.addToggleOption("vsync", "V-Sync");
-    parser.addToggleOption("vrr", "VRR");
+    parser.addToggleOption("allow-tearing", "V-Sync off (same as --no-vsync)");
+    parser.addToggleOption("vrr", "below-refresh maximum FPS preset");
     parser.addToggleOption("vrr-smooth-frame-timing", "VRR frame timing smoothing");
-    parser.addToggleOption("vrr-absorb-microstutter", "VRR microstutter absorption (adds latency)");
     parser.addValueOption("fps", "FPS");
     parser.addValueOption("bitrate", "bitrate in Kbps");
     parser.addValueOption("packet-size", "video packet size");
@@ -424,21 +424,12 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
 
     // Resolve --fps option
     if (parser.isSet("fps")) {
+        preferences->customFps = true;
+        preferences->fpsPreset = StreamingPreferences::ExplicitFpsPreset;
         preferences->fps = parser.getIntOption("fps");
         if (!inRange(preferences->fps, 10, 480)) {
             fprintf(stderr, "Warning: FPS is out of the supported range (10 - 480 FPS). Performance may suffer!\n");
         }
-    }
-
-    // Resolve --bitrate option
-    if (parser.isSet("bitrate")) {
-        preferences->bitrateKbps = parser.getIntOption("bitrate");
-        if (!inRange(preferences->bitrateKbps, 500, 500000)) {
-            fprintf(stderr, "Warning: Bitrate is out of the supported range (500 - 500000 Kbps). Performance may suffer!\n");
-        }
-    } else if (displaySet || parser.isSet("fps")) {
-        preferences->bitrateKbps = preferences->getDefaultBitrate(
-            preferences->width, preferences->height, preferences->fps, preferences->enableYUV444);
     }
 
     // Resolve --packet-size option
@@ -455,7 +446,8 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     }
 
     // Resolve --vsync and --no-vsync options
-    preferences->enableVsync = parser.getToggleOptionValue("vsync", preferences->enableVsync);
+    preferences->enableVsync = !parser.getToggleOptionValue("allow-tearing",
+        !parser.getToggleOptionValue("vsync", preferences->enableVsync));
 
     // This is intentionally an in-memory override, like the other stream
     // command-line settings.  It must not persist a CLI choice back to the
@@ -463,8 +455,6 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     preferences->enableVrr = parser.getToggleOptionValue("vrr", preferences->enableVrr);
     preferences->smoothVrrFrameTiming = parser.getToggleOptionValue(
         "vrr-smooth-frame-timing", preferences->smoothVrrFrameTiming);
-    preferences->absorbVrrMicrostutter = parser.getToggleOptionValue(
-        "vrr-absorb-microstutter", preferences->absorbVrrMicrostutter);
 
     // Resolve --audio-config option
     if (parser.isSet("audio-config")) {
@@ -493,7 +483,7 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     preferences->playAudioOnHost = parser.getToggleOptionValue("audio-on-host", preferences->playAudioOnHost);
 
     // Resolve --frame-pacing and --no-frame-pacing options
-    preferences->framePacing = parser.getToggleOptionValue("frame-pacing", preferences->framePacing);
+    preferences->smoothVrrFrameTiming = parser.getToggleOptionValue("frame-pacing", preferences->smoothVrrFrameTiming);
 
     // Resolve --mute-on-focus-loss and --no-mute-on-focus-loss options
     preferences->muteOnFocusLoss = parser.getToggleOptionValue("mute-on-focus-loss", preferences->muteOnFocusLoss);
@@ -545,9 +535,27 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
         preferences->captureSysKeysMode = mapValue(m_CaptureSysKeysModeMap, parser.getChoiceOptionValue("capture-system-keys"));
     }
 
+    const bool previouslyPyroWave = preferences->videoCodecConfig == StreamingPreferences::VCC_FORCE_PYROWAVE;
     // Resolve --video-codec option
     if (parser.isSet("video-codec")) {
         preferences->videoCodecConfig = mapValue(m_VideoCodecMap, parser.getChoiceOptionValue("video-codec"));
+    }
+
+    // Resolve bitrate after the codec, HDR and chroma overrides.
+    const bool pyroWave = preferences->videoCodecConfig == StreamingPreferences::VCC_FORCE_PYROWAVE;
+    if (parser.isSet("bitrate")) {
+        preferences->bitrateKbps = parser.getIntOption("bitrate");
+        preferences->autoAdjustBitrate = false;
+        const int maximum = pyroWave ? 3000000 : 500000;
+        if (!inRange(preferences->bitrateKbps, 500, maximum)) {
+            fprintf(stderr, "Warning: Bitrate is out of the supported range (500 - %d Kbps). Performance may suffer!\n", maximum);
+        }
+    } else if (pyroWave && preferences->autoAdjustBitrate) {
+        preferences->bitrateKbps = preferences->getDefaultPyroWaveBitrate(
+            preferences->width, preferences->height, preferences->fps, preferences->enableYUV444, preferences->enableHdr);
+    } else if (!pyroWave && (displaySet || parser.isSet("fps") || (previouslyPyroWave && preferences->autoAdjustBitrate))) {
+        preferences->bitrateKbps = preferences->getDefaultBitrate(
+            preferences->width, preferences->height, preferences->fps, preferences->enableYUV444);
     }
 
     // Resolve --video-decoder option

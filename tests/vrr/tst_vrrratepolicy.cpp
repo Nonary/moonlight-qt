@@ -12,6 +12,7 @@ private slots:
     void protectedRates();
     void adaptiveHeadroomQualification();
     void choicesIncludeDisplayRates();
+    void maximumPresetAndToggle();
     void savedChoicesRemainSelectable();
 };
 
@@ -79,6 +80,25 @@ void VrrRatePolicyTest::savedChoicesRemainSelectable()
         }
         QCOMPARE(matches, 1);
     }
+}
+
+void VrrRatePolicyTest::maximumPresetAndToggle()
+{
+    struct Rates { int display, near; };
+    for (const auto& rates : {Rates{120, 116}, Rates{144, 138}}) {
+        const auto choices = VrrRatePolicy::buildChoices({60, rates.display}, 999, true);
+        const auto has = [&](int fps, VrrFpsChoiceKind kind) {
+            return std::any_of(choices.begin(), choices.end(), [&](const auto& c) { return c.fps == fps && c.kind == kind; });
+        };
+        QVERIFY(has(60, VrrFpsChoiceKind::Fixed));
+        QVERIFY(has(rates.near, VrrFpsChoiceKind::Fixed));
+        QVERIFY(!has(rates.display, VrrFpsChoiceKind::Fixed));
+        QVERIFY(has(999, VrrFpsChoiceKind::Custom));
+        QCOMPARE(VrrRatePolicy::rateAfterVrrToggle(rates.display, rates.display, true), rates.near);
+        QCOMPARE(VrrRatePolicy::rateAfterVrrToggle(rates.near, rates.display, false), rates.display);
+        QCOMPARE(VrrRatePolicy::rateAfterVrrToggle(90, rates.display, true), 90);
+    }
+    QCOMPARE(VrrRatePolicy::rateAfterVrrToggle(120, 0, true), 120);
 }
 
 QTEST_APPLESS_MAIN(VrrRatePolicyTest)

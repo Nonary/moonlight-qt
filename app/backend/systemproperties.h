@@ -15,9 +15,17 @@ public:
     SystemProperties();
     ~SystemProperties();
 
+    enum BenqGr10State { Gr10Absent, Gr10Unavailable, Gr10Ready };
+    Q_ENUM(BenqGr10State)
+    Q_INVOKABLE static BenqGr10State benqGr10State();
+
+    static bool supportsSteamPerformanceOverlayWarning();
+
     // Static properties queried synchronously during the constructor
     Q_PROPERTY(bool isRunningWayland MEMBER isRunningWayland CONSTANT)
     Q_PROPERTY(bool isRunningXWayland MEMBER isRunningXWayland CONSTANT)
+    Q_PROPERTY(bool isGamescopeSession MEMBER isGamescopeSession CONSTANT)
+    Q_PROPERTY(bool supportsSteamPerformanceOverlayWarning READ supportsSteamPerformanceOverlayWarning CONSTANT)
     Q_PROPERTY(bool isWow64 MEMBER isWow64 CONSTANT)
     Q_PROPERTY(bool isDarwin MEMBER isDarwin CONSTANT)
     Q_PROPERTY(QString friendlyNativeArchName MEMBER friendlyNativeArchName CONSTANT)
@@ -61,6 +69,7 @@ private:
     // Properties set by the constructor
     bool isRunningWayland;
     bool isRunningXWayland;
+    bool isGamescopeSession = false;
     bool isWow64;
     QString friendlyNativeArchName;
     bool hasDesktopEnvironment;

@@ -219,6 +219,9 @@ bool SdlRenderer::initialize(PDECODER_PARAMETERS params)
         return false;
     }
 
+#ifdef HAS_WAYLAND
+    if (!params->testOnly) m_CaptureFeedback.initializeDesktop(params->window);
+#endif
     return true;
 }
 
@@ -272,6 +275,11 @@ void SdlRenderer::ffNoopFree(void*, uint8_t*)
 }
 
 void SdlRenderer::renderFrame(AVFrame* frame)
+{
+    renderFrameWithCaptureTiming(frame, {});
+}
+
+void SdlRenderer::renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer)
 {
     int err;
     AVFrame* swFrame = nullptr;
@@ -587,7 +595,11 @@ ReadbackRetry:
         renderOverlay((Overlay::OverlayType)i);
     }
 
-    SDL_RenderPresent(m_Renderer);
+#ifdef HAS_WAYLAND
+    m_CaptureFeedback.swapWithFeedback([&] { SDL_RenderPresent(m_Renderer); }, observer);
+#else
+    observeSdlSwap(observer, [&] { SDL_RenderPresent(m_Renderer); });
+#endif
 
 Exit:
     if (swFrame != nullptr) {

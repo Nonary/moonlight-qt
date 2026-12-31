@@ -315,7 +315,7 @@ void testPreparedFramesOverlapAndTrace()
                graph[0].decoderReadyUs == graph[0].decoderOutputUs &&
                graph[1].decoderReadyUs == graph[1].decoderOutputUs,
            "input graph must retain frame-specific network and proven staged decoder readiness");
-    expect(graph.size() == 2 && graph[0].toleranceUs == 500 && graph[1].toleranceUs == 500,
+    expect(graph.size() == 2 && graph[0].toleranceUs == 200 && graph[1].toleranceUs == 200,
            "input graph must carry the active Smooth profile tolerance on each frame");
     const auto lines = readExpandedTrace(path).split('\n');
     const auto columns = lines.value(0).split(',');
@@ -1278,6 +1278,8 @@ void testShortAndAlreadyCompleteDecodeReadiness()
                        value("decode_sync_wait_us") == waitUs &&
                        value("decode_readiness_observed") == uint64_t(observed),
                    "readiness evidence must preserve immutable output and actual CPU wait");
+            expect(columns.contains("decode_completion_exact") && value("decode_completion_exact") == 0,
+                   "a completion the backend did not timestamp must be recorded as a collection-time bound");
             const auto graph = telemetry.timingGraphSnapshot().points;
             if (observed) {
                 expect(value("decode_complete_us") >= value("dequeue_us") + waitUs &&
@@ -1301,6 +1303,64 @@ void testShortAndAlreadyCompleteDecodeReadiness()
             qputenv("MOONLIGHT_VRR_TRACE", "");
         }
     }
+}
+
+void testTimestampedDecodeCompletion()
+{
+    // The decode finished 2.5 ms after decoder output while the frame spent
+    // 5.8 ms in the pacing queue. A backend that timestamped the completion
+    // reports that time, not the time the worker collected the frame.
+    class TimestampedPresenter : public FakeVrrFramePresenter {
+    public:
+        uint64_t completedUs = 0;
+        VrrDecodeReadiness observeDecodeReadiness(AVFrame*, uint64_t) override
+        {
+            return {0, true, true, completedUs};
+        }
+    };
+    resetFakeClock();
+    QTemporaryDir directory;
+    const QString path = directory.filePath("timestamped-decode.vrrtrace");
+    qputenv("MOONLIGHT_VRR_TRACE", QFile::encodeName(path).constData());
+    TimestampedPresenter backend;
+    PacerTelemetry telemetry;
+    TrackedFrameLifetime lifetime;
+    uint64_t outputUs = 0;
+    {
+        VrrPacingWorker worker(&backend, enabledConfig(), &telemetry);
+        expect(worker.start(), "timestamped decode completion worker must start");
+        FrozenTestClock clock;
+        auto input = frame(1, lifetime);
+        outputUs = input.decoderOutputUs();
+        backend.completedUs = outputUs + 2500;
+        clock.advance(5803);
+        worker.submit(std::move(input));
+        expect(backend.waitForPrepareCount(1), "timestamped completion must reach preparation");
+        clock.resume();
+        expect(backend.waitForPresentCount(1), "timestamped completion frame must present");
+    }
+    const auto lines = readExpandedTrace(path).split('\n');
+    const auto columns = lines.value(0).split(',');
+    const auto fields = lines.value(1).split(',');
+    const auto value = [&](const char* name) {
+        return fields.value(columns.indexOf(name)).toULongLong();
+    };
+    expect(value("decode_complete_us") == outputUs + 2500 && value("decode_completion_exact") == 1 &&
+               value("decode_readiness_observed") == 1 && value("decode_sync_wait_us") == 0,
+           "a timestamped completion must reach the trace unchanged by the later collection time");
+    expect(value("decode_complete_us") < value("dequeue_us") &&
+               value("source_time_us") == value("decode_complete_us"),
+           "a timestamped completion earlier than the dequeue must anchor the source mapping");
+    const auto graph = telemetry.timingGraphSnapshot().points;
+    expect(graph.size() == 1 && graph[0].decoderReadyUs == value("decode_complete_us"),
+           "the graph must show the same timestamped completion as scheduling");
+    const char* exportPath = SDL_getenv("MOONLIGHT_VRR_TEST_EXPORT_TIMESTAMPED_DECODE_TRACE");
+    if (exportPath && exportPath[0]) {
+        QFile::remove(QString::fromLocal8Bit(exportPath));
+        expect(QFile::copy(path, QString::fromLocal8Bit(exportPath)),
+               "timestamped-completion fixture must export for exact replay");
+    }
+    qputenv("MOONLIGHT_VRR_TRACE", "");
 }
 
 class NativeScheduledPresenter : public FakeVrrFramePresenter {
@@ -1376,9 +1436,301 @@ private:
     std::vector<Enqueue> m_Enqueues;
 };
 
+void testGapRefreshOnFrameStart()
+{
+    class Presenter : public NativeScheduledPresenter {
+    public:
+        bool supportsGapRefresh() const override { return true; }
+        void refreshDisplayedFrame(uint64_t id, uint64_t slot, uint64_t period) override
+        {
+            priorId = id;
+            nextSlot = slot;
+            periodUs = period;
+            ++refreshes;
+        }
+        std::atomic_uint refreshes{0};
+        std::atomic_uint64_t priorId{0}, nextSlot{0}, periodUs{0};
+    } backend;
+    resetFakeClock();
+    PacerTelemetry telemetry;
+    std::array<TrackedFrameLifetime, 9> lifetimes;
+    auto config = enabledConfig();
+    config.displayRefreshHz = config.streamRateHz = 120;
+    {
+        VrrPacingWorker worker(&backend, config, &telemetry);
+        expect(worker.start(), "gap refresh worker must start");
+        for (unsigned i = 0; i < 8; ++i) {
+            worker.submit(makeTrackedPacedFrame(i + 1, i * 750, LiGetMicroseconds(), lifetimes[i]));
+            expect(waitFor([&] { return telemetryStats(telemetry).vrrPresentedFrames == i + 1; }),
+                   "source presentations must complete normally");
+        }
+        constexpr uint32_t nextRtp = 7 * 750 + 1402;
+        VrrPacingWorker::notifyFrameStart(10, nextRtp);
+        VrrPacingWorker::notifyFrameStart(9, 8 * 750);
+        expect(waitFor([&] {
+            VrrPacingWorker::notifyFrameStart(9, nextRtp);
+            return backend.refreshes.load() != 0;
+        }), "first packet of a long adjacent interval wakes the idle worker");
+        const auto accepted = backend.enqueues();
+        expect(accepted.size() == 8 && backend.priorId == 8 && backend.periodUs == 8333 &&
+               backend.nextSlot == accepted.back().targetUs + 15577,
+               "the repeat uses the last real present and the next RTP slot");
+        VrrPacingWorker::notifyFrameStart(9, nextRtp);
+        worker.submit(makeTrackedPacedFrame(9, nextRtp, LiGetMicroseconds(), lifetimes[8]));
+        expect(waitFor([&] { return telemetryStats(telemetry).vrrPresentedFrames == 9; }),
+               "the next game frame presents normally");
+    }
+    VrrPacingWorker::notifyFrameStart(10, 8054);
+    expect(backend.refreshes == 1 && backend.enqueues().size() == 9 &&
+           telemetryStats(telemetry).vrrPacingDroppedFrames == 0,
+           "repeated notices and late teardown callbacks do not add or drop content");
+}
+
+void testCompositorAdmissionKeepsDecodedFrameReplaceable()
+{
+    resetFakeClock();
+    class Backend : public NativeScheduledPresenter {
+    public:
+        std::atomic_bool slotOpen { true };
+        std::atomic_bool waitingForSlot { false };
+
+        VrrCompositorCadence compositorCadence() const override { return VrrCompositorCadence::GamescopeFifo; }
+        bool keepsNewestQueuedFrame() const override { return true; }
+        bool waitForFrameAdmission() override
+        {
+            if (slotOpen.load()) return true;
+            waitingForSlot.store(true);
+            SDL_Delay(1);
+            return false;
+        }
+        VrrPresentFeedback presentAdaptive(const VrrPresentRequest& request) override
+        {
+            slotOpen.store(false);
+            return NativeScheduledPresenter::presentAdaptive(request);
+        }
+    } backend;
+    PacerTelemetry telemetry;
+    std::array<TrackedFrameLifetime, 3> lifetimes;
+    {
+        VrrPacingWorker worker(&backend, enabledConfig(), &telemetry);
+        expect(worker.start(), "compositor-paced worker must start");
+        worker.submit(frame(1, lifetimes[0]));
+        expect(backend.waitForPresentCount(1), "first frame must take the open slot");
+        expect(waitFor([&] { return backend.waitingForSlot.load(); }),
+               "worker must wait for admission before picking another frame");
+        worker.submit(frame(2, lifetimes[1]));
+        worker.submit(frame(3, lifetimes[2]));
+        expect(lifetimes[1].releases.load() == 1,
+               "newer decoder output must replace the frame waiting for admission");
+        backend.slotOpen.store(true);
+        expect(backend.waitForPresentCount(2), "opening the slot must resume playback");
+    }
+    expect(backend.presentedFrames() == std::vector<int>({1, 3}),
+           "compositor should receive only the latest decoder output at admission");
+    for (const auto& lifetime : lifetimes)
+        expect(lifetime.releases.load() == 1, "worker must release each decoded frame exactly once");
+}
+
+void testSoftwareSmoothingFollowsNativeCadenceOwnership()
+{
+    class Backend : public NativeScheduledPresenter {
+    public:
+        VrrCompositorCadence cadence = VrrCompositorCadence::Disabled;
+
+        VrrCompositorCadence compositorCadence() const override { return cadence; }
+    };
+    // A VRR display keeps its smoothing whatever paces the commits, as it did
+    // before fixed refresh shared the buffer. Fixed refresh never retimes:
+    // the compositor owns cadence and scoring is refresh-quantized.
+    struct Case {
+        VrrCompositorCadence cadence;
+        bool fixedRefresh;
+        uint64_t expectedSmoothing;
+        uint64_t expectedSlots;
+    };
+    for (const Case& test : {Case{VrrCompositorCadence::WaylandFrameCallback, false, VrrSmoothingNativeToleranceBounded, 0},
+                             Case{VrrCompositorCadence::GamescopeFifo, false, VrrSmoothingNativeToleranceBounded, 0},
+                             Case{VrrCompositorCadence::Disabled, false, VrrSmoothingNativeToleranceBounded, 0},
+                             Case{VrrCompositorCadence::WaylandFrameCallback, true, VrrSmoothingOff, 2},
+                             Case{VrrCompositorCadence::GamescopeFifo, true, VrrSmoothingOff, 2}}) {
+        resetFakeClock();
+        QTemporaryDir directory;
+        expect(directory.isValid(), "cadence ownership fixture must create a trace directory");
+        const auto path = directory.filePath("cadence-ownership.vrrtrace");
+        const auto previousTrace = qgetenv("MOONLIGHT_VRR_TRACE");
+        qputenv("MOONLIGHT_VRR_TRACE", QFile::encodeName(path));
+        Backend backend;
+        backend.cadence = test.cadence;
+        auto config = enabledConfig();
+        config.streamRateHz = 120;
+        config.smoothFrameTiming = true;
+        config.fixedRefresh = test.fixedRefresh;
+        PacerTelemetry telemetry;
+        TrackedFrameLifetime lifetime;
+        {
+            VrrPacingWorker worker(&backend, config, &telemetry);
+            expect(worker.start(), "cadence ownership fixture must start");
+            worker.submit(frame(1, lifetime));
+            expect(backend.waitForPresentCount(1), "cadence ownership fixture must present");
+        }
+        qputenv("MOONLIGHT_VRR_TRACE", previousTrace);
+        const auto lines = readExpandedTrace(path).split('\n');
+        const auto index = lines.value(0).split(',').indexOf("param_smoothing_mode");
+        bool valid = false;
+        const auto recorded = lines.value(1).split(',').value(index).toULongLong(&valid);
+        expect(valid && recorded == test.expectedSmoothing,
+            "only fixed refresh should suppress software smoothing, whatever paces the commits");
+        const auto slotsIndex = lines.value(0).split(',').indexOf("param_fixed_refresh_slots");
+        const auto refreshSlots = lines.value(1).split(',').value(slotsIndex).toULongLong(&valid);
+        expect(slotsIndex >= 0 && valid && refreshSlots == test.expectedSlots,
+            "a natively scheduled fixed-refresh presenter scores on refresh slots without a worker plan");
+    }
+}
+
+void testGamescopePacesEarlySubmissions(int streamRateHz)
+{
+    class Backend : public NativeScheduledPresenter {
+    public:
+        VrrCompositorCadence compositorCadence() const override { return VrrCompositorCadence::GamescopeFifo; }
+        VrrPresentFeedback presentAdaptive(const VrrPresentRequest&) override
+        {
+            // Gamescope accepts these frames for its next repaint.
+            return NativeScheduledPresenter::presentAdaptive({});
+        }
+    } backend;
+    resetFakeClock();
+    g_SteppedTestClockUs.store(1000000);
+    QTemporaryDir directory;
+    const QString path = directory.filePath("gamescope.vrrtrace");
+    const QByteArray priorTrace = qgetenv("MOONLIGHT_VRR_TRACE");
+    const QByteArray priorDeep = qgetenv("MOONLIGHT_VRR_DEEP_TRACE");
+    qputenv("MOONLIGHT_VRR_TRACE", QFile::encodeName(path));
+    qputenv("MOONLIGHT_VRR_DEEP_TRACE", "1");
+    PacerTelemetry telemetry;
+    std::array<TrackedFrameLifetime, 12> lifetimes;
+    auto config = enabledConfig();
+    config.streamRateHz = streamRateHz;
+    {
+        VrrPacingWorker worker(&backend, config, &telemetry);
+        expect(worker.start(), "Gamescope timing worker must start");
+        unsigned ticks = 0;
+        for (unsigned i = 0; i < lifetimes.size(); ++i) {
+            // Alternate delivery jitter while the source drops to 60 FPS.
+            if (i) ticks += i < 5 ? 90000 / streamRateHz : 1500;
+            const auto arrival = 1000000 + ticks * 100 / 9 + (i % 2 == 0 ? 3500 : 0);
+            g_SteppedTestClockUs.store(std::max<uint64_t>(g_SteppedTestClockUs.load(), arrival));
+            worker.submit(makeTrackedPacedFrame(i + 1, ticks, LiGetMicroseconds(), lifetimes[i]));
+            expect(waitFor([&] { return telemetryStats(telemetry).vrrPresentedFrames == i + 1; }),
+                   "Gamescope must submit each input before receiving the next one");
+        }
+    }
+    g_SteppedTestClockUs.store(0);
+    qputenv("MOONLIGHT_VRR_TRACE", priorTrace);
+    qputenv("MOONLIGHT_VRR_DEEP_TRACE", priorDeep);
+    const auto lines = readExpandedTrace(path).split('\n');
+    const auto columns = lines.value(0).split(',');
+    uint64_t previousEntry = 0, previousEnqueue = 0;
+    unsigned rows = 0, held = 0, heldBeyondRefresh = 0;
+    for (const auto& line : lines.mid(1)) {
+        const auto fields = line.split(',');
+        if (fields.size() != columns.size()) continue;
+        const auto value = [&](const char* key) { return fields.value(columns.indexOf(key)).toULongLong(); };
+        const uint64_t entry = value("target_wait_initial_us");
+        const uint64_t end = value("target_wait_final_us");
+        if (entry) {
+            const uint64_t deadline = value("original_target_us") - (previousEnqueue - previousEntry);
+            // The fixture advances 100 us per clock read.
+            expect(end >= deadline && end <= std::max(deadline, entry) + 200,
+                   "Gamescope wait must honor the controller's buffered source deadline");
+            held += end > entry;
+            heldBeyondRefresh += value("playout_delay_us") > 0 && end > entry &&
+                deadline > previousEntry + value("display_period_us");
+        }
+        else if (rows == 0) {
+            expect(end == 0, "the first compositor frame has no submission phase to preserve");
+        }
+        expect(end <= value("present_start_us") && value("native_target_us") == 0,
+               "Gamescope pacing must precede the actual untargeted FIFO submit");
+        previousEntry = value("present_start_us");
+        previousEnqueue = value("submission_boundary_us");
+        ++rows;
+    }
+    expect(rows == lifetimes.size() && held > 0 && heldBeyondRefresh > 0,
+           "Gamescope must apply buffer even after the preceding frame's next refresh");
+}
+
+void testJudderRepairWorker(bool matched = false)
+{
+    class Presenter : public NativeScheduledPresenter {
+    public:
+        unsigned judderRepairMarginUs() const override { return 2000; }
+        bool repairsAtDisplayCadence() const override { return matchedRate; }
+        bool matchedRate = false;
+    } backend;
+    backend.matchedRate = matched;
+    resetFakeClock();
+    QTemporaryDir directory;
+    const auto path = directory.filePath("repair.vrrtrace");
+    const auto priorTrace = qgetenv("MOONLIGHT_VRR_TRACE");
+    const auto priorDeep = qgetenv("MOONLIGHT_VRR_DEEP_TRACE");
+    qputenv("MOONLIGHT_VRR_TRACE", QFile::encodeName(path));
+    qputenv("MOONLIGHT_VRR_DEEP_TRACE", "1");
+    PacerTelemetry telemetry;
+    std::array<TrackedFrameLifetime, 48> lifetimes;
+    auto config = enabledConfig();
+    config.streamRateHz = matched ? 120 : 116;
+    config.timingOptions = {500, 9950, 60, 500};
+    {
+        FrozenTestClock clock;
+        g_FrozenTestClockUs.store(1000000);
+        VrrPacingWorker worker(&backend, config, &telemetry);
+        expect(worker.start(), "repair worker must start");
+        for (unsigned i = 0; i < lifetimes.size(); ++i) {
+            const auto ticks = matched ? (i + 1) * 750 + (i % 2 ? 65 : 0) :
+                                         (i + 1) * 1500 + (i % 2 ? 90 : -90);
+            const auto now = 1000000 + uint64_t(ticks) * 100 / 9;
+            g_FrozenTestClockUs.store(now);
+            auto input = makeTrackedPacedFrame(i + 1, ticks, now, lifetimes[i]);
+            input.setDecoderOutputComplete(true);
+            input.setDeliveryTimeline(now - 5000, now - 4500, now - 4000);
+            worker.submit(std::move(input));
+            if (!waitFor([&] { return backend.enqueues().size() > i; })) {
+                expect(false, "repair must submit before holding the next dequeue");
+                break;
+            }
+            const auto target = backend.enqueues()[i].targetUs;
+            g_FrozenTestClockUs.store(std::max(now, target));
+            if (!waitFor([&] { return telemetryStats(telemetry).vrrPresentedFrames == i + 1; })) {
+                expect(false, "each real picture must complete exactly once");
+                break;
+            }
+        }
+        clock.resume();
+    }
+    qputenv("MOONLIGHT_VRR_TRACE", priorTrace);
+    qputenv("MOONLIGHT_VRR_DEEP_TRACE", priorDeep);
+    unsigned corrections = 0, scheduled = 0;
+    for (const auto& request : backend.prepareRequests())
+        if (request.retainOriginal && request.repairPhase > 0) ++corrections;
+    const auto lines = readExpandedTrace(path).split('\n');
+    const auto columns = lines.value(0).split(',');
+    for (const auto& line : lines.mid(1)) {
+        const auto fields = line.split(',');
+        if (fields.size() != columns.size()) continue;
+        const auto value = [&](const char* key) { return fields.value(columns.indexOf(key)).toULongLong(); };
+        if (!value("fsr_period_us")) continue;
+        expect(value("fsr_target_us") == value("native_target_us") && !value("fsr_reconstructed"),
+               "a shader skip must preserve the accepted native deadline");
+        ++scheduled;
+    }
+    expect(corrections > 0, "worker must pass correction phases");
+    expect(matched ? scheduled == 0 : scheduled > 24,
+           "only scheduled repair can replace the native deadline");
+}
+
 void testNativeScheduledEnqueueCadenceAndLifecycle()
 {
-    for (const char* variant : {"accepted", "late", "failed"}) {
+    for (const char* variant : {"accepted", "late", "failed", "absorb"}) {
         resetFakeClock();
         QTemporaryDir directory;
         const QString path = directory.filePath("native-scheduled.vrrtrace");
@@ -1392,6 +1744,7 @@ void testNativeScheduledEnqueueCadenceAndLifecycle()
         auto session = enabledConfig();
         session.streamRateHz = 120;
         session.latencyMode = 2;
+        session.absorbMicrostutter = std::string(variant) == "absorb";
         unsigned clearCountBeforeShutdown = 0;
         unsigned completed = 0;
         {
@@ -1509,6 +1862,11 @@ void testNativeScheduledEnqueueCadenceAndLifecycle()
                        value("native_target_us") == (value("presented") ? value("target_us") : 0) &&
                        value("native_backend_valid") == 1 && value("native_backend") == 3,
                    "scheduled trace must preserve the capability and native display deadline");
+            if (session.absorbMicrostutter) {
+                expect(value("param_playout_smoothing_own_movement") == 1 &&
+                           value("render_start_us") == value("decision_us"),
+                       "timed Absorb applies its own correction and prepares immediately");
+            }
             expect(value("target_wait_entry_us") >= value("present_end_us") &&
                        value("target_wait_final_us") >= value("target_us"),
                    "native trace must place the worker cadence hold after enqueue and through the deadline");
@@ -2786,12 +3144,23 @@ private:
 
 class SynchronizedCompositionPresenter : public FakeVrrFramePresenter {
 public:
+    bool scheduled = false;
+    bool supportsScheduledPresentation() const override { return scheduled; }
+    uint64_t previousDisplayTimeUs(uint64_t id) override
+    {
+        if (!scheduled || id != m_Id || !m_PreviousSubmissionUs) return 0;
+        const auto display = m_PreviousSubmissionUs + 500;
+        return display <= LiGetMicroseconds() ? display : 0;
+    }
+
     bool alwaysSynchronizesAdaptivePresent() const override { return true; }
 
     VrrPresentFeedback presentAdaptive(const VrrPresentRequest& request) override
     {
         auto feedback = FakeVrrFramePresenter::presentAdaptive(request);
         feedback.nativeBackend = VrrNativePresentationBackend::Composition;
+        feedback.nativeTargetValid = request.displayTargetUs != 0;
+        feedback.nativeTargetUs = request.displayTargetUs;
         feedback.nativePresentTimingValid = true;
         feedback.nativePresentStartUs = feedback.submissionTimeUs;
         feedback.nativePresentEndUs = LiGetMicroseconds();
@@ -2855,6 +3224,9 @@ private:
 
 class GuardOnlyDxgiPresenter : public FakeVrrFramePresenter {
 public:
+    GuardOnlyDxgiPresenter(int displayHz, bool indexed)
+        : m_DisplayHz(displayHz), m_Indexed(indexed) {}
+
     VrrPresentFeedback presentAdaptive(const VrrPresentRequest& request) override
     {
         // Hold the simulated native operation's clock still so scheduler
@@ -2886,7 +3258,7 @@ public:
         feedback.nativeVblankVirtualizationDisabled = true;
         feedback.nativeDisplayConfigQueryResultValid = true;
         feedback.nativeDisplayPathValid = true;
-        feedback.nativeDisplayPathFlags = 1;
+        feedback.nativeDisplayPathFlags = m_Indexed ? 1 : 0x19; // Active, virtual mode, boosted.
         feedback.nativeDisplayTargetAvailable = true;
         feedback.nativeDisplaySourceAdapterLuid = 0x1234;
         feedback.nativeDisplaySourceId = 1;
@@ -2894,19 +3266,21 @@ public:
         feedback.nativeDisplayTargetId = 1;
         feedback.nativeDisplayRotation = 1;
         feedback.nativeDisplayScaling = 1;
-        feedback.nativeDisplayPathRefreshNumerator = 120;
+        feedback.nativeDisplayPathRefreshNumerator = m_Indexed ? 120 : 60;
         feedback.nativeDisplayPathRefreshDenominator = 1;
-        feedback.nativeDisplaySignalValid = true;
-        feedback.nativeDisplaySignalPixelRateHz = 297000000;
-        feedback.nativeDisplaySignalHSyncNumerator = 135000;
-        feedback.nativeDisplaySignalHSyncDenominator = 1;
-        feedback.nativeDisplaySignalVSyncNumerator = 120;
-        feedback.nativeDisplaySignalVSyncDenominator = 1;
-        feedback.nativeDisplaySignalActiveWidth = 1920;
-        feedback.nativeDisplaySignalActiveHeight = 1080;
-        feedback.nativeDisplaySignalTotalWidth = 2200;
-        feedback.nativeDisplaySignalTotalHeight = 1125;
-        feedback.nativeDisplaySignalScanLineOrdering = 1;
+        if (D3D11PresentPolicy::canPublishDisplaySignal(m_Indexed, 120, 1, m_DisplayHz)) {
+            feedback.nativeDisplaySignalValid = true;
+            feedback.nativeDisplaySignalPixelRateHz = 297000000;
+            feedback.nativeDisplaySignalHSyncNumerator = 135000;
+            feedback.nativeDisplaySignalHSyncDenominator = 1;
+            feedback.nativeDisplaySignalVSyncNumerator = 120;
+            feedback.nativeDisplaySignalVSyncDenominator = 1;
+            feedback.nativeDisplaySignalActiveWidth = 1920;
+            feedback.nativeDisplaySignalActiveHeight = 1080;
+            feedback.nativeDisplaySignalTotalWidth = 2200;
+            feedback.nativeDisplaySignalTotalHeight = 1125;
+            feedback.nativeDisplaySignalScanLineOrdering = 1;
+        }
         feedback.nativeRasterOpenResultValid = true;
         feedback.nativeRasterSourceValid = true;
         feedback.nativeRasterVidPnSourceId = 1;
@@ -2918,7 +3292,7 @@ public:
                 feedback.flipProtectionQueryStartUs = LiGetMicroseconds();
                 observation.predecessorKnown = m_Id != 0;
                 observation.statisticsValid = observation.predecessorKnown;
-                if (observation.statisticsValid) {
+                if (observation.statisticsValid && m_Indexed) {
                     auto& raster = feedback.nativeRasterBeforePresent;
                     raster.queryResultValid = true;
                     raster.queryStartUs = LiGetMicroseconds();
@@ -2959,6 +3333,8 @@ public:
         return feedback;
     }
 private:
+    const int m_DisplayHz;
+    const bool m_Indexed;
     uint64_t m_Id = 0;
 };
 
@@ -2971,11 +3347,16 @@ public:
     D3D11ReadinessPresenter(FrozenTestClock& clock,
                            TrackedFrameLifetime& lifetime,
                            bool completeDuringPreparation,
-                           uint64_t gpuWorkUs) :
+                           uint64_t gpuWorkUs, bool enqueueBeforeReady) :
         m_Clock(clock), m_Lifetime(lifetime),
         m_CompleteDuringPreparation(completeDuringPreparation),
-        m_GpuWorkUs(gpuWorkUs)
-    {}
+        m_GpuWorkUs(gpuWorkUs), m_EnqueueBeforeReady(enqueueBeforeReady)
+    {
+        if (m_EnqueueBeforeReady) setCanLatch(true);
+    }
+
+    bool alwaysSynchronizesAdaptivePresent() const override { return m_EnqueueBeforeReady; }
+    bool supportsScheduledPresentation() const override { return m_EnqueueBeforeReady; }
 
     VrrPrepareResult prepareFrame(AVFrame* frame, uint64_t boundary) override
     {
@@ -3004,9 +3385,11 @@ public:
     VrrPresentFeedback presentAdaptive(const VrrPresentRequest& request) override
     {
         sourceReleasedBeforePresent = m_Lifetime.releases.load() == 1;
-        if (!m_CompleteDuringPreparation) completeFence();
+        if (!m_CompleteDuringPreparation && !m_EnqueueBeforeReady) completeFence();
         auto feedback = FakeVrrFramePresenter::presentAdaptive(request);
         const auto submission = feedback;
+        const uint64_t nativeEndUs = LiGetMicroseconds();
+        if (m_EnqueueBeforeReady) completeFence();
         feedback = m_Readiness;
         feedback.presented = submission.presented;
         feedback.cancelled = submission.cancelled;
@@ -3020,7 +3403,9 @@ public:
         feedback.nativePresentResultValid = true;
         feedback.nativePresentTimingValid = true;
         feedback.nativePresentStartUs = feedback.submissionTimeUs;
-        feedback.nativePresentEndUs = LiGetMicroseconds();
+        feedback.nativePresentEndUs = nativeEndUs;
+        feedback.nativeTargetValid = m_EnqueueBeforeReady;
+        feedback.nativeTargetUs = m_EnqueueBeforeReady ? request.displayTargetUs : 0;
         feedback.submissionIdValid = feedback.presented;
         feedback.submissionId = 1;
         return feedback;
@@ -3046,12 +3431,15 @@ private:
     TrackedFrameLifetime& m_Lifetime;
     const bool m_CompleteDuringPreparation;
     const uint64_t m_GpuWorkUs;
+    const bool m_EnqueueBeforeReady;
     VrrPresentFeedback m_Readiness;
 };
 
 void testD3D11ReadinessBeforeTarget()
 {
-    for (const bool completeInPrepare : {false, true}) {
+    for (const auto placement : {0, 1, 2}) {
+        const bool completeInPrepare = placement == 1;
+        const bool enqueueBeforeReady = placement == 2;
         for (const uint64_t gpuWorkUs : {uint64_t(1000), uint64_t(30000)}) {
             resetFakeClock();
             QTemporaryDir directory;
@@ -3060,7 +3448,8 @@ void testD3D11ReadinessBeforeTarget()
             qputenv("MOONLIGHT_VRR_DEEP_TRACE", "1");
             FrozenTestClock clock;
             TrackedFrameLifetime lifetime;
-            D3D11ReadinessPresenter backend(clock, lifetime, completeInPrepare, gpuWorkUs);
+            D3D11ReadinessPresenter backend(clock, lifetime, completeInPrepare, gpuWorkUs,
+                                           enqueueBeforeReady);
             PacerTelemetry telemetry;
             {
                 VrrPacingWorker worker(&backend, enabledConfig(), &telemetry);
@@ -3086,7 +3475,7 @@ void testD3D11ReadinessBeforeTarget()
                        value("gpu_ready_wait_result_valid") == 1 &&
                        value("gpu_ready_wait_result") == 0 &&
                        value("gpu_ready_wait_us") >= gpuWorkUs &&
-                       value("submission_boundary_us") >= value("target_us"),
+                       value("scheduling_boundary_us") >= value("target_us"),
                    "successful GPU completion must retain readiness evidence and respect the cadence target");
             if (completeInPrepare) {
                 expect(value("gpu_ready_time_us") <= value("prepare_end_us") &&
@@ -3101,6 +3490,12 @@ void testD3D11ReadinessBeforeTarget()
                 expect(telemetryStats(telemetry).vrrGpuReadyWaitUs == value("gpu_ready_wait_us"),
                        "prepare-time GPU service must be counted once even when final feedback repeats the completion");
             }
+            else if (enqueueBeforeReady) {
+                expect(value("native_target_us") == value("target_us") &&
+                           value("submission_boundary_us") < value("target_us") &&
+                           value("gpu_ready_wait_start_us") >= value("native_present_end_us"),
+                       "Composition must enqueue the unchanged target before draining render work");
+            }
             else {
                 expect(value("gpu_ready_wait_start_us") >= value("prepare_end_us") &&
                            value("gpu_ready_wait_start_us") >= value("present_start_us"),
@@ -3109,7 +3504,7 @@ void testD3D11ReadinessBeforeTarget()
             if (const char* exportPath = SDL_getenv("MOONLIGHT_VRR_TEST_EXPORT_D3D11_READINESS_TRACE")) {
                 if (*exportPath) {
                     const QString destination = QString::fromLocal8Bit(exportPath) +
-                        (completeInPrepare ? ".prepare" : ".deferred") +
+                        (enqueueBeforeReady ? ".queued" : completeInPrepare ? ".prepare" : ".deferred") +
                         (gpuWorkUs == 1000 ? ".ready.vrrtrace" : ".late.vrrtrace");
                     QFile::remove(destination);
                     expect(QFile::copy(tracePath, destination),
@@ -3122,7 +3517,7 @@ void testD3D11ReadinessBeforeTarget()
     }
 }
 
-void testSynchronizedCompositionFeedback()
+void testSynchronizedCompositionFeedback(bool scheduled)
 {
     resetFakeClock();
     QTemporaryDir traceDirectory;
@@ -3131,6 +3526,7 @@ void testSynchronizedCompositionFeedback()
     qputenv("MOONLIGHT_VRR_TRACE", QFile::encodeName(tracePath));
     qputenv("MOONLIGHT_VRR_DEEP_TRACE", "1");
     SynchronizedCompositionPresenter backend;
+    backend.scheduled = scheduled;
     backend.setCanLatch(true);
     auto config = enabledConfig();
     config.streamRateHz = 116;
@@ -3167,7 +3563,22 @@ void testSynchronizedCompositionFeedback()
     const int capability = columns.indexOf("param_native_synchronized_presentation");
     expect(capability >= 0 && lines.value(1).split(',').value(capability) == "1",
            "exact replay must capture the presenter's constant synchronized mode");
-    if (const char* exportPath = SDL_getenv("MOONLIGHT_VRR_TEST_EXPORT_COMPOSITION_TRACE")) {
+    const int nearRefresh = columns.indexOf("param_scheduled_near_refresh");
+    const int previous = columns.indexOf("previous_display_us");
+    expect(nearRefresh >= 0 && previous >= 0 &&
+           lines.value(1).split(',').value(nearRefresh) == (scheduled ? "1" : "0"),
+           "the captured policy must distinguish scheduled composition");
+    const bool observed = std::any_of(lines.begin() + 1, lines.end(), [previous](const QByteArray& line) {
+        return line.split(',').value(previous).toULongLong() != 0;
+    });
+    expect(observed == scheduled, "only scheduled composition may peek the previous display event");
+    const bool held = std::any_of(requests.begin(), requests.end(), [](const VrrPresentRequest& request) {
+        return request.compositionWait.releaseUs != 0;
+    });
+    expect(held == scheduled, "matched early composition flips must qualify the scheduled hold");
+    const auto exportName = scheduled ? "MOONLIGHT_VRR_TEST_EXPORT_NEAR_TRACE" :
+                                        "MOONLIGHT_VRR_TEST_EXPORT_COMPOSITION_TRACE";
+    if (const char* exportPath = SDL_getenv(exportName)) {
         if (*exportPath) expect(QFile::copy(tracePath, QString::fromLocal8Bit(exportPath)),
                               "composition feedback fixture must export for exact replay");
     }
@@ -3229,7 +3640,7 @@ void testDxgiConfirmedRefreshFeedback()
     }
 }
 
-void testDxgiGuardWithoutAlignmentTrace()
+void testDxgiGuardWithoutAlignmentTrace(int displayHz, bool indexed)
 {
     resetFakeClock();
     // This fixture tests native guard evidence at an eligible source cadence.
@@ -3246,20 +3657,25 @@ void testDxgiGuardWithoutAlignmentTrace()
     qputenv("MOONLIGHT_VRR_TRACE", QFile::encodeName(tracePath));
     qputenv("MOONLIGHT_VRR_DEEP_TRACE", "0");
     qputenv("MOONLIGHT_VRR_ALIGN", "0");
-    GuardOnlyDxgiPresenter backend;
+    GuardOnlyDxgiPresenter backend(displayHz, indexed);
     backend.setCanLatch(true);
     PacerTelemetry telemetry;
     TrackedFrameLifetime lifetime[4];
     {
-        VrrPacingWorker worker(&backend, enabledConfig(), &telemetry);
+        auto config = enabledConfig();
+        config.displayRefreshHz = displayHz;
+        config.streamRateHz = displayHz / 2;
+        const uint64_t sourcePeriodUs = (1000000 + config.streamRateHz / 2) / config.streamRateHz;
+        VrrPacingWorker worker(&backend, config, &telemetry);
         expect(worker.start(), "DXGI guard trace worker must start");
         const uint64_t sourceStartUs = g_SteppedTestClockUs.load();
         for (int i = 0; i < 4; ++i) {
-            const uint64_t sourceSlotUs = sourceStartUs + uint64_t(i) * 16667;
+            const uint64_t sourceSlotUs = sourceStartUs + uint64_t(i) * sourcePeriodUs;
             expect(i == 0 || g_SteppedTestClockUs.load() <= sourceSlotUs,
                    "native guard fixture must complete before its next source slot");
             if (i != 0) g_SteppedTestClockUs.store(sourceSlotUs);
-            worker.submit(frame(i + 1, lifetime[i]));
+            worker.submit(makeTrackedPacedFrame(i + 1, i * (90000 / config.streamRateHz),
+                                                LiGetMicroseconds(), lifetime[i]));
             expect(backend.waitForPresentCount(size_t(i + 1)),
                    "DXGI guard fixture must present every frame");
             expect(waitFor([&] { return telemetryStats(telemetry).vrrPresentedFrames == uint64_t(i + 1); }),
@@ -3285,12 +3701,23 @@ void testDxgiGuardWithoutAlignmentTrace()
                    value("native_raster_after_query_result_valid") == 0 &&
                    value("latch_valid") == 0 && value("latch_time_kind") == 0,
                "guard-only trace must retain schema 6 without alignment, after probes, or fabricated display events");
-        const bool adaptive = rows == 2;
+        const bool signalExpected = displayHz == 120;
+        expect(value("display_refresh_hz") == uint64_t(displayHz) &&
+                   value("native_display_path_refresh_numerator") == (indexed ? 120 : 60) &&
+                   value("native_display_signal_valid") == signalExpected &&
+                   value("native_display_signal_vsync_numerator") == (signalExpected ? 120 : 0),
+               "the boosted signal is recorded only when its physical rate matches the capture");
+        const bool adaptive = indexed && rows == 2;
+        const bool protectionLatched = !adaptive && (indexed || value("latched_present") == 0);
         expect(value("native_present_sync_interval") == (adaptive ? 0 : 1) &&
                    value("native_present_flags") == (adaptive ? 0x200 : 0) &&
-                   value("flip_protection_latched") == (adaptive ? 0 : 1),
+                   value("flip_protection_latched") == protectionLatched,
                "unknown, active, and failed guard evidence must synchronize while a fresh blank remains adaptive");
-        if (rows > 1) {
+        if (!indexed) {
+            expect(value("native_raster_before_query_result_valid") == 0,
+                   "recovered timing cannot qualify native raster protection");
+        }
+        else if (rows > 1) {
             expect(value("native_raster_before_query_result_valid") == 1 &&
                        value("native_present_timing_valid") == 1 &&
                        value("flip_protection_checked") == 1 &&
@@ -3309,7 +3736,9 @@ void testDxgiGuardWithoutAlignmentTrace()
         expect(frameLifetime.releases == 1, "DXGI guard fixture must release each source once");
     if (const char* exportPath = SDL_getenv("MOONLIGHT_VRR_TEST_EXPORT_GUARD_TRACE")) {
         if (*exportPath) {
-            QFile exported(QString::fromLocal8Bit(exportPath));
+            QString path = QString::fromLocal8Bit(exportPath);
+            if (!indexed) path += QStringLiteral(".boosted-%1").arg(displayHz);
+            QFile exported(path);
             expect(exported.open(QIODevice::WriteOnly) &&
                        exported.write(expanded) == expanded.size(),
                    "guard-only trace must export complete CSV replay input");
@@ -3490,7 +3919,7 @@ void testReconnectPreservesCompletedTraces()
     qputenv("MOONLIGHT_VRR_TRACE", "");
 }
 
-void testDeepTraceRequestsNativeObservationsWithoutChangingMode()
+void testDeepTraceRequestsNativeObservationsWithoutChangingMode(bool cacheStartupReserve)
 {
     resetFakeClock();
     QTemporaryDir traceDirectory;
@@ -3513,6 +3942,7 @@ void testDeepTraceRequestsNativeObservationsWithoutChangingMode()
     cachedConfig.timingOptions = {750, 9725, 30, 1500};
     cachedConfig.calibrationPath = traceDirectory.filePath("profile.json").toStdString();
     cachedConfig.calibrationKey = "replay-test";
+    cachedConfig.cacheStartupReserve = cacheStartupReserve;
     Vrr13::Reserve cachedHistory(20);
     for (int i = 0; i < 256; ++i)
         cachedHistory.observe(4000000, 8000000, Vrr13::Reserve::Second + int64_t(i) * 16667000);
@@ -3552,8 +3982,11 @@ void testDeepTraceRequestsNativeObservationsWithoutChangingMode()
     const QList<QByteArray> columns = header.split(',');
     const QList<QByteArray> fields = row.split(',');
     expect(columns.size() == fields.size(), "diagnostic columns must align with every value");
-    expect(fields.value(columns.indexOf("param_playout_delay_start_seed_us")).toULongLong() == startupSeedUs,
-           "trace must retain the loaded warm startup seed used by the controller");
+    expect(fields.value(columns.indexOf("param_playout_delay_start_seed_valid")) ==
+               (cacheStartupReserve ? "1" : "0") &&
+           fields.value(columns.indexOf("param_playout_delay_start_seed_us")).toULongLong() ==
+               (cacheStartupReserve ? startupSeedUs : 0),
+           "the controller must use the saved startup reserve only when caching is enabled");
     expect(columns.contains("lost_packets") && fields.value(columns.indexOf("lost_packets")) == "12",
            "trace must preserve packet loss so replay can reproduce buffer eligibility");
     expect(columns.contains("decoder_output_us") &&
@@ -3585,7 +4018,7 @@ void testDeepTraceRequestsNativeObservationsWithoutChangingMode()
            "captured calibration must restore prior history without inventing fresh successes");
     expect(fields.value(columns.indexOf("param_playout_prediction_only")) == "1" &&
                !columns.contains("param_playout_responsive_buffer") &&
-               fields.value(columns.indexOf("param_smoothing_mode")) == "2" &&
+               fields.value(columns.indexOf("param_smoothing_mode")).toULongLong() == VrrSmoothingWorkerCeilingBounded &&
                fields.value(columns.indexOf("param_playout_smoothing_own_movement")) == "1" &&
                fields.value(columns.indexOf("param_playout_native_hitch_adaptation")) == "0",
            "capture must identify production interval-quality adaptation for exact replay");
@@ -3839,16 +4272,25 @@ void testTrajectoryReadySuccessorReservation() {
         worker.submit(input(66,bunchedOutput-100));
         acceptedClock.resume(); // Preserve late anchor, permit waits, and never claim future output complete.
         backend.releaseDecode();
-        expect(backend.waitForPresentCount(66),"late frame is held and shown, then its successor; nothing is skipped");
+        expect(waitFor([&] {
+            const auto stats = telemetryStats(telemetry);
+            return stats.vrrPresentedFrames + stats.vrrPacingDroppedFrames == 66;
+        }), "the bunched pair both reach a terminal disposition");
     }
     g_FrozenTestClockUs.store(0);
     const auto rows=readExpandedTrace(path).split('\n');const auto columns=rows.value(0).split(',');
-    int dropped=0,presented=0;bool reservationProof=false;
+    int dropped=0,presented=0;
+    bool stalePredecessor=false, successorPresented=false;
     for(int i=1;i<rows.size();++i) {if(rows[i].isEmpty()||rows[i].startsWith("#"))continue;const auto f=rows[i].split(',');
         const bool drop=f.value(columns.indexOf("trajectory_resync_dropped"))=="1";
-        if(drop) {++dropped;reservationProof=f.value(columns.indexOf("trajectory_successor_frame")).toLongLong()==66 &&
-            f.value(columns.indexOf("trajectory_successor_proof")).toULongLong()==2;}
-        presented+=f.value(columns.indexOf("disposition"))=="presented";
+        if (drop) ++dropped;
+        const auto disposition = f.value(columns.indexOf("disposition"));
+        const int frame = f.value(columns.indexOf("frame")).toInt();
+        if (frame == 65 && disposition == "stale") {
+            stalePredecessor = f.value(columns.indexOf("completion_queue_depth")).toUInt() > 0;
+        }
+        if (frame == 66) successorPresented = disposition == "presented";
+        presented += disposition == "presented";
     }
     const auto graph=telemetry.timingGraphSnapshot().points;
     size_t matched=0,eligible=0,ineligible=0;
@@ -3868,25 +4310,26 @@ void testTrajectoryReadySuccessorReservation() {
                    "published producer eligibility belongs to the same CPU submission, including cold invalid input");
             expect(point.producerRequiredUs==fields.value(columns.indexOf("input_percentile_last_input_required_us")).toLongLong(),
                    "graph producer requirement copies the exact signed causal controller observation");
-            expect(point.inputToleranceUs==u("param_playout_input_percentile_tolerance_us"),
-                   "worker graph copies actual adaptive input tolerance independently of interval display tolerance");
-            expect(point.inputTargetUs==u("input_percentile_target_us") && point.inputProbabilityPpm==995000 && point.inputWindowUs==200000000,
-                   "graph copies the goal target and effective user probability/history");
+            expect(point.inputToleranceUs==u("param_playout_interval_tolerance_us"),
+                   "worker graph copies the active VRR18 interval tolerance");
+            expect(point.inputProbabilityPpm == 995000 && point.inputWindowUs == 200000000 &&
+                       !point.inputPercentileEnabled,
+                   "graph publishes the VRR18 timing target and custom history");
             expect(point.inputSamples==u("input_percentile_recent_eligible") && point.inputAbsorbed==u("input_percentile_recent_absorbed") &&
                 point.inputMissed==u("input_percentile_recent_missed") && point.trajectoryCarryUs==u("trajectory_carry_us"),
                    "graph copies current-window causal outcomes and same-plan pacing carry");
             if(u("frame")==24) lossIneligible=!point.producerEligible && u("lost_packets")==1;
-            if(u("frame")==64) unknownGpuEligible=point.producerEligible && point.decoderReadyUs==0;
+            if(u("frame")==64) unknownGpuEligible=!point.producerEligible && point.decoderReadyUs==0;
             eligible+=point.producerEligible; ineligible+=!point.producerEligible;
             break;
         }
         expect(found,"every graph point matches its own presented trace row rather than a predecessor observation");
     }
-    expect(matched==66 && eligible>0 && ineligible>0,
-           "worker graph fixture exercises qualified and cold-invalid observations");
-    expect(lossIneligible && unknownGpuEligible,"worker does not promote packet-loss input but retains causal eligibility when GPU completion is unknown");
-    (void) reservationProof;
-    expect(dropped==0 && presented==66,"bounded catch-up never skips a frame to regain phase");
+    expect(matched == size_t(presented) && eligible == 0 && ineligible == matched,
+           "interval feedback does not report historical predictor eligibility");
+    expect(lossIneligible && unknownGpuEligible,"worker preserves packet-loss identity and leaves unknown GPU readiness unverified");
+    expect(dropped == 0 && successorPresented && presented + int(stalePredecessor) == 66,
+           "bounded catch-up never drops for phase; only the stale predecessor may yield to its queued successor");
     for(const auto& lifetime:life) expect(lifetime.releases==1,"reservation and shutdown account every frame exactly once");
     if(const auto output=SDL_getenv("MOONLIGHT_VRR_TEST_EXPORT_TRAJECTORY_RESERVATION_TRACE")) {
         QFile::remove(QString::fromLocal8Bit(output));expect(QFile::copy(path,QString::fromLocal8Bit(output)),"reservation fixture exports for strict replay");
@@ -3924,7 +4367,7 @@ void testExperimentalInputPercentileActivationTrace()
         capture->messages.emplace_back(message);
     }, &logs);
     struct Case { int mode, target, history; };
-    const Case cases[] = {{0,0,0},{1,0,0},{2,0,0},{1,9900,10},{1,9950,200},{1,9999,300},{1,-1,1},{1,10000,999}};
+    const Case cases[] = {{0,0,0},{1,0,0},{2,0,0},{1,9900,10},{1,9950,200},{1,9999,300},{1,-1,1},{1,10000,999},{1,9500,120}};
     const bool expectedBoundedCatchup = true;
     for (size_t caseIndex=0;caseIndex<std::size(cases);++caseIndex) {
         resetFakeClock();
@@ -3979,7 +4422,7 @@ void testExperimentalInputPercentileActivationTrace()
         { std::lock_guard<std::mutex> lock(logs.mutex);
           for (const auto& message : logs.messages) {
               if (message.find("Adaptive buffer") != std::string::npos && message.find(expectedText) != std::string::npos &&
-                  message.find("history " + std::to_string(effective.historySeconds) + " s") != std::string::npos)
+                  message.find(std::to_string(effective.historySeconds) + " s history") != std::string::npos)
                   loggedTarget = true;
           }
         }
@@ -3992,9 +4435,11 @@ void testExperimentalInputPercentileActivationTrace()
             const auto fields = lines[i].split(',');
             ++rows;
             expect(fields.size() == columns.size() &&
-                       fields.value(columns.indexOf("param_playout_input_percentile_enabled")) == "1" &&
-                       fields.value(columns.indexOf("param_playout_input_percentile_target_per_million")).toULongLong() == expected &&
-                       fields.value(columns.indexOf("param_playout_input_percentile_window_us")).toULongLong() == expectedWindow,
+                       fields.value(columns.indexOf("param_playout_vrr18_interval_feedback")).toULongLong() ==
+                           Vrr18LatchedDirectGrowthBudget &&
+                       fields.value(columns.indexOf("param_playout_input_percentile_enabled")) == "0" &&
+                       fields.value(columns.indexOf("param_playout_on_time_target_per_million")).toULongLong() == expected &&
+                       fields.value(columns.indexOf("param_playout_readiness_window_us")).toULongLong() == expectedWindow,
                    "worker trace must serialize adaptive probability and history from the effective profile");
             expect(columns.indexOf("param_bounded_catchup_enabled")>=0 &&
                        fields.value(columns.indexOf("param_bounded_catchup_enabled")).toULongLong()==uint64_t(expectedBoundedCatchup),
@@ -4006,10 +4451,12 @@ void testExperimentalInputPercentileActivationTrace()
             expect(fields.value(columns.indexOf("param_playout_on_time_target_per_million")).toULongLong() ==
                        normalPolicy.playoutOnTimeTargetPerMillion,
                    "adaptive activation must preserve selected interval quality target diagnostics");
-            expect(fields.value(columns.indexOf("input_percentile_probability_ppm")).toULongLong() == expected,
-                   "runtime direct-buffer diagnostic must follow the profile target rather than retired environment percentage");
-            expect(fields.value(columns.indexOf("input_percentile_window_us")).toULongLong() == expectedWindow,
-                   "runtime direct-buffer history diagnostic must match the effective profile");
+            expect(fields.value(columns.indexOf("param_playout_interval_tolerance_us")).toULongLong() ==
+                       uint64_t(effective.toleranceUs),
+                   "worker trace serializes the effective interval tolerance");
+            expect(fields.value(columns.indexOf("input_percentile_probability_ppm")).toULongLong() == 0 &&
+                       fields.value(columns.indexOf("input_percentile_window_us")).toULongLong() == 0,
+                   "live traces keep the historical predictor inactive");
             expect(columns.indexOf("input_percentile_recent_eligible") >= 0 &&
                        columns.indexOf("input_percentile_recent_absorbed") >= 0 &&
                        columns.indexOf("input_percentile_recent_missed") >= 0 &&
@@ -4024,8 +4471,8 @@ void testExperimentalInputPercentileActivationTrace()
                        columns.indexOf("input_percentile_last_input_required_us") >= 0 &&
                        columns.indexOf("input_percentile_last_input_observation_us") >= 0 &&
                        columns.indexOf("input_percentile_growth_blocked") >= 0 &&
-                       fields.value(columns.indexOf("input_percentile_last_input_observation_us")).toULongLong() > 0,
-                   "worker trace exposes the causal last-input boundary and blocked-growth diagnostic");
+                       fields.value(columns.indexOf("input_percentile_last_input_observation_us")).toULongLong() == 0,
+                   "schema-6 predictor diagnostics remain inactive under interval feedback");
             if(caseIndex==4 && rows>=2) {
                 const bool network=fields.value(columns.indexOf("input_network_buffer_miss"))=="1";
                 const bool decode=fields.value(columns.indexOf("input_decode_buffer_miss"))=="1";
@@ -4428,8 +4875,18 @@ int main()
     runNamed("testDecodeWaitDoesNotExpireReadyFrame()", [&] { testDecodeWaitDoesNotExpireReadyFrame(); });
     runNamed("testRepeatedDecodeContentionKeepsPresenting()", [&] { testRepeatedDecodeContentionKeepsPresenting(); });
     runNamed("testFirstFrameDecodeReadinessTrace()", [&] { testFirstFrameDecodeReadinessTrace(); });
+    runNamed("testGapRefreshOnFrameStart()", [&] { testGapRefreshOnFrameStart(); });
     runNamed("testShortAndAlreadyCompleteDecodeReadiness()", [&] { testShortAndAlreadyCompleteDecodeReadiness(); });
+    runNamed("testTimestampedDecodeCompletion()", [&] { testTimestampedDecodeCompletion(); });
+    runNamed("testJudderRepairWorker()", [&] { testJudderRepairWorker(); });
+    runNamed("testJudderRepairWorker(matched)", [&] { testJudderRepairWorker(true); });
     runNamed("testNativeScheduledEnqueueCadenceAndLifecycle()", [&] { testNativeScheduledEnqueueCadenceAndLifecycle(); });
+    runNamed("testGamescopePacesEarlySubmissions(120)", [] { testGamescopePacesEarlySubmissions(120); });
+    runNamed("testGamescopePacesEarlySubmissions(116)", [] { testGamescopePacesEarlySubmissions(116); });
+    runNamed("testCompositorAdmissionKeepsDecodedFrameReplaceable()", testCompositorAdmissionKeepsDecodedFrameReplaceable);
+    runNamed("testSoftwareSmoothingFollowsNativeCadenceOwnership()", [&] {
+        testSoftwareSmoothingFollowsNativeCadenceOwnership();
+    });
     runNamed("testTelemetrySnapshotsRemainCumulative()", [&] { testTelemetrySnapshotsRemainCumulative(); });
     runNamed("testSuspendDiscardAndFreshFrame()", [&] { testSuspendDiscardAndFreshFrame(); });
     runNamed("testCancelledPreparedFenceTrace()", [&] { testCancelledPreparedFenceTrace(); });
@@ -4448,12 +4905,24 @@ int main()
     runNamed("testFailedCancellationNativeEvidenceIsTraced()", [&] { testFailedCancellationNativeEvidenceIsTraced(); });
     runNamed("testMetalPresentationFeedback()", [&] { testMetalPresentationFeedback(); });
     runNamed("testD3D11ReadinessBeforeTarget()", [&] { testD3D11ReadinessBeforeTarget(); });
-    runNamed("testSynchronizedCompositionFeedback()", [&] { testSynchronizedCompositionFeedback(); });
+    runNamed("testSynchronizedCompositionFeedback()", [&] {
+        testSynchronizedCompositionFeedback(false);
+        testSynchronizedCompositionFeedback(true);
+    });
     runNamed("testDxgiConfirmedRefreshFeedback()", [&] { testDxgiConfirmedRefreshFeedback(); });
-    runNamed("testDxgiGuardWithoutAlignmentTrace()", [&] { testDxgiGuardWithoutAlignmentTrace(); });
+    runNamed("testDxgiGuardWithoutAlignmentTrace()", [&] {
+        testDxgiGuardWithoutAlignmentTrace(120, true);
+        testDxgiGuardWithoutAlignmentTrace(60, false);
+        testDxgiGuardWithoutAlignmentTrace(120, false);
+    });
     runNamed("testMetalFailedPreparationFeedback()", [&] { testMetalFailedPreparationFeedback(); });
     runNamed("testReconnectPreservesCompletedTraces()", [&] { testReconnectPreservesCompletedTraces(); });
-    runNamed("testDeepTraceRequestsNativeObservationsWithoutChangingMode()", [&] { testDeepTraceRequestsNativeObservationsWithoutChangingMode(); });
+    runNamed("testDeepTraceRequestsNativeObservationsWithoutChangingMode (warm start)", [&] {
+        testDeepTraceRequestsNativeObservationsWithoutChangingMode(true);
+    });
+    runNamed("testDeepTraceRequestsNativeObservationsWithoutChangingMode (cold start)", [&] {
+        testDeepTraceRequestsNativeObservationsWithoutChangingMode(false);
+    });
     if(qEnvironmentVariable("MOONLIGHT_VRR_TEST_SKIP_RESERVATION")!="1")
         testTrajectoryReadySuccessorReservation();
     runNamed("testFixedReserveReplacementRequiresReadySuccessor()", [&] { testFixedReserveReplacementRequiresReadySuccessor(); });

@@ -18,11 +18,22 @@
 // MOONLIGHT_VRR_* environment overrides.
 inline VrrSessionConfig vrrProductionInputConfig(VrrSessionConfig config)
 {
-    config.correctInputAccounting = true;
-    config.experimentalBoundedCatchup = true;
-    const auto options = config.timingOptions.resolved(config.latencyMode);
-    config.experimentalInputPercentilePpm = uint64_t(options.targetHundredths) * 100;
-    config.experimentalInputPercentileWindowUs = uint64_t(options.historySeconds) * 1000000;
+    return vrrProductionSessionConfig(std::move(config));
+}
+
+// Historical goal-solver fixtures keep their original session parameters.
+inline VrrSessionConfig vrrHistoricalGoalConfig(VrrSessionConfig config)
+{
+    const auto defaults = config.latencyMode == 2 ? VrrTimingOptions{500, 9900, 60, 500} :
+        config.latencyMode == 0 ? VrrTimingOptions{2000, 9995, 300, 500} :
+                                 VrrTimingOptions{1000, 9950, 120, 500};
+    auto& options = config.timingOptions;
+    if (!options.bufferPerMille) options.bufferPerMille = defaults.bufferPerMille;
+    if (!options.targetHundredths) options.targetHundredths = defaults.targetHundredths;
+    if (!options.historySeconds) options.historySeconds = defaults.historySeconds;
+    if (!options.toleranceUs) options.toleranceUs = defaults.toleranceUs;
+    config = vrrProductionSessionConfig(config);
+    config.vrr18IntervalFeedback = false;
     return config;
 }
 
@@ -34,7 +45,6 @@ inline VrrSessionConfig vrrProductionSession(int latencyMode, int streamRateHz,
                                              bool absorbMicrostutter = false)
 {
     VrrSessionConfig config;
-    config.readinessHitchFeedback = false;
     config.latencyMode = latencyMode >= 0 && latencyMode <= 2 ? latencyMode : 1;
     config.timingOptions = VrrTimingOptions{}.resolved(config.latencyMode);
     config.streamRateHz = streamRateHz;

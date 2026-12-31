@@ -47,6 +47,7 @@ private:
 
     // Written by submitAudio(), read by the monitor thread
     std::atomic<Uint64> m_LastPacketTime;
+    std::atomic<Uint32> m_SubmittedFrames;
     std::atomic<int> m_BurstFrames;
     std::atomic<bool> m_RestartWindow;
     std::atomic<Uint32> m_Underruns;

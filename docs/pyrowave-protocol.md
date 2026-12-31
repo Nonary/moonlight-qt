@@ -15,12 +15,11 @@ and `vibeshine/docs/pyrowave-protocol.md`). Change both together.
 
 Both ends vendor upstream PyroWave at the same commit through
 `pyrowave/vendor-pyrowave.ps1` (moonlight-qt) and `third-party/pyrowave`
-(vibeshine); see `VENDOR.txt`. The PyroWave bitstream has no version field, so the
-host advertises the vendored commit (below) and the client warns on a mismatch.
+(vibeshine); see `VENDOR.txt`. The current library implements the frozen upstream v1 bitstream. Hosts and clients retain the original wire identifier so previously deployed peers can negotiate the same format.
 
 | Name | Value |
 |---|---|
-| `PYROWAVE_BITSTREAM_ID` | `186f0393` (first 8 hex digits of the vendored pyrowave commit) |
+| `PYROWAVE_BITSTREAM_ID` | `186f0393` (GameStream compatibility identifier for this bitstream) |
 
 Local patches retain the native bitstream layout. The deterministic-padding encoder patch
 initializes unused sign bits and word-alignment bytes so identical coefficients
@@ -404,9 +403,9 @@ Output planes are three single-channel UNORM images (R8 for 8-bit streams, R16 f
 
 ## Rate control
 
-The client's configured bitrate (`x-ml-video.configuredBitrateKbps`) is used exactly
-as for the other codecs; the host subtracts audio and control overhead, but not
-FEC. The initial per-frame byte budget uses the negotiated frame rate. With record
+Moonlight sends the total wire budget in `x-ml-video.configuredBitrateKbps`.
+Vibeshine reserves negotiated audio, audio parity and control at RTSP setup.
+The record-framed encoder then reserves packet overhead and baseline critical parity. The initial per-frame byte budget uses the negotiated frame rate. With record
 framing and FEC enabled, subsequent image budgets use the smaller of that interval
 and the elapsed time between encoding attempts, including repeated images.
 Slower submissions therefore keep the same encoded image ceiling and make room
@@ -415,7 +414,7 @@ framing retains elapsed-time image budgets. Dynamic bitrate changes update the
 ceiling using the new bitrate and the original negotiated FPS. The negotiated
 transport capacity also bounds the budget. Budgets are rounded
 down to codec words; a budget too small for the codec headers skips that attempt.
-Framing and network headers still add overhead to the codec bitrate.
+Length-prefixed compatibility streams retain their legacy overhead accounting.
 
 When no new capture arrives, the host re-encodes the last image. By default the
 wait is one negotiated frame interval, so a static screen can recover promptly
@@ -424,11 +423,29 @@ and is capped at the negotiated frame rate. Capture mutex waits are also bounded
 by the negotiated frame interval. Packetizer storage follows the codec's reported
 bitstream buffer size plus its sequence header.
 
-Guidance: the client's default bitrate follows Themaister's objective regression
-(`eval-results/objective-bitrate-evaluation.md` in the PyroWave repository) at 35 dB
-PSNR-HVS-M-H and a viewing distance of twice the screen height, plus his 1.2x for
-HDR10. At 60 fps that is about 220 Mbps for 1080p and 290 Mbps for 1440p and 4K in
-4:2:0 SDR; 4:4:4 costs 8-21% more, and bitrate scales linearly with frame rate.
+The author's 35 dB PSNR-HVS-M-H curve estimates the **encoded image bitrate**
+at a viewing distance of twice the screen height. Moonlight also applies his
+approximate 1.2× HDR10 allowance. The image target scales with FPS.
+[Themaister's bitrate evaluation](https://github.com/Themaister/pyrowave/blob/master/eval-results/objective-bitrate-evaluation.md)
+
+Moonlight's bitrate setting is the **total wire budget**. The automatic default
+rounds the image target up to the 5 Mbps calibration step, budgets critical
+parity and transport overhead, then rounds up to the next supported wire rate.
+These examples use 1392-byte LAN packets, 20% critical FEC, at least two parity
+shards, and the conservative audio/control reserve. The calculation allows for
+both clear and encrypted packet layouts and the capture timestamp.
+
+| Format | Model image rate | Moonlight default |
+|---|---:|---:|
+| 1080p60 4:2:0 SDR | 220 Mbps | 285 Mbps |
+| 1440p60 4:2:0 SDR | 289 Mbps | 360 Mbps |
+| 4K60 4:2:0 SDR | 291 Mbps | 365 Mbps |
+| 4K116 4:4:4 HDR10 | 728 Mbps | 880 Mbps |
+| 4K120 4:4:4 HDR10 | 753 Mbps | 910 Mbps |
+
+At launch, automatic bitrate uses the host's advertised critical FEC and the
+estimated packet size for the route. Calibration also checks the capacity of
+the connection and decoder. Manual and calibrated rates already include overhead.
 
 ## Compatibility
 
@@ -528,7 +545,7 @@ with the same warmup and system-stall retry. UDP duration, loss/delay thresholds
 Results show the applied total Mbps, visible reduced/low quality, and image Mbps
 in the details. Format measurements use the selected packet size and respect
 the sender's frame capacity. Rates round up to 5 Mbps only when they still fit
-the confirmed budget. The default uncalibrated author guide is unchanged.
+the confirmed budget.
 
 Moonlight announces `x-ss-video[0].pyrowaveLinkMbps` when the routed client wired
 link speed is known. Host packet pacing uses the smaller known host/client link

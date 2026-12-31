@@ -1,8 +1,17 @@
 #include "../../app/streaming/video/ffmpeg-renderers/dxgipresent.h"
+#include "../../app/streaming/video/ffmpeg-renderers/d3d11decodecompletion.h"
 #include "../../app/streaming/video/ffmpeg-renderers/d3d11fencewait.h"
 #include "../../app/streaming/video/ffmpeg-renderers/d3d11presentpolicy.h"
 
 #include <cstdio>
+#include <limits>
+#include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "../../app/streaming/video/ffmpeg-renderers/d3d11displayconfig.h"
+#endif
 #include "../../app/streaming/video/ffmpeg-renderers/dxgiwaitable.h"
 
 namespace {
@@ -34,24 +43,125 @@ int main()
             ++failures;
         }
     };
+#ifdef _WIN32
+    {
+        DISPLAYCONFIG_PATH_INFO path{};
+        path.flags = DISPLAYCONFIG_PATH_ACTIVE | DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+        path.targetInfo.adapterId = {12, 3};
+        path.targetInfo.id = 7;
+        path.targetInfo.targetAvailable = TRUE;
+        path.targetInfo.targetModeInfoIdx = DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID;
+
+        DISPLAYCONFIG_MODE_INFO physical{};
+        physical.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+        physical.adapterId = path.targetInfo.adapterId;
+        physical.id = path.targetInfo.id;
+        auto& signal = physical.targetMode.targetVideoSignalInfo;
+        signal.pixelRate = 1633500000;
+        signal.hSyncFreq = {371250, 1};
+        signal.vSyncFreq = {165, 1};
+        signal.activeSize = {3840, 2160};
+        signal.totalSize = {4400, 2250};
+
+        auto wrongType = physical;
+        wrongType.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes{physical, wrongType};
+        const auto selected = [&] { return D3D11DisplayConfig::findTargetMode(path, modes); };
+        const auto recovered = selected();
+        check(recovered.mode == &modes[0] && !recovered.indexed,
+              "index 65535 can recover physical timing without qualifying it for adaptive flips");
+        modes[1] = physical;
+        modes[1].adapterId.HighPart++;
+        check(selected().mode == &modes[0], "target identity includes both halves of the adapter LUID");
+        modes[1] = physical;
+        check(!selected().mode, "duplicate matching target modes cannot be recovered");
+        modes[1].id++;
+        check(selected().mode == &modes[0], "different target IDs cannot make a match ambiguous");
+        path.flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
+        check(!selected().mode, "inactive paths cannot use recovered timing");
+        path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        path.targetInfo.targetAvailable = FALSE;
+        check(!selected().mode, "unavailable targets cannot use recovered timing");
+        path.targetInfo.targetAvailable = TRUE;
+        auto& candidateSignal = modes[0].targetMode.targetVideoSignalInfo;
+        candidateSignal.pixelRate = 297000000;
+        candidateSignal.hSyncFreq = {135000, 1};
+        candidateSignal.vSyncFreq = {120, 1};
+        candidateSignal.activeSize = {1920, 1080};
+        candidateSignal.totalSize = {2199, 1125};
+        check(!selected().mode, "the pixel and horizontal clocks require 2200 pixels per line");
+        candidateSignal.totalSize.cx = 2200;
+        check(selected().mode == &modes[0] && !selected().indexed,
+              "consistent 120 Hz timing can be recovered");
+        candidateSignal.pixelRate = 297020000;
+        check(selected().mode == &modes[0], "small clock differences within 100 ppm are allowed");
+
+        candidateSignal.pixelRate = 297000000;
+        candidateSignal.hSyncFreq = {135013, 1};
+        candidateSignal.vSyncFreq = {6001, 50};
+        check(!selected().mode, "clock errors can compound beyond 100 ppm from pixel clock to VSync");
+        candidateSignal.hSyncFreq = {135000, 1};
+        candidateSignal.vSyncFreq = {121, 1};
+        check(!selected().mode, "vertical frequency must agree with horizontal frequency and total height");
+
+        candidateSignal.pixelRate = 148351648;
+        candidateSignal.hSyncFreq = {67500000, 1001};
+        candidateSignal.vSyncFreq = {60000, 1001};
+        check(selected().mode == &modes[0] && !selected().indexed,
+              "fractional refresh and its rounded pixel clock can be recovered");
+
+        candidateSignal.pixelRate = 296703296;
+        candidateSignal.hSyncFreq = {135000000, 1001};
+        candidateSignal.vSyncFreq = {119988, 1001};
+        check(!selected().mode, "a recovered signal at the 100 ppm replay boundary must be omitted");
+        path.targetInfo.targetModeInfoIdx = 0;
+        check(selected().mode == &modes[0] && selected().indexed,
+              "the same signal remains valid when the path explicitly indexes it");
+        path.targetInfo.targetModeInfoIdx = DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID;
+        candidateSignal.vSyncFreq.Numerator = 119989;
+        check(selected().mode == &modes[0] && !selected().indexed,
+              "a recovered signal just inside the replay tolerance is accepted");
+
+        candidateSignal = signal;
+        modes[0].targetMode.targetVideoSignalInfo.vSyncFreq.Denominator = 0;
+        check(!selected().mode, "missing signal timing cannot be recovered");
+
+        path.targetInfo.targetModeInfoIdx = 0;
+        check(selected().mode == &modes[0] && selected().indexed,
+              "an explicitly indexed matching mode retains its existing handling");
+        path.targetInfo.targetModeInfoIdx = 1;
+        check(!selected().mode, "an explicit index pointing to a different target fails closed");
+        path.targetInfo.targetModeInfoIdx = 2;
+        check(!selected().mode, "an out-of-range explicit index fails closed");
+
+        modes[0] = physical;
+        path.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        path.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        check(selected().mode == &modes[0] && !selected().indexed,
+              "legacy missing index uses the full-width sentinel");
+        --candidateSignal.totalSize.cx;
+        check(!selected().mode, "legacy missing indices also reject inconsistent timing");
+        path.targetInfo.modeInfoIdx = 0;
+        check(selected().mode == &modes[0] && selected().indexed,
+              "a legacy index still resolves its physical timing");
+    }
+#endif
     {
         using namespace DxgiWaitable;
-        for (int bits = 0; bits < 16; ++bits)
-            check(requested(bits & 1, bits & 2, bits & 4, bits & 8) == (bits == 3),
-                  "default waitable pacing requires VRR, V-sync, real playback, and no composition override");
-        const struct { const char* value; bool composition; } overrides[] = {
-            {nullptr, false}, {"", false}, {"0", false}, {"1", true},
-            {"2", false}, {"true", false}, {"01", false}
-        };
-        for (const auto& override : overrides) {
-            const bool composition = compositionRequested(true, override.value);
-            check(composition == override.composition,
-                  "only MOONLIGHT_VRR_COMPOSITION=1 may request composition");
-            check(requested(true, true, false, composition) == !composition,
-                  "unset or non-enabling composition overrides must retain default waitable DXGI");
-            check(!compositionRequested(false, override.value),
-                  "the composition override must not activate composition outside VRR");
+        for (int bits = 0; bits < 8; ++bits)
+            check(eligible(bits & 1, bits & 2, bits & 4) == (bits == 3),
+                  "waitable DXGI fallback requires VRR, V-sync and real playback");
+        for (int bits = 0; bits < 8; ++bits) {
+            const bool native = bits & 1, lowLatency = bits & 2, preferTearing = bits & 4;
+            const bool expected = native && lowLatency && !preferTearing;
+            check(compositionRequested(native, lowLatency, preferTearing, nullptr) == expected &&
+                  compositionRequested(native, lowLatency, preferTearing, "1") == expected,
+                  "Composition requires qualified low-latency playback and yields to supported tearing");
+            check(!compositionRequested(native, lowLatency, preferTearing, "0"), "DXGI override wins");
         }
+        check(useAdmission(true, false), "DXGI fallback uses its configured waitable chain");
+        check(!useAdmission(true, true), "composition must never acquire an idle DXGI chain permit");
+        check(!useAdmission(false, false), "ordinary DXGI must not wait on an unavailable permit");
         Admission admission;
         uint64_t now = 0;
         unsigned calls = 0;
@@ -326,5 +436,97 @@ int main()
     submit(DxgiPresentParameters::adaptive(true, allowTearing), 1, 0);
     swapChain.result = 1;
     submit(DxgiPresentParameters::adaptive(false, allowTearing), 0, allowTearing);
+
+    // Decode completion watcher. A scripted fence: boundary k completes at
+    // completesAt[k]; each wait() advances the clock to the next wake.
+    {
+        struct Fence {
+            std::vector<uint64_t> completesAt; // index = boundary
+            uint64_t now = 0, armed = 0;
+            std::vector<uint64_t> wakes;       // scripted wake times, then stop
+            size_t nextWake = 0;
+            uint64_t completed() const {
+                uint64_t value = 0;
+                for (size_t k = 1; k < completesAt.size() && completesAt[k] <= now; ++k) value = k;
+                return value;
+            }
+        };
+        const auto run = [](Fence& fence, D3D11DecodeCompletion::Log& log, bool armFails = false) {
+            D3D11DecodeCompletion::watch(log, [&] { return fence.now; }, [&] { return fence.completed(); },
+                [&](uint64_t value) { fence.armed = value; return !armFails; },
+                [&] {
+                    if (fence.nextWake >= fence.wakes.size()) return false;
+                    fence.now = fence.wakes[fence.nextWake++];
+                    return true;
+                });
+        };
+        {
+            // Boundaries 1 and 2 finished before the watcher started.
+            Fence fence{{0, 100, 200, 5000, 9000, 9040, 30000}, 1000, 0, {5030, 9060, 9061}};
+            D3D11DecodeCompletion::Log log;
+            run(fence, log);
+            check(log.completedUs(1) == 0 && log.completedUs(2) == 0,
+                  "a boundary that finished before the watcher started has no known completion time");
+            check(log.completedUs(3) == 5030,
+                  "a boundary is timestamped at the wake that follows its completion");
+            check(log.completedUs(4) == 9060 && log.completedUs(5) == 9060,
+                  "boundaries found complete at one wake share its time");
+            check(log.completedUs(6) == 0 && fence.armed == 6,
+                  "an unfinished boundary stays armed and unrecorded");
+        }
+        {
+            // A wake left over from an earlier boundary must not be recorded.
+            Fence fence{{0, 5000}, 1000, 0, {2000, 3000, 5040}};
+            D3D11DecodeCompletion::Log log;
+            run(fence, log);
+            check(log.completedUs(1) == 5040, "a stale wake must not timestamp an unfinished decode");
+        }
+        {
+            Fence fence{{0, 5000}, 1000, 0, {5040}};
+            D3D11DecodeCompletion::Log log;
+            run(fence, log, true);
+            check(log.completedUs(1) == 0, "a failed completion request must stop the watcher");
+        }
+        {
+            D3D11DecodeCompletion::Log log;
+            unsigned polls = 0;
+            D3D11DecodeCompletion::watch(log, [] { return 7ULL; },
+                [&] { return polls++ ? (std::numeric_limits<uint64_t>::max)() : 4ULL; },
+                [](uint64_t) { return true; }, [] { return true; });
+            check(log.completedUs(5) == 0, "the device-removed sentinel must never count as a completed decode");
+        }
+        {
+            // After a long gap only what a reader could still ask for is kept.
+            Fence fence{std::vector<uint64_t>(1001, 5000), 1000, 0, {5040}};
+            fence.completesAt[0] = 0;
+            D3D11DecodeCompletion::Log log;
+            run(fence, log);
+            check(log.completedUs(1000) == 5040 &&
+                  log.completedUs(1000 - (D3D11DecodeCompletion::Log::Capacity - 1)) == 5040 &&
+                  log.completedUs(1000 - D3D11DecodeCompletion::Log::Capacity) == 0,
+                  "a burst of completions must stay inside the log");
+        }
+        {
+            D3D11DecodeCompletion::Log log;
+            for (uint64_t boundary = 1; boundary <= D3D11DecodeCompletion::Log::Capacity + 1; ++boundary)
+                log.record(boundary, 1000 + boundary);
+            check(log.completedUs(1) == 0 && log.completedUs(2) == 1002 &&
+                  log.completedUs(D3D11DecodeCompletion::Log::Capacity + 1) == 1001 + D3D11DecodeCompletion::Log::Capacity,
+                  "the log must retain the newest completions and forget the oldest");
+            check(log.completedUs(0) == 0, "boundary zero means no boundary was captured");
+            log.clear();
+            check(log.completedUs(2) == 0, "a cleared log must not answer for an earlier device");
+        }
+        check(D3D11DecodeCompletion::resolve(4000, false, 9000) == 4000,
+              "a frame that finished before the worker asked must use the watcher's time");
+        check(D3D11DecodeCompletion::resolve(0, false, 9000) == 0,
+              "a frame that had already finished is unknown without the watcher");
+        check(D3D11DecodeCompletion::resolve(0, true, 9000) == 9000,
+              "a frame the worker waited for on the fence event finished at that wake");
+        check(D3D11DecodeCompletion::resolve(8990, true, 9000) == 8990,
+              "the earlier of the watcher's and the worker's wake is the completion");
+        check(D3D11DecodeCompletion::resolve(9500, false, 9000) == 0,
+              "a completion later than the present cannot be the frame's completion");
+    }
     return failures == 0 ? 0 : 1;
 }

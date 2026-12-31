@@ -8,6 +8,9 @@
 
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const bool DCShift = false;
+layout(constant_id = 1) const float RangeScale = 1.0;
+
+layout(constant_id = 2) const bool LowpassOnly = false;
 
 uint local_index;
 
@@ -51,18 +54,18 @@ void load_image_with_apron()
 
     // Transpose on load.
     VEC4 texels0 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(coord0, true, true), 0.0), 0)).wxzy;
-    VEC4 texels1 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(coord0, false, true), 2.0), 0)).wxzy;
-    VEC4 texels2 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(coord0, true, false), 1.0), 0)).wxzy;
-    VEC4 texels3 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(coord0, false, false), 3.0), 0)).wxzy;
+    VEC4 texels1 = LowpassOnly ? VEC4(0.0) : VEC4(textureGather(uTexture, vec3(generate_mirror_uv(coord0, false, true), 2.0), 0)).wxzy;
+    VEC4 texels2 = LowpassOnly ? VEC4(0.0) : VEC4(textureGather(uTexture, vec3(generate_mirror_uv(coord0, true, false), 1.0), 0)).wxzy;
+    VEC4 texels3 = LowpassOnly ? VEC4(0.0) : VEC4(textureGather(uTexture, vec3(generate_mirror_uv(coord0, false, false), 3.0), 0)).wxzy;
     write_shared_4x4(local_coord0, texels0, texels1, texels2, texels3);
 
     ivec2 local_coord_horiz = ivec2(BLOCK_SIZE_HALF + 2 * (local_index % 2u), 2 * (local_index / 2u));
     if (local_coord_horiz.y < BLOCK_SIZE_HALF + 2 * APRON_HALF)
     {
         texels0 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(base_coord + local_coord_horiz, true, true), 0.0), 0)).wxzy;
-        texels1 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(base_coord + local_coord_horiz, false, true), 2.0), 0)).wxzy;
-        texels2 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(base_coord + local_coord_horiz, true, false), 1.0), 0)).wxzy;
-        texels3 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(base_coord + local_coord_horiz, false, false), 3.0), 0)).wxzy;
+        texels1 = LowpassOnly ? VEC4(0.0) : VEC4(textureGather(uTexture, vec3(generate_mirror_uv(base_coord + local_coord_horiz, false, true), 2.0), 0)).wxzy;
+        texels2 = LowpassOnly ? VEC4(0.0) : VEC4(textureGather(uTexture, vec3(generate_mirror_uv(base_coord + local_coord_horiz, true, false), 1.0), 0)).wxzy;
+        texels3 = LowpassOnly ? VEC4(0.0) : VEC4(textureGather(uTexture, vec3(generate_mirror_uv(base_coord + local_coord_horiz, false, false), 3.0), 0)).wxzy;
         write_shared_4x4(local_coord_horiz, texels0, texels1, texels2, texels3);
     }
 
@@ -70,9 +73,9 @@ void load_image_with_apron()
     if (local_coord_vert.x < BLOCK_SIZE_HALF)
     {
         texels0 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(base_coord + local_coord_vert, true, true), 0.0), 0)).wxzy;
-        texels1 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(base_coord + local_coord_vert, false, true), 2.0), 0)).wxzy;
-        texels2 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(base_coord + local_coord_vert, true, false), 1.0), 0)).wxzy;
-        texels3 = VEC4(textureGather(uTexture, vec3(generate_mirror_uv(base_coord + local_coord_vert, false, false), 3.0), 0)).wxzy;
+        texels1 = LowpassOnly ? VEC4(0.0) : VEC4(textureGather(uTexture, vec3(generate_mirror_uv(base_coord + local_coord_vert, false, true), 2.0), 0)).wxzy;
+        texels2 = LowpassOnly ? VEC4(0.0) : VEC4(textureGather(uTexture, vec3(generate_mirror_uv(base_coord + local_coord_vert, true, false), 1.0), 0)).wxzy;
+        texels3 = LowpassOnly ? VEC4(0.0) : VEC4(textureGather(uTexture, vec3(generate_mirror_uv(base_coord + local_coord_vert, false, false), 3.0), 0)).wxzy;
         write_shared_4x4(local_coord_vert, texels0, texels1, texels2, texels3);
     }
 
@@ -207,6 +210,8 @@ void main()
             VEC2 v = load_shared(y, x);
             if (DCShift)
                 v += FLOAT(0.5);
+			if (RangeScale != 1.0)
+				v = clamp(v, FLOAT(0.0), FLOAT(1.0)) * FLOAT(RangeScale);
             imageStore(uOutput, ivec2(2 * y + 0, x) + BLOCK_SIZE * ivec2(gl_WorkGroupID.yx), v.xxxx);
             imageStore(uOutput, ivec2(2 * y + 1, x) + BLOCK_SIZE * ivec2(gl_WorkGroupID.yx), v.yyyy);
         }

@@ -24,7 +24,7 @@ else
 fi
 
 echo Updating dependencies
-python3 $SOURCE_ROOT/setup-deps.py
+python3 "$SOURCE_ROOT/setup-deps.py" || fail "Dependency setup failed!"
 
 echo Cleaning output directories
 rm -rf $BUILD_FOLDER

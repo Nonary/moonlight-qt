@@ -1,116 +1,142 @@
 #pragma once
 
-#include "ffmpeg-renderers/pacer/vrr/inputbuffer.h"
-#include "ffmpeg-renderers/pacer/vrr/presenttiming.h"
-#include <algorithm>
+#include "ffmpeg-renderers/pacer/capturelatency.h"
+
 #include <cstdio>
+#include <optional>
 #include <string>
 
-// Presentation only: these values never become controller feedback.
-// The normal overlay keeps Moonlight's original stats and appends this short
-// VRR summary; the full breakdown remains in the session log.
 namespace PerformanceStats {
-struct Snapshot {
-    bool vrr = false, adaptive = false, atLimit = false;
-    uint64_t bufferUs = 0;
-    // Scheduled beyond the input buffer by cadence smoothing and late-frame
-    // recovery. Show it and the total separately from the input buffer so the
-    // value labeled "VRR buffer" matches the timing graph's Buffer line.
-    // Label the combined positive correction "extra delay": display-spacing
-    // and recovery holds can exceed the cadence smoother's tolerance budget.
-    uint64_t smoothingUs = 0;
-    uint64_t targetPpm = 0, toleranceUs = 0;
-    uint64_t nowUs = 0;
-    Vrr13::InputGoalBuffer::Stats input;
-    // Interval-policy CPU submission score, independent of input coverage.
-    bool clientTimingValid = false;
-    double clientTimingPercent = 0;
-    // Display error added after submission, judged against the plan. Source
-    // timestamp jitter is the host's cadence, not a display error.
-    Vrr13::PresentTiming::Stats present;
-};
-
-inline bool fresh(uint64_t atUs, uint64_t nowUs)
+inline std::string formatVrr(uint64_t bufferUs, uint64_t extraDelayUs,
+                             std::optional<double> pacingScore, uint64_t goalPpm)
 {
-    return atUs && nowUs >= atUs && nowUs - atUs <= 1000000;
-}
+    char score[32] = "collecting";
+    if (pacingScore) {
+        std::snprintf(score, sizeof(score), "%.2f%%", *pacingScore);
+    }
 
-// Counters share the rendered-frame population and window. The residual is
-// the bounded GPU decode synchronization removed from queue/render accounting;
-// it is not inferred from the latest buffer budget or from dropped frames.
-inline std::string formatClientTiming(uint64_t totalUs, uint64_t queueUs,
-                                      uint64_t renderUs, uint64_t frames)
-{
-    if (!frames) return "";
-    // Never turn inconsistent/reset counters into an unsigned latency spike.
-    if (queueUs > totalUs || renderUs > totalUs - queueUs)
-        return "Average post-output client time: N/A (timing counters unavailable)\n";
-    const uint64_t decodeWaitUs = totalUs - queueUs - renderUs;
-    const double divisor = frames * 1000.0;
-    char text[320];
-    std::snprintf(text, sizeof(text),
-        "Average post-output client time: %.2f ms (to Present return)\n"
-        "  Includes queue/pacing %.2f ms | GPU decode wait %.2f ms | CPU render/submit %.2f ms\n",
-        totalUs / divisor, queueUs / divisor, decodeWaitUs / divisor, renderUs / divisor);
+    char goal[32] = "N/A";
+    if (goalPpm) {
+        std::snprintf(goal, sizeof(goal), "%.2f%%", goalPpm / 10000.0);
+    }
+
+    char text[128];
+    std::snprintf(text, sizeof(text), "Adaptive buffer: %.2f ms\nPacing score: %s | Goal: %s\n",
+                  (bufferUs + extraDelayUs) / 1000.0, score, goal);
     return text;
 }
 
-inline std::string formatVrr(const Snapshot& s)
+inline bool hasLocalDisplaySpan(const CaptureLatencyStats& capture)
 {
-    if (!s.vrr) return "VRR pacing: inactive\n";
+    using Vrr13::PresentationTimeKind;
+    return capture.valid && capture.fromDecoderOutput &&
+        (capture.displayKind == PresentationTimeKind::DisplayEvent ||
+         capture.displayKind == PresentationTimeKind::DisplayEstimate);
+}
 
-    char buffer[96], coverage[192] = {}, timing[128], present[128], text[768];
-    const double totalMs = (s.bufferUs + s.smoothingUs) / 1000.0;
-    if (s.adaptive && s.input.samples)
-        std::snprintf(buffer, sizeof(buffer), "%.2f ms%s (target %.2f%s)",
-            s.bufferUs / 1000.0, s.atLimit ? " at limit" : "",
-            s.input.targetUs / 1000.0, s.input.tailUncertain ? " learning" : "");
-    else
-        std::snprintf(buffer, sizeof(buffer), "%.2f ms%s",
-            s.bufferUs / 1000.0, s.atLimit ? " at limit" : "");
+struct PipelineLatency {
+    double meanMs;
+    std::optional<double> upperMs;
+};
 
-    // The goal belongs to the severity-weighted interval score. Binary input
-    // coverage is independent: recovery may still present an uncovered input smoothly.
-    const double target = s.targetPpm / 10000.0;
-    if (s.adaptive) {
-        if (s.input.recentEligible) {
-            const auto covered = s.input.recentEligible - std::min(s.input.recentMissed, s.input.recentEligible);
-            std::snprintf(coverage, sizeof(coverage), "Input coverage: %.2f%%\n",
-                100.0 * double(covered) / double(s.input.recentEligible));
+inline std::optional<PipelineLatency> estimatePipelineLatency(const CaptureLatencyStats& capture,
+    double hostMs, uint32_t rttMs, double receiveMs, double decodeMs, double presentMs)
+{
+    if (hostMs <= 0 || rttMs == 0) return std::nullopt;
+
+    // Both final spans start at decoder output. Replace the whole term so
+    // blocking in Present, GPU waits and pacing each contribute only once.
+    const double upstreamMs = hostMs + rttMs / 2.0 + receiveMs + decodeMs;
+    if (!hasLocalDisplaySpan(capture)) return PipelineLatency{upstreamMs + presentMs, std::nullopt};
+    const auto& w = capture.displayWindow;
+    if (w.rangeOnly) {
+        return PipelineLatency{upstreamMs + w.meanLowUs / 1000.0, upstreamMs + w.meanHighUs / 1000.0};
+    }
+    return PipelineLatency{upstreamMs + capture.meanUs / 1000.0, std::nullopt};
+}
+
+inline const char* captureEndpoint(const CaptureLatencyStats& capture)
+{
+    using Vrr13::PresentationTimeKind;
+    if (capture.displayKind == PresentationTimeKind::DisplayEvent) return "OS display";
+    if (capture.displayKind != PresentationTimeKind::DisplayEstimate) return "submit only";
+    switch (capture.model) {
+    case CaptureModel::Refresh: return "display (refresh model)";
+    case CaptureModel::RecentReports: return "display (recent model)";
+    case CaptureModel::DisplayLink: return "display (refresh model)";
+    case CaptureModel::PairedTargets: return "display (target model)";
+    default: break;
+    }
+    switch (capture.backend) {
+    case VrrNativePresentationBackend::Dxgi:
+        return capture.displayWindow.rangeOnly ? "display (DXGI)" : "display (DXGI est.)";
+    case VrrNativePresentationBackend::Vulkan: return "display (Gamescope est.)";
+    case VrrNativePresentationBackend::SampleLayer: return "video layer (est.)";
+    default: return "display (est.)";
+    }
+}
+
+inline std::string formatCaptureLatency(const CaptureLatencyStats& capture,
+                                        std::optional<PipelineLatency> pipelineMs = std::nullopt,
+                                        bool detailed = false)
+{
+    using Vrr13::PresentationTimeKind;
+    char text[224];
+    const char* endpoint = captureEndpoint(capture);
+    if (!capture.valid || capture.fromDecoderOutput) {
+        if (!pipelineMs) return "Capture to display: N/A\n";
+        if (pipelineMs->upperMs) {
+            std::snprintf(text, sizeof(text), "Estimated pipeline to %s: mean %.2f-%.2f ms\n",
+                          endpoint,
+                          pipelineMs->meanMs, *pipelineMs->upperMs);
         }
-        else std::snprintf(coverage, sizeof(coverage), "Input coverage: N/A\n");
-        if (s.input.reportingWindowUs) {
-            char recent[32], history[32];
-            const auto percent=[](char* out, uint64_t count, uint64_t misses) {
-                if (count) std::snprintf(out, 32, "%.2f%%", 100.0 * double(count-std::min(count,misses))/double(count));
-                else std::snprintf(out, 32, "N/A");
-            };
-            percent(recent, s.input.reportingEligible, s.input.reportingMissed);
-            percent(history, s.input.recentEligible, s.input.recentMissed);
-            std::snprintf(coverage, sizeof(coverage), "Input coverage (%llus): %s | %llus %s\n",
-                static_cast<unsigned long long>(s.input.reportingWindowUs/1000000), recent,
-                static_cast<unsigned long long>(s.input.windowUs/1000000), history);
+        else {
+            const auto label = hasLocalDisplaySpan(capture) ? endpoint : "handoff only";
+            std::snprintf(text, sizeof(text), "Pipeline to %s: estimated mean %.2f ms\n",
+                          label, pipelineMs->meanMs);
         }
     }
-    if (s.clientTimingValid)
-        std::snprintf(timing, sizeof(timing), "Client timing (CPU): %.2f%% / %.2f%% target",
-            s.clientTimingPercent, target);
-    else std::snprintf(timing, sizeof(timing), "Client timing (CPU): collecting / %.2f%% target", target);
-
-    if (s.present.intervals && fresh(s.present.lastObservedUs, s.nowUs))
-        std::snprintf(present, sizeof(present), "%.2f%% >%.2f ms | hitches %llu | worst +%.1f ms",
-            s.present.issuePercent(), s.toleranceUs / 1000.0,
-            static_cast<unsigned long long>(s.present.hitches), s.present.worstAddedUs / 1000.0);
-    else if (fresh(s.present.lastPausedUs, s.nowUs))
-        std::snprintf(present, sizeof(present), "paused below VRR range");
-    else std::snprintf(present, sizeof(present), "N/A (no recent display feedback)");
-
-    std::snprintf(text, sizeof(text),
-        "VRR buffer: %s | %s\n"
-        "%s"
-        "Extra delay: %.2f ms (smoothing/recovery) | Planned total: %.2f ms\n"
-        "Present timing issues (30s): %s\n",
-        buffer, timing, coverage, s.smoothingUs / 1000.0, totalMs, present);
+    else if (capture.displayWindow.valid && capture.displayKind == PresentationTimeKind::DisplayEstimate) {
+        // A late poll widens the range without moving the refresh estimate.
+        const auto& w = capture.displayWindow;
+        const auto low = [](uint64_t us) { return (us / 100) / 10.0; };
+        const auto high = [](uint64_t us) { return (us / 100 + (us % 100 != 0)) / 10.0; };
+        if (capture.model == CaptureModel::RecentReports) {
+            std::snprintf(text, sizeof(text), "Capture to %s: median %.1f [%.1f-%.1f] ms\n",
+                          endpoint, capture.medianUs / 1000.0, low(w.medianLowUs), high(w.medianHighUs));
+        }
+        else if (capture.model == CaptureModel::PairedTargets) {
+            std::snprintf(text, sizeof(text), "Capture to %s: median %.1f-%.1f ms (est.)\n",
+                          endpoint, low(w.medianLowUs), high(w.medianHighUs));
+        }
+        else if (capture.model != CaptureModel::None) {
+            std::snprintf(text, sizeof(text), "Capture to %s: median %.1f-%.1f ms (0-1 extra refresh)\n",
+                          endpoint, low(w.medianLowUs), high(w.medianHighUs));
+        }
+        else if (w.rangeOnly) {
+            std::snprintf(text, sizeof(text),
+                "Capture to %s: median %.1f-%.1f | p95 %.1f-%.1f ms\n", endpoint,
+                low(w.medianLowUs), high(w.medianHighUs), low(w.p95LowUs), high(w.p95HighUs));
+        }
+        else if (detailed) {
+            std::snprintf(text, sizeof(text),
+                "Capture to %s: median %.1f [%.1f-%.1f] | p95 %.1f [%.1f-%.1f] ms (%zu/%zu matched)\n",
+                endpoint, capture.medianUs / 1000.0, low(w.medianLowUs), high(w.medianHighUs),
+                capture.p95Us / 1000.0, low(w.p95LowUs), high(w.p95HighUs), capture.displayed, capture.eligible);
+        }
+        else {
+            std::snprintf(text, sizeof(text), "Capture to %s: median %.1f | p95 %.1f ms\n",
+                          endpoint, capture.medianUs / 1000.0, capture.p95Us / 1000.0);
+        }
+    }
+    else {
+        // For a prediction the clock conversion error does not bound how
+        // late an image may actually be shown, or whether it is shown at all.
+        const double boundMs =
+            (capture.uncertaintyUs / 100 + (capture.uncertaintyUs % 100 != 0)) / 10.0;
+        std::snprintf(text, sizeof(text), "Capture to %s: median %.1f | p95 %.1f ms (clock \xC2\xB1%.1f ms)\n",
+                      endpoint, capture.medianUs / 1000.0, capture.p95Us / 1000.0, boundMs);
+    }
     return text;
 }
 }

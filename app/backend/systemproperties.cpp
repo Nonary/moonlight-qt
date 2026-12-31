@@ -1,11 +1,19 @@
 #include "systemproperties.h"
 #include "utils.h"
 
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QLibraryInfo>
 
+#ifdef Q_OS_LINUX
+#include "streaming/gr10recovery.h"
+#endif
+
 #include "streaming/session.h"
 #include "streaming/streamutils.h"
+#include "streaming/vrrratepolicy.h"
 
 #ifdef Q_OS_DARWIN
 #include "streaming/video/ffmpeg-renderers/macdisplaytiming.h"
@@ -48,12 +56,54 @@ private:
     SystemProperties* m_Properties;
 };
 
+SystemProperties::BenqGr10State SystemProperties::benqGr10State()
+{
+#ifdef Q_OS_LINUX
+    const QDir usb(QStringLiteral("/sys/bus/usb/devices"));
+    for (const QString& name : usb.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        if (name.contains(':')) {
+            continue; // USB interface, not the device descriptor
+        }
+        const QDir device(usb.filePath(name));
+        QFile vendor(device.filePath(QStringLiteral("idVendor")));
+        QFile product(device.filePath(QStringLiteral("idProduct")));
+        if (vendor.open(QIODevice::ReadOnly) && vendor.readAll().trimmed() == "04a5" &&
+                product.open(QIODevice::ReadOnly) && product.readAll().trimmed() == "b103") {
+            return Gr10Recovery::deviceAccess() == 1 ? Gr10Ready : Gr10Unavailable;
+        }
+    }
+#endif
+    return Gr10Absent;
+}
+
+bool SystemProperties::supportsSteamPerformanceOverlayWarning()
+{
+#if defined(Q_OS_LINUX) && defined(MOONLIGHT_FLATPAK_BUILD)
+    if (QGuiApplication::platformName() != QStringLiteral("xcb") ||
+            qgetenv("SteamOS") != "1" ||
+            qgetenv("XDG_CURRENT_DESKTOP") != "gamescope" ||
+            qgetenv("XDG_SESSION_DESKTOP") != "gamescope") {
+        return false;
+    }
+
+    const QFileInfo config(qEnvironmentVariable("MANGOHUD_CONFIGFILE"));
+    return config.isFile() && config.isReadable() && config.size() > 0;
+#else
+    return false;
+#endif
+}
+
 SystemProperties::SystemProperties()
 {
     versionString = QString(VERSION_STR);
     hasDesktopEnvironment = WMUtils::isRunningDesktopEnvironment();
     isRunningWayland = WMUtils::isRunningWayland();
     isRunningXWayland = isRunningWayland && QGuiApplication::platformName() == "xcb";
+#ifdef Q_OS_LINUX
+    isGamescopeSession = !qEnvironmentVariableIsEmpty("GAMESCOPE_WAYLAND_DISPLAY") ||
+                         !qEnvironmentVariableIsEmpty("GAMESCOPE_XWAYLAND_DISPLAY") ||
+                         qgetenv("XDG_CURRENT_DESKTOP").toLower().split(':').contains("gamescope");
+#endif
     usesMaterial3Theme = QLibraryInfo::version() >= QVersionNumber(6, 5, 0);
 
 #ifdef Q_OS_DARWIN

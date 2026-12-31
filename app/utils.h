@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QList>
 #include <QString>
 
 #define THROW_BAD_ALLOC_IF_NULL(x) \
@@ -7,11 +8,18 @@
 
 namespace WMUtils {
     bool isRunningX11();
+    bool allowsGamescopeStartupReserveCache();
     bool isRunningNvidiaProprietaryDriverX11();
     bool supportsDesktopGLWithEGL();
     bool isRunningWayland();
     bool isRunningWindowManager();
     bool isRunningDesktopEnvironment();
+#ifdef Q_OS_LINUX
+    inline bool isGamescopeDesktop() {
+        return qgetenv("XDG_CURRENT_DESKTOP").toLower().split(':').contains("gamescope") ||
+               qgetenv("XDG_SESSION_DESKTOP").toLower() == "gamescope";
+    }
+#endif
     QString getDrmCardOverride();
     bool isGpuSlow();
 }

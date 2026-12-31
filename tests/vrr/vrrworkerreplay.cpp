@@ -61,6 +61,7 @@ public:
         uint64_t sequence=0, arrival=0, output=0, ready=0, receive=0, reassembled=0, decodeSubmit=0;
         uint64_t prepare=0, present=0, loss=0;
         int frame=0; uint32_t rtp=0; bool rtpValid=true, cancelled=false, completion=false;
+        bool completionExact=false; // ready is the backend's own completion timestamp
         bool assumedPrepare=false, assumedPresent=false;
     };
     struct Presenter : IVrrFramePresenter {
@@ -70,7 +71,7 @@ public:
         VrrDecodeReadiness observeDecodeReadiness(AVFrame* f,uint64_t) override {
             auto& i=h->inputs[size_t(f->pts)]; const auto start=LiGetMicroseconds();
             if (i.completion) h->advance(std::max(start,i.ready));
-            return {LiGetMicroseconds()-start,i.completion,!i.completion};
+            return {LiGetMicroseconds()-start,i.completion,!i.completion,i.completion&&i.completionExact?i.ready:0};
         }
         VrrPrepareResult prepareFrame(AVFrame* f,uint64_t) override {
             active=&h->inputs[size_t(f->pts)];
@@ -146,7 +147,19 @@ public:
             if(!parameterKeys.contains(key)){error="unsupported controller parameter: "+QString::fromLatin1(key);return false;}
             sessionKeys.append(key);
         }
-        bool session=false;QJsonObject snapshot;QMap<QByteArray,QByteArray> sessionValues;
+        QJsonObject snapshot;
+        if (columns.contains("trace_schema")) {
+            for (const auto& key : parameterKeys) {
+                if (columns.contains(key)) continue;
+                const QString name = QString::fromLatin1(key.mid(6)); // Strip "param_".
+                if (!vrrCaptureDefaultsControllerFieldToZero(name)) {
+                    error = "capture is missing required controller parameter: " + name;
+                    return false;
+                }
+                snapshot.insert(name, 0);
+            }
+        }
+        bool session=false;QMap<QByteArray,QByteArray> sessionValues;
         for(int line=1;line<lines.size();++line){
             if(lines[line].trimmed().isEmpty()||lines[line].startsWith('#'))continue;
             const auto v=lines[line].trimmed().split(',');if(v.size()!=header.size()){error="malformed CSV";return false;}
@@ -170,7 +183,7 @@ public:
                 if(!number(key,std::numeric_limits<int>::max()))return false;
             for(const auto* key:{"rtp_timestamp","lost_packets","trace_schema","trace_model_kind"})
                 if(!number(key,std::numeric_limits<uint32_t>::max()))return false;
-            for(const auto* key:{"rtp_valid","cancelled","decode_readiness_observed","model_decode_observed",
+            for(const auto* key:{"rtp_valid","cancelled","decode_readiness_observed","model_decode_observed","decode_completion_exact",
                     "prepared_ahead","can_latch_present","additional_queued_frame"})
                 if(!number(key,1))return false;
 #define VRR_PARSE_PARAMETER(type,name,member,defaultValue) \
@@ -188,6 +201,7 @@ public:
             i.receive=value("frame_receive_us");i.reassembled=value("frame_reassembled_us");i.decodeSubmit=value("decode_submit_us");
             i.prepare=value("prepare_us");i.present=value("present_call_us");i.cancelled=value("cancelled");i.loss=value("lost_packets");
             i.completion=value("decode_readiness_observed")||value("model_decode_observed");
+            i.completionExact=value("decode_completion_exact");
             observedPreparedAhead+=value("prepared_ahead")!=0;
             const auto costKnown=[&](const char* duration,const char* start,const char* end) {
                 if(!columns.contains(duration))return false;
@@ -220,8 +234,7 @@ public:
                 config.experimentalInputPercentileWindowUs=value("param_playout_input_percentile_window_us");
                 if(columns.contains("playout_initial_profile"))initialProfile=v[columns["playout_initial_profile"]];
 #define VRR_READ_REPLAY_PARAMETER(type,name,member,defaultValue) \
-                if(columns.contains("param_" #name)) snapshot[#name]=double(value("param_" #name)); \
-                else if(columns.contains("trace_schema")) snapshot[#name]=vrrLegacyControllerParameterDefaultText(QStringLiteral(#name)).toDouble();
+                if(columns.contains("param_" #name)) snapshot[#name]=double(value("param_" #name));
                 VRR_TIMING_PARAMETER_FIELDS(VRR_READ_REPLAY_PARAMETER)
 #undef VRR_READ_REPLAY_PARAMETER
                 session=true;
@@ -235,7 +248,7 @@ public:
         std::vector<uint64_t> sequences;for(auto&i:inputs)sequences.push_back(i.sequence);
         std::sort(sequences.begin(),sequences.end());
         for(size_t k=0;k<sequences.size();++k)if(sequences[k]!=k+1){error="incomplete/duplicate arrival sequence";return false;}
-        // Captured omissions use the frozen reader's historical mapping above;
+        // Captured omissions are allowed only for fields with a known historical default;
         // declared synthetic omissions use the explicitly compiled schema defaults.
         // Neither path silently imports today's live-session resolver.
         parameters=VrrTimingParameters{};

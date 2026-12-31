@@ -65,6 +65,9 @@ TestCase {
         text: "Are you sure?"
         imageSrc: ""
         standardButtons: Dialog.Yes | Dialog.No
+        acceptText: "Quit game"
+        rejectText: "Keep playing"
+        enter: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 100 } }
         property int acceptedCount: 0
         property bool navigateOnAccept: false
         onAccepted: {
@@ -175,6 +178,14 @@ TestCase {
         compare(errorDialog.closedCount, 1)
     }
 
+    function test_confirmation_labels_during_opening() {
+        confirmationDialog.open()
+        verify(confirmationDialog.visible)
+        verify(!confirmationDialog.opened)
+        compare(confirmationDialog.standardButton(Dialog.Yes).text, "Quit game")
+        compare(confirmationDialog.standardButton(Dialog.No).text, "Keep playing")
+    }
+
     function test_back_rejects_top_dialog_before_navigation() {
         pairingDialog.open()
         tryCompare(pairingDialog, "opened", true)
@@ -229,12 +240,12 @@ TestCase {
         compare(stackView.backCount, 0)
     }
 
-    function test_confirmation_dialog_keeps_its_default_focus() {
+    function test_confirmation_dialog_focuses_safe_action() {
         confirmationDialog.acceptedCount = 0
         confirmationDialog.open()
         tryCompare(confirmationDialog, "opened", true)
         var buttons = confirmationDialog.footer
-        verify(buttons.itemAt(buttons.count - 1).activeFocus)
+        verify(buttons.standardButton(Dialog.No).activeFocus)
         keyClick(Qt.Key_Escape)
         tryCompare(confirmationDialog, "visible", false)
         compare(confirmationDialog.acceptedCount, 0)

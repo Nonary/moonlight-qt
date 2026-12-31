@@ -40,6 +40,7 @@ public:
     bool start();
 
     void submit(PacedFrame&& frame);
+    static void notifyFrameStart(uint32_t frame, uint32_t rtp);
 
     // Calls from the UI/main thread only manipulate worker-owned state. All
     // backend notifications are delivered by the worker itself.
@@ -161,6 +162,9 @@ private:
         uint32_t lostPackets = 0;
         bool timestampValid = false;
         uint64_t decodeCompleteUs = 0;
+        // decodeCompleteUs is the backend's own completion timestamp rather
+        // than the time the worker collected the frame.
+        bool decodeCompletionExact = false;
         uint64_t decoderOutputUs = 0;
         int latencyMode = 0;
         uint64_t historySamples = 0;
@@ -203,12 +207,13 @@ private:
     bool isStopping() const;
     void waitForSubmissionFloor(const VrrTimingDecision& decision,
                                 FrameTelemetry& telemetry);
-    void recordSubmission(const VrrTimingDecision& decision,
+    void recordSubmission(const PacedFrame& frame,
+                          const VrrTimingDecision& decision,
                           const VrrPresentFeedback& feedback,
                           uint64_t operationStartUs,
                           uint64_t operationEndUs,
                           FrameTelemetry& telemetry);
-    void deferFrame(PacedFrame&& frame);
+    void deferFrame(PacedFrame&& frame, bool presented);
     void noteDrop();
     void publishReceiveDeadline(const PacedFrame& frame,
                                 const VrrTimingDecision& decision);
@@ -233,7 +238,9 @@ private:
     bool m_CanLatchPresentation = false;
     const bool m_NativeSynchronizedPresentation;
     const bool m_NativeScheduledPresentation;
+    const VrrCompositorCadence m_CompositorCadence;
     uint64_t m_LastActualSubmissionUs = 0;
+    uint64_t m_LastCompositionId = 0;
     bool m_WorkerStarted = false;
     std::atomic_bool m_CalibrationInvalidated { false };
     QByteArray m_InitialPlayoutProfile;
@@ -243,7 +250,6 @@ private:
     QString startDelayPath() const;
     void noteSettledDelay(uint64_t nowUs, uint64_t delayUs);
     static constexpr uint64_t kSettledDelayWarmupUs = 30000000;
-    static constexpr size_t kMinimumSettledDelaySamples = 60;
     uint64_t m_StartDelaySeedUs = 0;
     uint64_t m_FirstDecisionUs = 0;
     uint64_t m_LastSettledDelaySampleUs = 0;
@@ -260,6 +266,9 @@ private:
 
     QMutex m_FrameQueueLock;
     QWaitCondition m_FrameQueueNotEmpty;
+    // Protected by m_FrameQueueLock. Only the worker calls the presenter.
+    uint32_t m_GapAnchorFrame = 0, m_GapAnchorRtp = 0;
+    uint64_t m_GapAnchorTargetUs = 0, m_GapAnchorPresentId = 0, m_GapNextSlotUs = 0;
     // Keep enough decoded successors to absorb the short gap-then-burst
     // delivery pattern seen near the panel ceiling. Capacity stays bounded and
     // evicts the oldest queued successor under sustained pressure, so it cannot
@@ -269,7 +278,6 @@ private:
     std::deque<QueuedFrame> m_FrameQueue;
     std::atomic_size_t m_FrameQueueDepth { 0 };
     PacedFrame m_DeferredFrame;
-    // The last presented image, re-presented inside a host gap.
     SDL_Thread* m_WorkerThread = nullptr;
     std::atomic_bool m_Stopping { false };
     std::atomic_bool m_Suspended { false };

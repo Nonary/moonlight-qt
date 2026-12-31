@@ -150,6 +150,8 @@ int main(int argc, char** argv)
     auto presenter = renderer->getVrrFramePresenter();
     assert(presenter != nullptr);
     assert(presenter->checkSupport() == VrrFallbackReason::AdaptivePresentationUnavailable);
+    assert(!presenter->supportsUltraLowLatencyVrr());
+    assert(!presenter->probeUltraLowLatencyVrr());
 
     if (timing.supportsVariableRefresh()) {
         renderer.reset();
@@ -161,6 +163,13 @@ int main(int argc, char** argv)
             SDL_Delay(5);
         }
         assert(queryMacDisplayTiming(window).nativeFullscreen);
+        params.testOnly = true;
+        renderer.reset(VTMetalRendererFactory::createRenderer(false));
+        assert(renderer->initialize(&params));
+        assert(renderer->getVrrFramePresenter()->probeUltraLowLatencyVrr() ==
+            timing.supportsExternalVariableRefreshRate(workerRate));
+        renderer.reset();
+        params.testOnly = false;
         params.enableVsync = false;
         renderer.reset(VTMetalRendererFactory::createRenderer(false));
         assert(renderer->initialize(&params));
@@ -183,6 +192,7 @@ int main(int argc, char** argv)
     } else {
         assert(presenter->checkSupport() == VrrFallbackReason::NoFallback);
         assert(presenter->canLatchAdaptivePresent());
+        assert(presenter->supportsUltraLowLatencyVrr() == timing.supportsExternalVariableRefreshRate(workerRate));
         int observedPresentations = 0;
         uint64_t lastSubmissionId = 0;
         for (const auto format : {AV_PIX_FMT_YUV420P, AV_PIX_FMT_NV12, AV_PIX_FMT_YUV444P10,

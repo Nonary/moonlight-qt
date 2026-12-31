@@ -1,9 +1,7 @@
 #pragma once
 
-// The VRR pacing path deliberately keeps its data contract separate from
-// FFmpeg's PTS/DTS fields.  Those fields are decoder-owned and are still used
-// by the legacy pacing path, while these values describe the frame as it
-// crossed the decoder/pacer boundary.
+// These timestamps describe the decoder handoff on every playback path.
+// FFmpeg owns the PTS/DTS fields on the underlying AVFrame.
 
 #include "../../../../../settings/vrrtimingoptions.h"
 
@@ -27,10 +25,10 @@ struct VrrSessionConfig {
     int displayRefreshHz = 0;
     int streamRateHz = 0;
     // A session preference resolved into the recorded controller parameters.
-    // All presets retain jitter buffering and display-spacing protection.
+    // The selected timing profile controls adaptive buffering on every presenter.
     bool smoothFrameTiming = true;
-    // Adds a standing presentation reserve that Reduce judder may spend on
-    // late source frames. Has no effect unless smoothFrameTiming is set.
+    // Historical policy fixtures only. Live sessions use smoothFrameTiming.
+    // Exact replay restores the recorded smoothing mode from its snapshot.
     bool absorbMicrostutter = false;
     // 0: Smooth, 1: Balanced Target, 2: Low Latency, across all VRR rates.
     // The IDs are persisted and therefore remain stable across label changes.
@@ -40,8 +38,13 @@ struct VrrSessionConfig {
     // profile smoothness target supplies probability (never this marker value).
     bool experimentalBoundedCatchup = false;
     uint64_t experimentalInputPercentilePpm = 0;
-    // Session-native A/B choice, recorded separately from controller timing.
+    bool vrr18IntervalFeedback = false;
+    bool presentAtSourceDeadline = false;
+    // V-Sync on a display that is not in variable refresh. A synchronized
+    // presenter then shows each frame on a whole refresh; see RefreshSlots.
+    bool fixedRefresh = false;
     bool allowTearing = true;
+    bool cacheStartupReserve = false;
     std::string calibrationKey;
     std::string calibrationPath;
 };
@@ -53,6 +56,7 @@ inline VrrSessionConfig vrrProductionSessionConfig(VrrSessionConfig config)
     const auto options = config.timingOptions.resolved(config.latencyMode);
     config.experimentalBoundedCatchup = true;
     config.experimentalInputPercentilePpm = uint64_t(options.targetHundredths) * 100;
+    config.vrr18IntervalFeedback = true;
     return config;
 }
 
@@ -94,9 +98,25 @@ public:
     // Captured controller policy selects which boundary anchors source time.
     void noteGpuReadyUs(uint64_t gpuReadyUs)
     {
-        if (gpuReadyUs > m_DecodeCompleteUs) {
+        if (!m_DecodeCompletionExact && gpuReadyUs > m_DecodeCompleteUs) {
             m_DecodeCompleteUs = gpuReadyUs;
         }
+    }
+
+    // Decode completion as the backend timestamped it when it happened. The
+    // bound above is sampled when the pacing worker collects the frame, so it
+    // moves with our own schedule: once the playout buffer exceeds one source
+    // interval the worker reaches every fast frame after it finished, and the
+    // bound reported the worker's arrival as that frame's completion.
+    void noteDecodeCompletedUs(uint64_t completedUs)
+    {
+        m_DecodeCompleteUs = (std::max)(completedUs, m_DecoderOutputUs);
+        m_DecodeCompletionExact = true;
+    }
+
+    bool decodeCompletionExact() const
+    {
+        return m_DecodeCompletionExact;
     }
 
     // The worker may have to block on a decoder/backend completion primitive
@@ -167,6 +187,9 @@ public:
         m_ReassembledUs = reassembledUs;
         m_DecodeSubmitUs = decodeSubmitUs;
     }
+
+    void setCaptureStartHostUs(uint64_t startUs) { m_CaptureStartHostUs = startUs; }
+    uint64_t captureStartHostUs() const { return m_CaptureStartHostUs; }
 
     uint64_t receiveUs() const
     {
@@ -241,10 +264,12 @@ private:
     uint32_t m_RtpTimestamp = 0;
     bool m_TimestampValid = false;
     bool m_DecoderOutputComplete = true;
+    bool m_DecodeCompletionExact = false;
     uint64_t m_DecoderOutputUs = 0;
     uint64_t m_DecodeCompleteUs = 0;
     uint64_t m_DecodeSyncWaitUs = 0;
     uint64_t m_ReceiveUs = 0;
+    uint64_t m_CaptureStartHostUs = 0;
     uint64_t m_ReassembledUs = 0;
     uint64_t m_DecodeSubmitUs = 0;
     uint64_t m_DecodeHoldUs = 0;

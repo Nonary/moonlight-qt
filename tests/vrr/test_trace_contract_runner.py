@@ -105,12 +105,17 @@ class TraceContractRunnerTests(unittest.TestCase):
             seen_env.append(env)
         if fail_after == name:
             raise __import__("subprocess").TimeoutExpired(command, timeout)
-        if name.startswith("tst_"):
+        if name == "tst_vrrpacingworker":
             fixture_root = Path(env["MOONLIGHT_VRR_TEST_EXPORT_FIXED_RESERVE_TRACE"])
             fixture_root.parent.mkdir(parents=True, exist_ok=True)
             for kind in runner.READINESS_FIXTURES:
                 if kind != omit_fixture:
                     Path(str(fixture_root) + f"-{kind}.vrrtrace").write_bytes(b"fresh trace")
+            for kind, variable in runner.COMPOSITION_FIXTURES.items():
+                if kind != omit_fixture:
+                    Path(env[variable]).write_bytes(b"fresh trace")
+        elif name.startswith("tst_"):
+            return 0
         elif "--help" in command:
             log.write_text("usage: vrrreplay\n", encoding="utf-8")
         else:
@@ -152,7 +157,16 @@ class TraceContractRunnerTests(unittest.TestCase):
                     *args, **kwargs, omit_fixture="ready"))
             self.assertEqual(code, 1)
             self.assertFalse(summary["passed"])
-            self.assertIn("export the ready readiness fixture", summary["error"])
+            self.assertIn("export the ready fixture", summary["error"])
+
+    def test_missing_composition_export_fails(self):
+        for kind in runner.COMPOSITION_FIXTURES:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                code, summary, _ = self._main(
+                    Path(directory), lambda *args, **kwargs: self._successful_fake_run(
+                        *args, **kwargs, omit_fixture=kind))
+                self.assertEqual(code, 1)
+                self.assertIn(f"export the {kind} fixture", summary["error"])
 
     def test_main_rejects_missing_malformed_and_contradictory_zero_exit_results(self):
         cases = ("missing", "malformed", "contradictory")
@@ -227,6 +241,8 @@ class TraceContractRunnerTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertTrue(summary["passed"])
             self.assertEqual(len(summary["rejected_replay"]), 3)
+            self.assertEqual([r["fixture"] for r in summary["exact_replay"]],
+                             [*runner.READINESS_FIXTURES, *runner.COMPOSITION_FIXTURES])
             self.assertTrue(seen)
             self.assertTrue(all(not any(key in env for key in inherited) for env in seen))
         with tempfile.TemporaryDirectory() as directory:

@@ -11,6 +11,7 @@ contains(CONFIG, tests) {
     SUBDIRS += launchWarning
     SUBDIRS += updates
     SUBDIRS += vrr
+    SUBDIRS += audio
     SUBDIRS += haptics
     SUBDIRS += steamcontroller
     SUBDIRS += pyrowave

@@ -78,7 +78,7 @@ std::unique_ptr<MetalPyroWaveFixture> decodeMetalPyroWaveFixture(
             input.plane_size_in_bytes[plane] = planes[plane].size();
         }
         pyrowave_rate_control rate { Budget };
-        if (pyrowave_encoder_encode_cpu_synchronous(codec.encoder, &input, &rate) != PYROWAVE_SUCCESS)
+        if (pyrowave_encoder_encode_cpu(codec.encoder, &input, &rate) != PYROWAVE_SUCCESS)
             return fail("GPU encoding failed");
         size_t count = 0;
         constexpr size_t Boundary = 1024;

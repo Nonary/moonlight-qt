@@ -2,6 +2,8 @@
 #include "assertions.h"
 #include "overlaymanager.h"
 #include "performancestats.h"
+#include "ffmpeg-renderers/pacer/capturelatency.h"
+#include "CaptureClock.h"
 #include "../../app/streaming/video/clientpacingwarning.h"
 #include "../../app/streaming/video/pyrowave/pyrowavepacketlosswarning.h"
 #include <QCoreApplication>
@@ -88,6 +90,7 @@ public:
             }
         }
         SDL_FreeSurface(surface);
+        if (type == OverlayStatusUpdate) ++statusCalls;
         ++calls;
         if (type == OverlayDebug && enabled && block) {
             entered = true;
@@ -98,7 +101,10 @@ public:
     }
     void awaitText(const std::string& text) {
         std::unique_lock<std::mutex> guard(lock);
-        assert(ready.wait_for(guard, 3s, [&] { return last == text; }));
+        if (!ready.wait_for(guard, 3s, [&] { return last == text; })) {
+            std::cerr << "awaitText expected=[" << text << "] actual=[" << last << "]\n";
+            assert(false);
+        }
     }
     void awaitSize(int expectedWidth) {
         std::unique_lock<std::mutex> guard(lock);
@@ -109,13 +115,61 @@ public:
     std::mutex lock;
     std::condition_variable ready;
     bool block = false, entered = false, bottomTransparent = false;
-    unsigned calls = 0, statsInk = 0, statsShadow = 0;
+    unsigned calls = 0, statusCalls = 0, statsInk = 0, statsShadow = 0;
     std::string last;
     int height = 0, width = 0;
     std::array<unsigned, 10> colors{};
     std::array<std::array<unsigned, 10>, TimingGraphLayout::Lanes + 1> rowColors{};
     std::array<int, TimingGraphLayout::Lanes + 1> minInkY{}, maxInkY{};
 };
+
+namespace Overlay {
+// Hold dispatch while the worker consumes the hide request. This establishes
+// the exact interleaving without depending on scheduler timing or raster cost.
+struct OverlayManagerTestAccess {
+    static void updateHiddenAfterHideConsumed(OverlayManager& manager) {
+        std::unique_lock<std::mutex> dispatch(manager.m_RendererLock);
+        manager.setOverlayState(OverlayDebug, false);
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> state(manager.m_StateLock);
+                if (!manager.m_Overlays[OverlayDebug].dirty) break;
+            }
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
+        manager.updateOverlayText(OverlayDebug, "hidden after consumed hide");
+    }
+};
+}
+
+static void testHiddenUpdatePreservesConsumedHide()
+{
+    OverlayManager manager;
+    Presenter presenter(manager);
+    // Queue the initial state before attachment so only one debug callback can
+    // be in flight when the fixture takes the renderer lock below.
+    manager.updateOverlayText(OverlayDebug, "visible before hide");
+    manager.setOverlayState(OverlayDebug, true);
+    manager.setOverlayRenderer(&presenter);
+    presenter.awaitText("visible before hide");
+    {
+        // Attachment queues both overlay types. Drain initial status dispatch
+        // before gating the worker so it cannot block ahead of the debug hide.
+        std::unique_lock<std::mutex> guard(presenter.lock);
+        assert(presenter.ready.wait_for(guard, 3s, [&] { return presenter.statusCalls > 0; }));
+        assert(presenter.height > 0 && presenter.width > 0);
+    }
+    OverlayManagerTestAccess::updateHiddenAfterHideConsumed(manager);
+    presenter.awaitText("hidden after consumed hide");
+    {
+        std::lock_guard<std::mutex> guard(presenter.lock);
+        assert(presenter.height == 0 && presenter.width == 0);
+    }
+    assert(!manager.isOverlayEnabled(OverlayDebug));
+    manager.setOverlayRenderer(nullptr);
+}
 
 static TimingGraphSnapshot testTimingGraph()
 {
@@ -197,12 +251,16 @@ static void testBufferCoverage()
     assert(sample.valid && sample.networkValid && sample.outputValid && sample.readyValid);
     assert(sample.networkUs == -1000 && sample.decoderOutputUs == 500);
     assert(sample.decoderReadyUs == 2500 && sample.absorbed());
+    p.decoderReadyUpperBound = true;
+    assert(bufferGraphSample(p).absorbed());
+    ++p.decoderReadyUs;
+    assert(!bufferGraphSample(p).readyValid);
+    p.decoderReadyUpperBound = false;
     // No tolerance/flattening at the coverage boundary. A late-clamped final
     // target or an unapplied buffer request must not hide a missed deadline.
-    ++p.decoderReadyUs;
     p.targetUs = 2000000;
     p.requestedBufferUs = 9000;
-    assert(!bufferGraphSample(p).absorbed());
+    assert(bufferGraphSample(p).readyValid && !bufferGraphSample(p).absorbed());
     p.cadenceRetimingUs = -500;
     assert(bufferGraphSample(p).decoderReadyUs == 3501);
     p.decoderReadyUs = 0;
@@ -582,8 +640,267 @@ static void testConfirmedDisplayRefresh()
     }
 }
 
+namespace {
+void testDxgiCaptureLatency()
+{
+    using Vrr13::PresentationTimeKind;
+    CaptureLatency history;
+    auto submit = [&](uint64_t id, uint64_t period = 8333333) {
+        TimingGraphInput in;
+        in.backend = uint32_t(VrrNativePresentationBackend::Dxgi);
+        in.submissionId = id;
+        in.submitted = in.idValid = true;
+        in.submissionUs = 1000000;
+        history.record(in, 990000, 0, 150, 0, PresentationTimeKind::Unavailable, period);
+    };
+    auto report = [&](uint64_t id, uint64_t anchor, uint32_t present, uint32_t sync,
+                      uint64_t observed = 1030000, bool disjoint = false) {
+        TimingGraphInput in;
+        in.backend = uint32_t(VrrNativePresentationBackend::Dxgi);
+        in.refreshValid = true;
+        in.refreshDisjoint = disjoint;
+        in.refreshReportedId = id;
+        in.refreshTimeUs = anchor;
+        in.refreshPresentSequence = present;
+        in.refreshSyncSequence = sync;
+        in.refreshObservedUs = observed;
+        history.record(in, 0, 0, 0, 0, PresentationTimeKind::RefreshReference);
+        return history.stats(observed);
+    };
+    submit(41);
+    assert(!report(42, 1002000, 5, 5).displayed);
+    assert(!report(41, 999000, 5, 5).displayed);
+    assert(!report(41, 1025000, 6, 5).displayed);
+    assert(!report(41, 1030001, 5, 5).displayed);
+    assert(!report(41, 0, 5, 5).displayed);
+    assert(!report(41, 900000, 20, 5).displayed);
+    assert(!report(41, 1002000, 5, 5, 1100001).displayed);
+    const auto shown = report(41, 999000, 1, UINT32_MAX);
+    assert(shown.displayKind == PresentationTimeKind::DisplayEstimate && shown.displayed == 1);
+    assert(shown.medianUs == 25667 && shown.p95Us == 25667);
+    assert(shown.displayWindow.valid && shown.displayWindow.medianLowUs == 9849 &&
+           shown.displayWindow.medianHighUs == 40151);
+    assert(report(41, 1010000, 5, 5).medianUs == 25667); // Duplicate poll.
+    assert(!report(41, 1010000, 5, 5, 1030000, true).valid);
+    submit(42);
+    assert(!report(41, 1010000, 5, 5).displayed);
+    assert(report(42, 1024000, UINT32_MAX, 0).medianUs == 25667);
+    history.clear();
+    submit(43, 16683333); // Fractional output rate.
+    assert(report(43, 1002000, 6, 5).medianUs == 28683);
+    history.clear();
+    submit(44, 0); // VRR or tearing has no fixed-refresh projection.
+    const auto interval = report(44, 1002000, 5, 5);
+    assert(interval.displayed == 1 && interval.valid && !interval.medianUs);
+    assert(interval.displayWindow.rangeOnly && interval.displayWindow.medianLowUs == 9849 &&
+           interval.displayWindow.medianHighUs == 40151);
+    assert(report(44, 1002000, 5, 5, 1040000).displayWindow.medianHighUs == 40151);
+
+    // Identical 10 ms capture-to-submit spans and the same late poll. Only
+    // the refresh on which this ID appeared changes between the three runs.
+    for (uint32_t extra = 0; extra <= 2; ++extra) {
+        history.clear();
+        submit(45);
+        assert(history.stats(1000000).medianUs == 10000);
+        const auto result = report(45, 1002000, 5 + extra, 5);
+        assert(result.displayed == 1 && !result.displayWindow.rangeOnly);
+        assert(result.medianUs == 12000 + (8333333 * extra + 500) / 1000);
+    }
+}
+
+void testMissingPresentation()
+{
+    using Vrr13::PresentationTimeKind;
+    CaptureLatency history;
+    CaptureDisplayHints hints;
+    hints.periodUs = 8333;
+    hints.fifo = true;
+    auto backend = VrrNativePresentationBackend::Vulkan;
+    auto kind = PresentationTimeKind::DisplayEvent;
+    auto submit = [&](uint64_t id, uint64_t time, uint64_t advance = 0) {
+        TimingGraphInput in;
+        in.backend = uint32_t(backend);
+        in.submitted = in.idValid = true;
+        in.submissionId = id;
+        in.submissionUs = time;
+        hints.targetUs = advance ? time + advance : 0;
+        history.record(in, time - 10000, 0, 0, 0, PresentationTimeKind::Unavailable, 0, hints);
+    };
+    auto display = [&](uint64_t id, uint64_t time) {
+        TimingGraphInput in;
+        in.backend = uint32_t(backend);
+        in.displayValid = true;
+        in.displayId = id;
+        in.displayUs = time;
+        history.record(in, 0, 0, 0, 0, kind);
+    };
+    // A FIFO burst has more than one pending frame. A mailbox can supersede
+    // the earlier frames and must not inherit the same queue delay.
+    for (bool fifo : {true, false}) {
+        history.clear();
+        hints.fifo = fifo;
+        for (unsigned i = 0; i < 3; ++i) submit(i + 1, 1000000 + i * 1000);
+        assert(!history.stats(1004000).predicted);
+        const auto model = history.stats(1050000);
+        assert(model.model == CaptureModel::Refresh && !model.displayed && model.predicted == 3);
+        assert(model.displayWindow.medianLowUs == (fifo ? 19333 : 12000));
+        assert(model.displayWindow.medianHighUs == model.displayWindow.medianLowUs + 16666);
+        assert(PerformanceStats::formatCaptureLatency(model).find("p95") == std::string::npos);
+        display(1, 1005000);
+        assert(history.stats(1050000).displayKind == PresentationTimeKind::DisplayEvent);
+    }
+
+    // No nominal VRR extrapolation. Both a desktop presentation event
+    // and Gamescope's matched estimate can provide a recent delay history.
+    for (const auto source : {VrrNativePresentationBackend::Metal, VrrNativePresentationBackend::Wayland,
+                              VrrNativePresentationBackend::Composition, VrrNativePresentationBackend::Vulkan}) {
+        backend = source;
+        kind = backend == VrrNativePresentationBackend::Vulkan ?
+            PresentationTimeKind::DisplayEstimate : PresentationTimeKind::DisplayEvent;
+        const bool scheduled = backend == VrrNativePresentationBackend::Vulkan ||
+            backend == VrrNativePresentationBackend::Composition;
+        history.clear();
+        hints = {};
+        for (unsigned i = 0; i < 32; ++i) {
+            submit(i + 1, 2000000 + 10000 * i, scheduled ? 5000 : 0);
+            display(i + 1, 2003000 + 10000 * i);
+        }
+        for (unsigned i = 32; i < 82; ++i) submit(i + 1, 2000000 + 10000 * i, scheduled ? 6000 : 0);
+        const auto learned = history.stats(2850000);
+        assert(learned.model == CaptureModel::RecentReports && learned.medianUs == (scheduled ? 14000 : 13000));
+        assert(learned.predicted == 50 && !learned.displayed);
+        assert(PerformanceStats::formatCaptureLatency(learned).find("recent model") != std::string::npos);
+        // Forecasts never extend the training window. With accepted
+        // targets, only the on-target vs next-target scenario remains.
+        for (unsigned i = 82; i < 282; ++i) submit(i + 1, 2000000 + 10000 * i, scheduled ? 6000 : 0);
+        const auto expired = history.stats(4850000);
+        if (scheduled) {
+            assert(expired.model == CaptureModel::PairedTargets && !expired.displayed);
+            assert(expired.displayWindow.medianLowUs == 16000 && expired.displayWindow.medianHighUs == 26000);
+        }
+        else assert(expired.displayKind == PresentationTimeKind::Unavailable);
+    }
+    history.clear();
+    submit(1, 4900000, 5000);
+    submit(2, 4901000, 4000); // Same target, no evidence of a later opportunity.
+    assert(!history.stats(4950000).predicted);
+    history.clear();
+    submit(1, 5000000);
+    assert(!history.stats(5100000).predicted);
+    hints.periodUs = 8333;
+    hints.discardThroughId = 2;
+    submit(2, 5100000);
+    assert(!history.stats(5200000).predicted);
+    hints.discardThroughId = 0;
+    submit(3, 5200000);
+    assert(history.stats(5300000).predicted == 1);
+}
+
+void testCaptureLatency()
+{
+    CAPTURE_CLOCK_SAMPLE clock{};
+    assert(captureClockSample(1000, 5200, 5210, 1410, 1000000, &clock));
+    assert(clock.offsetUs == -4000 && clock.delayUs == 400);
+    assert(!captureClockSample(1000, 5200, 5700, 1410, 1000000, &clock));
+    assert(!captureClockSample(1000, 5200, 5210, 1001000, 1000000, &clock));
+
+    CaptureLatency latency;
+    TimingGraphInput submission;
+    submission.backend = 1;
+    submission.submitted = true;
+    submission.idValid = true;
+    submission.submissionId = 1;
+    submission.submissionUs = 1000000;
+    latency.record(submission, 985000, 1000, 200, 0);
+    submission.submissionId = 2;
+    submission.submissionUs = 1010000;
+    latency.record(submission, 991000, 1000, 200, 0);
+
+    using Vrr13::PresentationTimeKind;
+    const auto estimate = latency.stats(1020000);
+    assert(estimate.valid && estimate.displayKind == PresentationTimeKind::Unavailable && estimate.medianUs == 14000);
+    assert(estimate.p95Us == 18000 && estimate.eligible == 2);
+
+    TimingGraphInput display;
+    display.backend = 1;
+    display.displayValid = true;
+    display.displayId = 3;
+    display.displayUs = 1007000;
+    latency.record(display, 0, 0, 0, 50, PresentationTimeKind::DisplayEstimate);
+    display.displayId = 2;
+    display.displayUs = 1009000;
+    latency.record(display, 0, 0, 0, 50, PresentationTimeKind::DisplayEstimate);
+    assert(latency.stats(1020000).displayKind == PresentationTimeKind::Unavailable);
+    display.displayUs = 1024000;
+    latency.record(display, 0, 0, 0, 50, PresentationTimeKind::DisplayEstimate);
+    assert(latency.stats(1020000).displayKind == PresentationTimeKind::Unavailable);
+    const auto prediction = latency.stats(1025000);
+    assert(prediction.valid && prediction.displayKind == PresentationTimeKind::DisplayEstimate);
+    assert(prediction.displayed == 1 && prediction.eligible == 2);
+    assert(prediction.medianUs == 32000 && prediction.p95Us == 32000);
+    assert(prediction.uncertaintyUs == 250);
+
+    display.displayId = 2;
+    display.displayUs = 1017000;
+    latency.record(display, 0, 0, 0, 50);
+    display.displayId = 1;
+    display.displayUs = 1011000;
+    latency.record(display, 0, 0, 0, 70);
+    latency.record(display, 0, 0, 0, 70);
+
+    const auto presented = latency.stats(1025000);
+    assert(presented.valid && presented.displayKind == PresentationTimeKind::DisplayEvent &&
+           presented.displayed == 2);
+    assert(presented.medianUs == 25000 && presented.p95Us == 25000);
+    assert(presented.uncertaintyUs == 270);
+    submission.submissionId = 3;
+    submission.submissionUs = 1026000;
+    latency.record(submission, 991000, 1000, 200, 0); // Repeat the same host capture under a new present ID.
+    latency.record(submission, 1000000, 1000, 200, 0); // Repeated native ID cannot overwrite the association.
+    display.displayId = 3;
+    display.displayUs = 1030000;
+    latency.record(display, 0, 0, 0, 0);
+    const auto deduplicated = latency.stats(1040000);
+    assert(deduplicated.eligible == 2 && deduplicated.displayed == 2);
+    assert(deduplicated.medianUs == 25000 && deduplicated.p95Us == 25000);
+    assert(latency.stats(4000000).displayKind == PresentationTimeKind::Unavailable);
+    assert(!latency.stats(7000000).valid);
+    latency.clear();
+    latency.record(display, 0, 0, 0, 0);
+    assert(!latency.stats(1020000).valid);
+
+    // A renderer reset/wrapped native counter starts a new identity range.
+    submission.submissionId = UINT32_MAX;
+    submission.submissionUs = 6000000;
+    latency.record(submission, 5990000, 0, 200, 0);
+    submission.submissionId = 0;
+    submission.submissionUs = 6010000;
+    latency.record(submission, 6000000, 0, 200, 0);
+    display.displayId = UINT32_MAX;
+    display.displayUs = 6020000;
+    latency.record(display, 0, 0, 0, 0);
+    display.displayId = 0;
+    display.displayUs = 6015000;
+    latency.record(display, 0, 0, 0, 0);
+    assert(latency.stats(6020000).eligible == 1 && latency.stats(6020000).medianUs == 15000);
+
+    // A stale or unrepresentable mapped capture cannot appear in the HUD.
+    submission.submissionId = 1;
+    submission.submissionUs = 6016000;
+    latency.record(submission, 1, 0, 200, 0);
+    submission.submissionId = 2;
+    latency.record(submission, UINT64_MAX, 1, 200, 0);
+    submission.submissionId = 3;
+    latency.record(submission, 1, INT64_MIN, 200, 0);
+    assert(latency.stats(6020000).eligible == 1);
+}
+} // namespace
+
 int main(int argc, char** argv)
 {
+    testCaptureLatency();
+    testDxgiCaptureLatency();
+    testMissingPresentation();
     testLaneIntervals();
     testConfirmedDisplayRefresh();
     testBufferCoverage();
@@ -702,9 +1019,13 @@ int main(int argc, char** argv)
     QCoreApplication app(argc, argv);
     assert(argc == 2 && QDir::setCurrent(argv[1])); // Directory containing ModeSeven.ttf.
     assert(SDL_Init(SDL_INIT_TIMER) == 0);
+    testHiddenUpdatePreservesConsumedHide();
     const auto graph = testTimingGraph();
     {
         OverlayManager manager;
+        auto* font = TTF_OpenFont("ModeSeven.ttf", 20);
+        assert(font && TTF_GlyphIsProvided(font, 0xB1));
+        TTF_CloseFont(font);
         manager.setStatusMessage(StatusSource::Network, "network loss");
         manager.setStatusMessage(StatusSource::ClientPacing, "client pacing");
         assert(manager.getOverlayText(OverlayStatusUpdate) == "network loss\n\nclient pacing");
@@ -781,8 +1102,8 @@ int main(int argc, char** argv)
         replacement.awaitText("latest");
         assert(!manager.isTimingGraphEnabled());
         manager.setTimingGraphState(true);
-        manager.updateOverlayText(OverlayDebug, "Live timing graph\nIncoming smoothness: 99.8%", graph);
-        replacement.awaitText("Live timing graph\nIncoming smoothness: 99.8%");
+        manager.updateOverlayText(OverlayDebug, "Live timing graph\nHost pacing: 99.8%", graph);
+        replacement.awaitText("Live timing graph\nHost pacing: 99.8%");
         {
             std::lock_guard<std::mutex> guard(replacement.lock);
             assert(replacement.height > TimingGraphLayout::Height);
@@ -795,7 +1116,7 @@ int main(int argc, char** argv)
             assert(replacement.rowColors[2][3] > 0); // So are display spikes.
             const auto& incoming = replacement.rowColors[TimingGraphLayout::BufferLane];
             for (int ink = 4; ink < 8; ++ink) assert(incoming[ink] > 10);
-            assert(incoming[3] > 0); // Exact decoder/buffer crossings have red X markers.
+            assert(incoming[3] == 0); // Stage readiness alone is not a timing hitch.
             for (int ink = 0; ink < 3; ++ink) assert(incoming[ink] == 0);
         }
         const auto adaptiveGraph=[](int64_t producer,bool eligible,bool gpuKnown) {
@@ -814,6 +1135,26 @@ int main(int argc, char** argv)
             }
             return snapshot;
         };
+        for (const bool scoredHitch : {false, true}) {
+            auto snapshot = adaptiveGraph(0, false, true);
+            for (auto& point : snapshot.points) {
+                point.inputPercentileEnabled = false;
+                point.toleranceUs = 500;
+                point.decoderOutputUs = point.sourceTimeUs + 1000;
+                point.decoderReadyUpperBound = true;
+                point.submissionIntervalUs += scoredHitch ? 501 : 0;
+                point.clientTimingHitch = scoredHitch;
+                assert(!bufferGraphSample(point).readyValid);
+            }
+            const auto name = scoredHitch ? "VRR18 scored hitch" : "VRR18 late fence check";
+            manager.updateOverlayText(OverlayDebug, name, std::move(snapshot));
+            replacement.awaitText(name);
+            std::lock_guard<std::mutex> guard(replacement.lock);
+            assert(replacement.rowColors[TimingGraphLayout::BufferLane][3] == 0);
+            // 501 us fits inside the graph's visual deadband. The score
+            // still marks the stretched interval over its own 500 us limit.
+            assert((replacement.rowColors[1][3] > 0) == scoredHitch);
+        }
         for(const auto scenario : {0,1,2,3}) {
             const bool eligible=scenario!=3;
             const auto name=std::string("Adaptive causal coverage ")+std::to_string(scenario);
@@ -821,11 +1162,12 @@ int main(int argc, char** argv)
             replacement.awaitText(name.c_str());
             std::lock_guard<std::mutex> guard(replacement.lock);
             const auto& incoming=replacement.rowColors[TimingGraphLayout::BufferLane];
-            assert((incoming[3]>0)==(scenario==2)); // Raw late stage alone never paints a causal red X.
+            const bool marked = scenario == 1 || scenario == 2;
+            assert((incoming[3]>0)==marked); // Raw late stage alone never paints a causal red X.
             assert(incoming[6]>100); // Raw stage remains visible independently of causal coverage.
             assert(incoming[7]>100); // Applied buffer stays readable even beneath dense exact-crossing markers.
-            assert((incoming[5]>100)==(eligible && scenario!=2)); // Dense red X marks cover the producer line only when every frame misses.
-            assert((incoming[8]>100)==(scenario!=2)); // B+T allowance band is independent of actual B.
+            assert((incoming[5]>100)==(eligible && !marked)); // Dense red X marks cover the producer line only when every frame misses.
+            assert((incoming[8]>100)==!marked); // B+T allowance band is independent of actual B.
             assert(incoming[9]>100); // Learned quantile remains distinct from both B and B+T.
         }
         int normalWidth, normalHeight;
@@ -864,7 +1206,7 @@ int main(int argc, char** argv)
             manager.updateOverlayText(OverlayDebug, name.c_str(), credited);
             replacement.awaitText(name);
             std::lock_guard<std::mutex> guard(replacement.lock);
-            assert((replacement.rowColors[TimingGraphLayout::BufferLane][3] > 0) == (excess > 500));
+            assert((replacement.rowColors[TimingGraphLayout::BufferLane][3] > 0) == (excess >= 500));
         }
         const auto previewFolder = qEnvironmentVariable("MOONLIGHT_READABILITY_PREVIEW_DIR");
         for (const bool fourK : {false, true}) {
@@ -873,6 +1215,7 @@ int main(int argc, char** argv)
                 // The normal overlay: Moonlight's stats, then the VRR summary.
                 const std::string moonlight = std::string("Video stream: ") +
                     (fourK ? "3840x2160" : "1280x800") + " 110.00 FPS (Codec: PyroWave 10-bit HDR 4:4:4)\n"
+                    "Received video: 592.0 Mbps\n"
                     "Incoming frame rate from network: 110.00 FPS\n"
                     "Decoding frame rate: 110.00 FPS\n"
                     "Rendering frame rate: 110.00 FPS\n"
@@ -881,18 +1224,13 @@ int main(int argc, char** argv)
                     "Frames dropped by client pacing: 0.00%\n"
                     "Average network latency: 2 ms (variance: 1 ms)\n"
                     "Average decoding time: 3.85 ms (waiting for the decoder 0.02 ms)\n"
-                    + PerformanceStats::formatClientTiming(11503, 8010, 1285, 1) +
-                    "Incoming smoothness (host): 99.50%\n";
-                PerformanceStats::Snapshot summary;
-                summary.vrr = summary.adaptive = true; summary.bufferUs = 5700;
-                summary.smoothingUs = 1250;
-                summary.targetPpm = 999500; summary.toleranceUs = 500;
-                summary.nowUs = 5000000; summary.input.samples = summary.input.recentEligible = 22000;
-                summary.input.recentMissed = 11; summary.input.targetUs = 5420; summary.input.windowUs = 300000000;
-                summary.input.tailUncertain = false;
-                summary.input.reportingWindowUs=10000000;summary.input.reportingEligible=1100;
-                summary.input.reportingAbsorbed=20;summary.input.reportingMissed=2;
+                    "Frame reassembly: 4.70 ms\n"
+                    "Frame queue / render: 8.01 / 1.28 ms\n"
+                    "Host pacing: 94.00%\n";
                 auto coherent = adaptiveGraph(6959, true, true);
+                coherent.intervalPolicy = coherent.clientTimingValid = true;
+                coherent.clientTimingPercent = 99.53;
+                coherent.toleranceUs = 500;
                 Vrr13::PresentTiming matchedDisplay;
                 BufferHitchHistory stageHistory;
                 uint64_t displayTime = 1000000 + 18 * 9091 + 10000;
@@ -904,15 +1242,15 @@ int main(int argc, char** argv)
                     point.networkReadyUs = point.sourceTimeUs + 500;
                     point.decoderOutputUs = point.sourceTimeUs + 8000;
                     point.decoderReadyUs = point.sourceTimeUs + 9000;
-                    point.bufferUs = summary.bufferUs; point.extraDelayUs = summary.smoothingUs;
-                    point.inputTargetUs = summary.input.targetUs;
-                    point.toleranceUs = point.inputToleranceUs = summary.toleranceUs;
+                    point.bufferUs = 5700; point.extraDelayUs = 1250;
+                    point.inputTargetUs = 5420;
+                    point.toleranceUs = point.inputToleranceUs = coherent.toleranceUs;
                     point.inputVrrHeadroomUs = 760;
-                    point.inputProbabilityPpm = summary.targetPpm; point.inputWindowUs = summary.input.windowUs;
-                    point.inputCoverageWindowUs = summary.input.reportingWindowUs;
-                    point.inputSamples = summary.input.reportingEligible;
-                    point.inputAbsorbed = summary.input.reportingAbsorbed;
-                    point.inputMissed = summary.input.reportingMissed;
+                    point.inputProbabilityPpm = 999500; point.inputWindowUs = 300000000;
+                    point.inputCoverageWindowUs = 10000000;
+                    point.inputSamples = 1100;
+                    point.inputAbsorbed = 20;
+                    point.inputMissed = 2;
                     // Actual synthetic display identities drive both the plot
                     // and the summary observer; neither uses input coverage.
                     if (i >= 19) {
@@ -922,16 +1260,28 @@ int main(int argc, char** argv)
                         point.displayUs = displayTime;
                         matchedDisplay.observe({i + 1, point.submissionUs, displayTime, point.targetUs,
                             i == 120 ? uint64_t(1) : uint64_t(0), point.submissionUs + 1500},
-                            {summary.toleranceUs, 8333, 9091, 0});
+                            {coherent.toleranceUs, 8333, 9091, 0});
                     }
                     stageHistory.record(point);
                 }
-                summary.present = matchedDisplay.stats();
+                coherent.present = matchedDisplay.stats();
                 // 0.501 ms display-added steps count; within uncertainty they do not.
-                assert(summary.present.misses == 4);
-                summary.nowUs = coherent.points.back().submissionUs + 1500;
-                coherent.hitches = stageHistory.snapshot(summary.nowUs);
-                const auto text = moonlight + PerformanceStats::formatVrr(summary) + (graphOnly ? " " : "");
+                assert(coherent.present.misses == 4);
+                coherent.nowUs = coherent.points.back().submissionUs + 1500;
+                coherent.hitches = stageHistory.snapshot(coherent.nowUs);
+                CaptureLatencyStats capture;
+                capture.valid = true;
+                capture.displayKind = Vrr13::PresentationTimeKind::DisplayEvent;
+                if (!fourK) {
+                    capture.backend = VrrNativePresentationBackend::Vulkan;
+                    capture.displayKind = Vrr13::PresentationTimeKind::DisplayEstimate;
+                }
+                capture.medianUs = 24500;
+                capture.p95Us = 26600;
+                capture.uncertaintyUs = 401;
+                const auto text = moonlight +
+                    PerformanceStats::formatVrr(5700, 1250, 98.25, 999500) +
+                    PerformanceStats::formatCaptureLatency(capture) + (graphOnly ? " " : "");
                 const auto name = std::string(fourK ? "4k" : "deck") + (graphOnly ? "-graph" : "-stats-graph");
                 if (!previewFolder.isEmpty()) qputenv("MOONLIGHT_OVERLAY_TEST_PREVIEW", qPrintable(previewFolder + "/" + QString::fromStdString(name) + ".bmp"));
                 manager.setOutputSize(width, height);
@@ -941,11 +1291,10 @@ int main(int argc, char** argv)
                 std::lock_guard<std::mutex> guard(replacement.lock);
                 assert(replacement.width <= width && replacement.height <= height);
                 if (!graphOnly) assert(replacement.bottomTransparent && replacement.statsInk > 0 && replacement.statsShadow > 0);
-                assert(replacement.height >= (fourK ? 704 : TimingGraphLayout::Height));
-                if (graphOnly) assert(replacement.height == (fourK ? 705 : TimingGraphLayout::Height));
-                else assert(replacement.height > (fourK ? 705 : TimingGraphLayout::Height));
-                std::cout << "Readability " << name << ": " << replacement.width << "x" << replacement.height
-                          << " fits " << width << "x" << height << "\n";
+                const int baseHeight = TimingGraphLayout::Height + TimingGraphLayout::DiagnosticsHeight;
+                const int graphHeight = fourK ? int(std::lround(baseHeight * 1.3)) : baseHeight;
+                if (graphOnly) assert(replacement.height == graphHeight);
+                else assert(replacement.height > graphHeight);
             }
         }
         qunsetenv("MOONLIGHT_OVERLAY_TEST_PREVIEW");
