@@ -1,9 +1,11 @@
 #include <dlfcn.h>
 
-int main(void)
+int main(int argc, char *argv[])
 {
-    void *layer = dlopen("/var/run/host/usr/lib/libVkLayer_FROG_gamescope_wsi_x86_64.so",
-                        RTLD_NOW | RTLD_LOCAL);
+    if (argc != 2)
+        return 1;
+
+    void *layer = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!layer)
         return 1;
 

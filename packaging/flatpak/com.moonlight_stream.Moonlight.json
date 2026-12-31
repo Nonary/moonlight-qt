@@ -268,6 +268,8 @@
             "buildsystem": "simple",
             "build-commands": [
                 "install -Dm755 VkLayer_FROG_gamescope_wsi.x86_64.json /app/share/vulkan/implicit_layer.d/VkLayer_FROG_gamescope_wsi.x86_64.json",
+                "install -d /app/share/moonlight/gamescope-wsi/lib64",
+                "sed 's@/var/run/host/usr/lib/@/run/host/usr/lib64/@' VkLayer_FROG_gamescope_wsi.x86_64.json > /app/share/moonlight/gamescope-wsi/lib64/VkLayer_FROG_gamescope_wsi.x86_64.json",
                 "install -d /app/libexec",
                 "cc $CFLAGS $LDFLAGS probe-gamescope-wsi.c -o /app/libexec/probe-gamescope-wsi -ldl",
                 "c++ -std=c++17 $CXXFLAGS $LDFLAGS probe-steam-performance-overlay.cpp -o /app/libexec/probe-steam-performance-overlay $(pkg-config --cflags --libs xcb xcb-res)",
